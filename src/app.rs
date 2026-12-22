@@ -1,5 +1,6 @@
 //! Main GPUI application view (`MdViewApp`), actions, keybindings, async file loader,
-//! outline sidebar, top/status chrome, and welcome showcase document.
+//! frameless Zed-style titlebar & categorized menus, outline sidebar, scrollbars,
+//! text selection, Settings modal integration, and welcome showcase document.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -8,22 +9,27 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    actions, div, list, prelude::*, px, uniform_list, AnyElement, App, Context, ExternalPaths,
-    FocusHandle, Focusable, FontWeight, KeyBinding, ListAlignment, ListOffset, ListState,
-    PathPromptOptions, SharedString, Task, UniformListScrollHandle, Window,
+    actions, div, list, point, prelude::*, px, rgba, AnyElement, App, BoxShadow, ClipboardItem,
+    Context, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, PathPromptOptions,
+    ScrollHandle, SharedString, Task, Window, WindowControlArea,
 };
 use mdview::config::AppConfig;
 use mdview::markdown::{self, plain_text, Block, Document};
 use mdview::theme::{Theme, ThemeMode};
 
 use crate::render::{hsla_from_rgb, render_block, HighlightCache, RenderContext};
-use crate::settings::{render_settings_drawer, FontPickerTab, SettingsState};
+use crate::scrollbar::{ListScrollbar, ScrollbarPalette, VerticalScrollbar, SCROLLBAR_TRACK_SIZE};
+use crate::selectable_text::TextSelection;
+use crate::settings::{render_settings_modal, SettingsCallbacks, SettingsState};
 
 actions!(
     mdview,
     [
         OpenFile,
         ReloadFile,
+        CopySelection,
+        ToggleCodeWrap,
         ToggleTheme,
         ToggleSettings,
         ToggleOutline,
@@ -43,6 +49,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd-o", OpenFile, None),
         KeyBinding::new("ctrl-r", ReloadFile, None),
         KeyBinding::new("cmd-r", ReloadFile, None),
+        KeyBinding::new("ctrl-c", CopySelection, None),
+        KeyBinding::new("cmd-c", CopySelection, None),
+        KeyBinding::new("alt-z", ToggleCodeWrap, None),
         KeyBinding::new("ctrl-shift-t", ToggleTheme, None),
         KeyBinding::new("cmd-shift-t", ToggleTheme, None),
         KeyBinding::new("ctrl-,", ToggleSettings, None),
@@ -57,9 +66,11 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd--", ZoomOut, None),
         KeyBinding::new("ctrl-0", ResetZoom, None),
         KeyBinding::new("cmd-0", ResetZoom, None),
-        KeyBinding::new("home", ScrollToTop, None),
-        KeyBinding::new("g", ScrollToTop, None),
-        KeyBinding::new("escape", CloseDrawer, None),
+        // Scoped to `MdView` so typing `g`, `home`, or `escape` inside the Settings font search
+        // box routes directly to `SettingsState::handle_key_down`.
+        KeyBinding::new("home", ScrollToTop, Some("MdView")),
+        KeyBinding::new("g", ScrollToTop, Some("MdView")),
+        KeyBinding::new("escape", CloseDrawer, Some("MdView")),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("cmd-q", Quit, None),
     ]);
@@ -76,13 +87,14 @@ Jump directly to [Keyboard Shortcuts](#keyboard-shortcuts), [Syntax Highlighting
 
 ## Highlights
 
-- **GitHub README aesthetic** in crisp Light and Dark modes, paired with minimal Zed-like chrome.
-- **Virtualized rendering** via GPUI `ListState` so multi-megabyte documents scroll smoothly without laying out off-screen blocks.
-- **On-demand syntax highlighting** computed lazily only for code blocks visible in the viewport.
-- **Custom typography**: choose installed Display and Monospace fonts plus zoom level from the Settings drawer (`Ctrl+,` / `Cmd+,`).
+- **GitHub README aesthetic** in crisp Light and Dark modes, paired with a frameless Zed-style titlebar and categorized menus.
+- **Virtualized rendering** via GPUI `ListState` with visible Zed-style scrollbars so multi-megabyte documents scroll smoothly.
+- **Real text selection & copy**: drag to select, double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
+- **On-demand syntax highlighting** with horizontal scrolling and per-block or global soft-wrap (`Alt+Z`).
+- **Custom typography & reading width**: pick installed Display/Monospace fonts, theme, and column width from **Settings** (`Ctrl+,` / `Cmd+,`).
 - **0% idle CPU/GPU**: strictly event-driven rendering with background async file loading.
 
-> **Tip:** Click the **Theme** button in the top bar or press `Ctrl+Shift+T` / `Cmd+Shift+T` to toggle between GitHub Dark and GitHub Light instantly.
+> **Tip:** Click the **☀ / ☾** button in the titlebar or press `Ctrl+Shift+T` / `Cmd+Shift+T` to toggle between GitHub Dark and GitHub Light instantly.
 >
 > > Preferences are saved automatically to `~/.config/mdview/config.toml`.
 
@@ -94,7 +106,7 @@ use mdview::{markdown, theme::Theme};
 pub fn load_preview(source: &str) -> usize {
     let doc = markdown::parse(source);
     let _theme = Theme::dark();
-    // Only visible blocks are laid out and highlighted by GPUI.
+    // Only visible blocks are laid out and highlighted by GPUI; long lines scroll smoothly or wrap with Alt+Z.
     doc.blocks.len()
 }
 ```
@@ -109,8 +121,8 @@ mdview README.md
 ### Release Checklist
 
 - [x] GitHub Flavored Markdown headings, paragraphs, links, and inline `code`
-- [x] Lazy syntax-highlighted fenced code blocks with one-click copy
-- [x] Interactive heading outline and `#anchor` jump navigation
+- [x] Lazy syntax-highlighted fenced code blocks with horizontal scroll, soft-wrap, and one-click copy
+- [x] Interactive text selection (`Ctrl+C` / `Cmd+C`) and `#anchor` jump navigation
 - [x] Drag-and-drop `.md` files and relative `.md` link navigation
 - [ ] Optional live file watching in a future release
 
@@ -124,12 +136,14 @@ Inline styles support **bold**, *italic*, ~~strikethrough~~, `inline_code()`, an
 | :--- | :---: | ---: |
 | Open Markdown file | `Ctrl+O` | `Cmd+O` |
 | Reload current file | `Ctrl+R` | `Cmd+R` |
+| Copy selected text | `Ctrl+C` | `Cmd+C` |
+| Toggle code line wrap | `Alt+Z` | `Alt+Z` |
 | Toggle Outline sidebar | `Ctrl+Shift+O` | `Cmd+Shift+O` |
 | Toggle Light / Dark theme | `Ctrl+Shift+T` | `Cmd+Shift+T` |
-| Open Settings drawer | `Ctrl+,` | `Cmd+,` |
+| Open Settings modal | `Ctrl+,` | `Cmd+,` |
 | Zoom In / Out / Reset | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
 | Scroll to Top | `Home` / `g` | `Home` / `g` |
-| Close drawer | `Esc` | `Esc` |
+| Close menu / modal / selection | `Esc` | `Esc` |
 | Quit | `Ctrl+Q` | `Cmd+Q` |
 "#;
 
@@ -147,8 +161,28 @@ pub struct OutlineEntry {
 pub enum LinkTarget {
     Anchor(String),
     External(String),
-    LocalMarkdown { path: PathBuf, anchor: Option<String> },
+    LocalMarkdown {
+        path: PathBuf,
+        anchor: Option<String>,
+    },
     Ignored,
+}
+
+/// Active top-bar dropdown menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TopMenu {
+    File,
+    View,
+}
+
+/// Platform modifier label for menu shortcut hints.
+#[inline]
+const fn mod_key_label() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Cmd"
+    } else {
+        "Ctrl"
+    }
 }
 
 /// Root GPUI view for `mdview`.
@@ -160,9 +194,14 @@ pub struct MdViewApp {
     outline: Arc<Vec<OutlineEntry>>,
     heading_anchors: HashMap<String, usize>,
     list_state: ListState,
-    outline_scroll: UniformListScrollHandle,
+    outline_scroll: ScrollHandle,
     highlight_cache: Rc<RefCell<HighlightCache>>,
+    text_selection: TextSelection,
+    code_scroll_handles: Rc<RefCell<HashMap<usize, ScrollHandle>>>,
+    code_wrap_overrides: Rc<RefCell<HashMap<usize, bool>>>,
+    image_path_cache: Rc<RefCell<HashMap<String, Option<PathBuf>>>>,
     settings: SettingsState,
+    open_menu: Option<TopMenu>,
     show_outline: bool,
     show_settings: bool,
     loading: bool,
@@ -206,9 +245,14 @@ impl MdViewApp {
             outline: Arc::new(outline),
             heading_anchors,
             list_state,
-            outline_scroll: UniformListScrollHandle::new(),
+            outline_scroll: ScrollHandle::new(),
             highlight_cache: Rc::new(RefCell::new(HighlightCache::new())),
+            text_selection: TextSelection::new(),
+            code_scroll_handles: Rc::new(RefCell::new(HashMap::new())),
+            code_wrap_overrides: Rc::new(RefCell::new(HashMap::new())),
+            image_path_cache: Rc::new(RefCell::new(HashMap::new())),
             settings,
+            open_menu: None,
             show_outline: false,
             show_settings: false,
             loading: false,
@@ -240,6 +284,7 @@ impl MdViewApp {
         self.load_generation = self.load_generation.wrapping_add(1);
         let gen = self.load_generation;
         self.loading = true;
+        self.open_menu = None;
         self.error_banner = None;
         self.status_notice = Some(format!(
             "Loading {}…",
@@ -270,11 +315,8 @@ impl MdViewApp {
                         view.status_notice = None;
                     }
                     Err(err) => {
-                        view.error_banner = Some(format!(
-                            "Could not open {}: {}",
-                            path.display(),
-                            err
-                        ));
+                        view.error_banner =
+                            Some(format!("Could not open {}: {}", path.display(), err));
                         view.status_notice = Some("Open failed".to_string());
                     }
                 }
@@ -296,6 +338,11 @@ impl MdViewApp {
         let block_count = doc.blocks.len();
 
         self.highlight_cache.borrow_mut().clear();
+        self.text_selection.clear();
+        self.code_scroll_handles.borrow_mut().clear();
+        self.code_wrap_overrides.borrow_mut().clear();
+        self.image_path_cache.borrow_mut().clear();
+        self.outline_scroll.set_offset(point(px(0.), px(0.)));
         self.copied_block_ix = None;
         self.error_banner = None;
         self.current_path = path;
@@ -342,6 +389,7 @@ impl MdViewApp {
 
     /// Opens the native OS file picker and loads the chosen Markdown file.
     pub fn prompt_open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -363,8 +411,18 @@ impl MdViewApp {
 
     /// Reloads the currently open file from disk.
     pub fn reload_current_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
         if let Some(path) = self.current_path.clone() {
             self.open_path(path, None, window, cx);
+        }
+    }
+
+    /// Copies the currently selected text range to the system clipboard, if non-empty.
+    pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = self.text_selection.selected_text() {
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
+            self.status_notice = Some("Copied selection".to_string());
+            cx.notify();
         }
     }
 
@@ -417,7 +475,48 @@ impl MdViewApp {
         cx.notify();
     }
 
+    /// Toggles soft-wrap for a single code block without mutating the persistent default.
+    pub fn toggle_block_code_wrap(&mut self, block_ix: usize, cx: &mut Context<Self>) {
+        let mut overrides = self.code_wrap_overrides.borrow_mut();
+        let current = overrides
+            .get(&block_ix)
+            .copied()
+            .unwrap_or(self.config.code_wrap);
+        let next = !current;
+        if next == self.config.code_wrap {
+            overrides.remove(&block_ix);
+        } else {
+            overrides.insert(block_ix, next);
+        }
+        drop(overrides);
+        cx.notify();
+    }
+
+    /// Sets the global code-block line wrapping preference and clears per-block overrides.
+    pub fn set_code_wrap(&mut self, wrap: bool, cx: &mut Context<Self>) {
+        let had_overrides = !self.code_wrap_overrides.borrow().is_empty();
+        if self.config.code_wrap == wrap && !had_overrides {
+            return;
+        }
+        self.config.code_wrap = wrap;
+        self.code_wrap_overrides.borrow_mut().clear();
+        self.status_notice = Some(if wrap {
+            "Code line wrapping enabled".to_string()
+        } else {
+            "Code line wrapping disabled".to_string()
+        });
+        self.persist_config();
+        cx.notify();
+    }
+
+    /// Toggles the global code-block line wrapping preference (`Alt+Z`).
+    pub fn toggle_code_wrap(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.set_code_wrap(!self.config.code_wrap, cx);
+    }
+
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
         self.set_theme_mode(self.config.theme_mode.toggle(), cx);
     }
 
@@ -429,6 +528,24 @@ impl MdViewApp {
         self.theme = Theme::for_mode(mode);
         self.persist_config();
         cx.notify();
+    }
+
+    pub fn set_content_max_width(&mut self, width: f32, cx: &mut Context<Self>) {
+        let prev = self.config.content_max_width;
+        self.config.set_content_max_width(width);
+        if (self.config.content_max_width - prev).abs() > f32::EPSILON {
+            self.persist_config();
+            cx.notify();
+        }
+    }
+
+    pub fn set_font_size(&mut self, size: f32, cx: &mut Context<Self>) {
+        let prev = self.config.font_size;
+        self.config.set_font_size(size);
+        if (self.config.font_size - prev).abs() > f32::EPSILON {
+            self.persist_config();
+            cx.notify();
+        }
     }
 
     pub fn set_body_font(&mut self, font: String, cx: &mut Context<Self>) {
@@ -449,20 +566,8 @@ impl MdViewApp {
         cx.notify();
     }
 
-    pub fn set_font_picker_tab(&mut self, tab: FontPickerTab, cx: &mut Context<Self>) {
-        if self.settings.active_tab == tab {
-            return;
-        }
-        self.settings.active_tab = tab;
-        cx.notify();
-    }
-
-    pub fn toggle_show_all_mono_fonts(&mut self, cx: &mut Context<Self>) {
-        self.settings.show_all_for_mono = !self.settings.show_all_for_mono;
-        cx.notify();
-    }
-
     pub fn zoom_in(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
         let prev = self.config.font_size;
         self.config.zoom_in();
         if (self.config.font_size - prev).abs() > f32::EPSILON {
@@ -472,6 +577,7 @@ impl MdViewApp {
     }
 
     pub fn zoom_out(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
         let prev = self.config.font_size;
         self.config.zoom_out();
         if (self.config.font_size - prev).abs() > f32::EPSILON {
@@ -481,6 +587,7 @@ impl MdViewApp {
     }
 
     pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
         let prev = self.config.font_size;
         self.config.reset_zoom();
         if (self.config.font_size - prev).abs() > f32::EPSILON {
@@ -490,11 +597,26 @@ impl MdViewApp {
     }
 
     pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
-        self.show_settings = !self.show_settings;
+        self.open_menu = None;
+        if self.show_settings {
+            self.close_settings(cx);
+        } else {
+            self.show_settings = true;
+            cx.notify();
+        }
+    }
+
+    pub fn close_settings(&mut self, cx: &mut Context<Self>) {
+        if !self.show_settings {
+            return;
+        }
+        self.show_settings = false;
+        self.settings.set_font_picker(None);
         cx.notify();
     }
 
     pub fn toggle_outline(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
         if self.outline.is_empty() {
             return;
         }
@@ -502,21 +624,24 @@ impl MdViewApp {
         cx.notify();
     }
 
+    /// Handles `Escape` with strict precedence:
+    /// 1. Font search focus (handled earlier via `on_key_down` / `SettingsState::handle_key_down`)
+    /// 2. Open top-bar menu dropdown
+    /// 3. Settings modal
+    /// 4. Active text selection
+    /// 5. Error banner
     pub fn close_drawers(&mut self, cx: &mut Context<Self>) {
-        let changed = self.show_settings || self.show_outline || self.error_banner.is_some();
-        if self.show_settings {
-            self.show_settings = false;
-        } else if self.show_outline {
-            self.show_outline = false;
-        } else if self.error_banner.is_some() {
-            self.error_banner = None;
-        }
-        if changed {
+        if self.open_menu.take().is_some() {
+            cx.notify();
+        } else if self.show_settings {
+            self.close_settings(cx);
+        } else if self.text_selection.clear() || self.error_banner.take().is_some() {
             cx.notify();
         }
     }
 
     pub fn scroll_to_top(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
         self.list_state.scroll_to(ListOffset {
             item_ix: 0,
             offset_in_item: px(0.),
@@ -536,10 +661,86 @@ impl MdViewApp {
         }
     }
 
-    fn render_top_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn build_settings_callbacks(&self, cx: &Context<Self>) -> SettingsCallbacks {
+        let entity = cx.entity().downgrade();
+
+        let e_close = entity.clone();
+        let e_tab = entity.clone();
+        let e_theme = entity.clone();
+        let e_width = entity.clone();
+        let e_size = entity.clone();
+        let e_zoom_in = entity.clone();
+        let e_zoom_out = entity.clone();
+        let e_reset_zoom = entity.clone();
+        let e_body_font = entity.clone();
+        let e_mono_font = entity.clone();
+        let e_code_wrap = entity.clone();
+        let e_picker = entity.clone();
+        let e_mono_all = entity.clone();
+        let e_clear_search = entity;
+
+        SettingsCallbacks {
+            on_close: Rc::new(move |_window, cx| {
+                let _ = e_close.update(cx, |view, cx| view.close_settings(cx));
+            }),
+            on_select_tab: Rc::new(move |tab, _window, cx| {
+                let _ = e_tab.update(cx, |view, cx| {
+                    view.settings.set_active_tab(tab);
+                    cx.notify();
+                });
+            }),
+            on_select_theme: Rc::new(move |mode, _window, cx| {
+                let _ = e_theme.update(cx, |view, cx| view.set_theme_mode(mode, cx));
+            }),
+            on_set_content_width: Rc::new(move |width, _window, cx| {
+                let _ = e_width.update(cx, |view, cx| view.set_content_max_width(width, cx));
+            }),
+            on_set_font_size: Rc::new(move |size, _window, cx| {
+                let _ = e_size.update(cx, |view, cx| view.set_font_size(size, cx));
+            }),
+            on_zoom_in: Rc::new(move |_window, cx| {
+                let _ = e_zoom_in.update(cx, |view, cx| view.zoom_in(cx));
+            }),
+            on_zoom_out: Rc::new(move |_window, cx| {
+                let _ = e_zoom_out.update(cx, |view, cx| view.zoom_out(cx));
+            }),
+            on_reset_zoom: Rc::new(move |_window, cx| {
+                let _ = e_reset_zoom.update(cx, |view, cx| view.reset_zoom(cx));
+            }),
+            on_select_body_font: Rc::new(move |font, _window, cx| {
+                let _ = e_body_font.update(cx, |view, cx| view.set_body_font(font, cx));
+            }),
+            on_select_mono_font: Rc::new(move |font, _window, cx| {
+                let _ = e_mono_font.update(cx, |view, cx| view.set_mono_font(font, cx));
+            }),
+            on_toggle_code_wrap: Rc::new(move |wrap, _window, cx| {
+                let _ = e_code_wrap.update(cx, |view, cx| view.set_code_wrap(wrap, cx));
+            }),
+            on_open_font_picker: Rc::new(move |target, _window, cx| {
+                let _ = e_picker.update(cx, |view, cx| {
+                    view.settings.set_font_picker(target);
+                    cx.notify();
+                });
+            }),
+            on_toggle_mono_show_all: Rc::new(move |_window, cx| {
+                let _ = e_mono_all.update(cx, |view, cx| {
+                    view.settings.toggle_mono_show_all();
+                    cx.notify();
+                });
+            }),
+            on_clear_font_search: Rc::new(move |_window, cx| {
+                let _ = e_clear_search.update(cx, |view, cx| {
+                    view.settings.clear_font_search();
+                    cx.notify();
+                });
+            }),
+        }
+    }
+
+    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
-        let has_file = self.current_path.is_some();
-        let has_outline = !self.outline.is_empty();
+        let is_macos = cfg!(target_os = "macos");
+        let left_pad = if is_macos { 72. } else { 10. };
 
         let (file_name, parent_hint) = match &self.current_path {
             Some(path) => {
@@ -558,189 +759,524 @@ impl MdViewApp {
             None => ("Welcome".to_string(), Some("Showcase".to_string())),
         };
 
-        let theme_label = match self.config.theme_mode {
-            ThemeMode::Dark => "Light",
-            ThemeMode::Light => "Dark",
+        let file_active = self.open_menu == Some(TopMenu::File);
+        let view_active = self.open_menu == Some(TopMenu::View);
+        let theme_icon = match self.config.theme_mode {
+            ThemeMode::Dark => "☀",
+            ThemeMode::Light => "☾",
         };
+        let max_icon = if window.is_maximized() { "❐" } else { "□" };
 
-        div()
-            .w_full()
-            .h(px(38.))
+        let file_btn = menu_bar_button(
+            "menu-btn-file",
+            "File",
+            Some(42.),
+            file_active,
+            self.theme,
+            cx.listener(|this, _, _, cx| {
+                this.open_menu = if this.open_menu == Some(TopMenu::File) {
+                    None
+                } else {
+                    Some(TopMenu::File)
+                };
+                cx.notify();
+            }),
+        )
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            if *hovered && this.open_menu == Some(TopMenu::View) {
+                this.open_menu = Some(TopMenu::File);
+                cx.notify();
+            }
+        }));
+
+        let view_btn = menu_bar_button(
+            "menu-btn-view",
+            "View",
+            Some(46.),
+            view_active,
+            self.theme,
+            cx.listener(|this, _, _, cx| {
+                this.open_menu = if this.open_menu == Some(TopMenu::View) {
+                    None
+                } else {
+                    Some(TopMenu::View)
+                };
+                cx.notify();
+            }),
+        )
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            if *hovered && this.open_menu == Some(TopMenu::File) {
+                this.open_menu = Some(TopMenu::View);
+                cx.notify();
+            }
+        }));
+
+        let settings_btn = menu_bar_button(
+            "menu-btn-settings",
+            "Settings",
+            None,
+            self.show_settings,
+            self.theme,
+            cx.listener(|this, _, _, cx| {
+                this.toggle_settings(cx);
+            }),
+        );
+
+        let left_controls = div()
             .flex_shrink_0()
+            .h_full()
+            .pl(px(left_pad))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(
+                div()
+                    .w(px(28.))
+                    .h(px(20.))
+                    .flex_shrink_0()
+                    .rounded(px(4.))
+                    .bg(hsla_from_rgb(chrome.active_bg))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(hsla_from_rgb(chrome.accent))
+                    .child("md"),
+            )
+            .child(file_btn)
+            .child(view_btn)
+            .child(settings_btn);
+
+        let drag_region = div()
+            .id("titlebar-drag-region")
+            .flex_1()
+            .min_w_0()
+            .h_full()
             .px(px(12.))
             .flex()
             .items_center()
-            .justify_between()
-            .gap(px(12.))
+            .justify_center()
+            .gap(px(6.))
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                    if this.open_menu.take().is_some() {
+                        cx.notify();
+                    }
+                    if ev.click_count >= 2 {
+                        window.zoom_window();
+                    } else if !cfg!(target_os = "windows") {
+                        window.start_window_move();
+                    }
+                }),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(hsla_from_rgb(chrome.text))
+                    .child(file_name),
+            )
+            .when_some(parent_hint, |el, parent| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(hsla_from_rgb(chrome.text_muted))
+                        .child(format!("— {parent}")),
+                )
+            })
+            .when(self.loading, |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(hsla_from_rgb(chrome.accent))
+                        .child("Loading…"),
+                )
+            });
+
+        let theme_toggle_btn = div()
+            .id("titlebar-theme-toggle")
+            .w(px(28.))
+            .h(px(24.))
+            .mr(px(if is_macos { 10. } else { 6. }))
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_pointer()
+            .text_size(px(13.))
+            .text_color(hsla_from_rgb(chrome.text_muted))
+            .hover(move |s| {
+                s.bg(hsla_from_rgb(chrome.hover_bg))
+                    .text_color(hsla_from_rgb(chrome.text))
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.toggle_theme(cx);
+            }))
+            .child(theme_icon);
+
+        let mut right_controls = div()
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .child(theme_toggle_btn);
+
+        if !is_macos {
+            right_controls = right_controls
+                .child(
+                    div()
+                        .id("win-ctrl-min")
+                        .w(px(46.))
+                        .h(px(36.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(11.))
+                        .text_color(hsla_from_rgb(chrome.text_muted))
+                        .window_control_area(WindowControlArea::Min)
+                        .hover(move |s| {
+                            s.bg(hsla_from_rgb(chrome.hover_bg))
+                                .text_color(hsla_from_rgb(chrome.text))
+                        })
+                        .on_click(|_, window, _| {
+                            window.minimize_window();
+                        })
+                        .child("—"),
+                )
+                .child(
+                    div()
+                        .id("win-ctrl-max")
+                        .w(px(46.))
+                        .h(px(36.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(12.))
+                        .text_color(hsla_from_rgb(chrome.text_muted))
+                        .window_control_area(WindowControlArea::Max)
+                        .hover(move |s| {
+                            s.bg(hsla_from_rgb(chrome.hover_bg))
+                                .text_color(hsla_from_rgb(chrome.text))
+                        })
+                        .on_click(|_, window, _| {
+                            window.zoom_window();
+                        })
+                        .child(max_icon),
+                )
+                .child(
+                    div()
+                        .id("win-ctrl-close")
+                        .w(px(46.))
+                        .h(px(36.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(hsla_from_rgb(chrome.text_muted))
+                        .window_control_area(WindowControlArea::Close)
+                        .hover(move |s| {
+                            s.bg(hsla_from_rgb(chrome.close_hover_bg))
+                                .text_color(hsla_from_rgb(chrome.close_hover_fg))
+                        })
+                        .on_click(|_, window, _| {
+                            window.remove_window();
+                        })
+                        .child("✕"),
+                );
+        }
+
+        div()
+            .w_full()
+            .h(px(36.))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
             .bg(hsla_from_rgb(chrome.titlebar_bg))
             .border_b_1()
             .border_color(hsla_from_rgb(chrome.border))
-            // Left: document title + subtle parent directory label
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(6.))
-                            .py(px(1.))
-                            .rounded(px(4.))
-                            .bg(hsla_from_rgb(chrome.active_bg))
-                            .text_size(px(11.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(hsla_from_rgb(chrome.text))
-                            .child("MD"),
-                    )
-                    .when_some(parent_hint, |el, parent| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(12.))
-                                .text_color(hsla_from_rgb(chrome.text_muted))
-                                .child(format!("{parent} /")),
-                        )
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(hsla_from_rgb(chrome.text))
-                            .child(file_name),
-                    )
-                    .when(self.loading, |el| {
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(11.5))
-                                .text_color(hsla_from_rgb(chrome.accent))
-                                .child("Loading…"),
-                        )
-                    }),
-            )
-            // Right: minimal Zed-style action buttons
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(4.))
-                    .child(toolbar_button(
-                        "toolbar-open",
-                        "Open",
+            .child(left_controls)
+            .child(drag_region)
+            .child(right_controls)
+            .into_any_element()
+    }
+
+    fn render_menu_dropdown(&self, menu: TopMenu, cx: &mut Context<Self>) -> AnyElement {
+        let chrome = self.theme.chrome;
+        let mod_key = mod_key_label();
+        let left_pad = if cfg!(target_os = "macos") { 72. } else { 10. };
+        let anchor_x = match menu {
+            TopMenu::File => left_pad + 32.,
+            TopMenu::View => left_pad + 78.,
+        };
+
+        let menu_shadows = vec![
+            BoxShadow {
+                color: rgba(0x00000048).into(),
+                offset: point(px(0.), px(10.)),
+                blur_radius: px(24.),
+                spread_radius: px(-2.),
+                inset: false,
+            },
+            BoxShadow {
+                color: rgba(0x00000024).into(),
+                offset: point(px(0.), px(2.)),
+                blur_radius: px(6.),
+                spread_radius: px(0.),
+                inset: false,
+            },
+        ];
+
+        let mut panel = div()
+            .id("top-menu-dropdown")
+            .absolute()
+            .top(px(37.))
+            .left(px(anchor_x))
+            .w(px(252.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(hsla_from_rgb(chrome.menu_bg))
+            .border_1()
+            .border_color(hsla_from_rgb(chrome.border))
+            .shadow(menu_shadows)
+            .flex()
+            .flex_col()
+            .occlude();
+
+        match menu {
+            TopMenu::File => {
+                let has_file = self.current_path.is_some();
+                panel = panel
+                    .child(menu_item(
+                        "menu-file-open",
+                        "Open File…",
+                        Some(format!("{mod_key}+O")),
                         false,
+                        true,
                         self.theme,
                         cx.listener(|this, _, window, cx| {
                             this.prompt_open_file(window, cx);
                         }),
                     ))
-                    .when(has_file, |el| {
-                        el.child(toolbar_button(
-                            "toolbar-reload",
-                            "Reload",
-                            false,
-                            self.theme,
-                            cx.listener(|this, _, window, cx| {
-                                this.reload_current_file(window, cx);
-                            }),
-                        ))
-                    })
-                    .when(has_outline, |el| {
-                        el.child(toolbar_button(
-                            "toolbar-outline",
-                            "Outline",
-                            self.show_outline,
-                            self.theme,
-                            cx.listener(|this, _, _, cx| {
-                                this.toggle_outline(cx);
-                            }),
-                        ))
-                    })
-                    .child(toolbar_button(
-                        "toolbar-theme",
-                        theme_label,
+                    .child(menu_item(
+                        "menu-file-reload",
+                        "Reload",
+                        Some(format!("{mod_key}+R")),
                         false,
+                        has_file,
+                        self.theme,
+                        cx.listener(|this, _, window, cx| {
+                            this.reload_current_file(window, cx);
+                        }),
+                    ))
+                    .child(menu_separator(self.theme))
+                    .child(menu_item(
+                        "menu-file-quit",
+                        "Quit",
+                        Some(format!("{mod_key}+Q")),
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_menu = None;
+                            cx.quit();
+                        }),
+                    ));
+            }
+            TopMenu::View => {
+                let has_outline = !self.outline.is_empty();
+                let theme_switch_label = match self.config.theme_mode {
+                    ThemeMode::Dark => "Switch to Light Theme",
+                    ThemeMode::Light => "Switch to Dark Theme",
+                };
+                panel = panel
+                    .child(menu_item(
+                        "menu-view-outline",
+                        "Outline Sidebar",
+                        Some(format!("{mod_key}+Shift+O")),
+                        self.show_outline && has_outline,
+                        has_outline,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_outline(cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "menu-view-code-wrap",
+                        "Wrap Code Lines",
+                        Some("Alt+Z".to_string()),
+                        self.config.code_wrap,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_code_wrap(cx);
+                        }),
+                    ))
+                    .child(menu_separator(self.theme))
+                    .child(menu_item(
+                        "menu-view-theme",
+                        theme_switch_label,
+                        Some(format!("{mod_key}+Shift+T")),
+                        false,
+                        true,
                         self.theme,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_theme(cx);
                         }),
                     ))
-                    .child(toolbar_button(
-                        "toolbar-settings",
-                        "Settings",
-                        self.show_settings,
+                    .child(menu_separator(self.theme))
+                    .child(menu_item(
+                        "menu-view-zoom-in",
+                        "Zoom In",
+                        Some(format!("{mod_key}+=")),
+                        false,
+                        true,
                         self.theme,
                         cx.listener(|this, _, _, cx| {
-                            this.toggle_settings(cx);
+                            this.zoom_in(cx);
                         }),
-                    )),
+                    ))
+                    .child(menu_item(
+                        "menu-view-zoom-out",
+                        "Zoom Out",
+                        Some(format!("{mod_key}+-")),
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.zoom_out(cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "menu-view-reset-zoom",
+                        "Reset Zoom",
+                        Some(format!("{mod_key}+0")),
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.reset_zoom(cx);
+                        }),
+                    ))
+                    .child(menu_separator(self.theme))
+                    .child(menu_item(
+                        "menu-view-top",
+                        "Scroll to Top",
+                        Some("Home".to_string()),
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.scroll_to_top(cx);
+                        }),
+                    ));
+            }
+        }
+
+        // Transparent backdrop starts below the 36px titlebar so hovering between `File` and `View`
+        // switches menus smoothly while clicking anywhere in the document closes the menu.
+        div()
+            .id("top-menu-overlay")
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("top-menu-backdrop")
+                    .absolute()
+                    .top(px(36.))
+                    .left_0()
+                    .right_0()
+                    .bottom_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_menu = None;
+                            cx.notify();
+                        }),
+                    ),
             )
+            .child(panel)
             .into_any_element()
     }
 
     fn render_outline_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
-        let outline = Arc::clone(&self.outline);
-        let count = outline.len();
-        let list_state = self.list_state.clone();
+        let count = self.outline.len();
 
-        let outline_list = uniform_list("doc-outline-list", count, move |range, _window, _cx| {
-            range
-                .map(|ix| {
-                    let entry = &outline[ix];
-                    let indent = f32::from(entry.level.saturating_sub(1)) * 12.;
-                    let block_ix = entry.block_ix;
-                    let scroll_list = list_state.clone();
-                    let is_top = entry.level <= 2;
+        let mut list_container = div()
+            .id("doc-outline-scroll")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.outline_scroll)
+            .p(px(6.))
+            .pr(px(SCROLLBAR_TRACK_SIZE + 4.))
+            .flex()
+            .flex_col();
 
-                    div()
-                        .id(SharedString::from(format!("outline-item-{ix}")))
-                        .w_full()
-                        .h(px(26.))
-                        .pl(px(10. + indent))
-                        .pr(px(10.))
-                        .rounded(px(4.))
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(move |s| {
-                            s.bg(hsla_from_rgb(chrome.hover_bg))
-                                .text_color(hsla_from_rgb(chrome.text))
-                        })
-                        .on_click(move |_, _, _| {
-                            scroll_list.scroll_to_reveal_item(block_ix);
-                        })
-                        .child(
-                            div()
-                                .w_full()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_size(px(if is_top { 12. } else { 11.5 }))
-                                .font_weight(if entry.level == 1 {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(hsla_from_rgb(if is_top {
-                                    chrome.text
-                                } else {
-                                    chrome.text_muted
-                                }))
-                                .child(entry.title.clone()),
-                        )
-                })
-                .collect::<Vec<_>>()
-        })
-        .track_scroll(&self.outline_scroll)
-        .size_full();
+        for (ix, entry) in self.outline.iter().enumerate() {
+            let indent = f32::from(entry.level.saturating_sub(1)) * 12.;
+            let block_ix = entry.block_ix;
+            let scroll_list = self.list_state.clone();
+            let is_top = entry.level <= 2;
+
+            list_container = list_container.child(
+                div()
+                    .id(SharedString::from(format!("outline-item-{ix}")))
+                    .w_full()
+                    .h(px(26.))
+                    .flex_shrink_0()
+                    .pl(px(10. + indent))
+                    .pr(px(8.))
+                    .rounded(px(4.))
+                    .flex()
+                    .items_center()
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(hsla_from_rgb(chrome.hover_bg))
+                            .text_color(hsla_from_rgb(chrome.text))
+                    })
+                    .on_click(move |_, _, _| {
+                        scroll_list.scroll_to_reveal_item(block_ix);
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .text_size(px(if is_top { 12. } else { 11.5 }))
+                            .font_weight(if entry.level == 1 {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(hsla_from_rgb(if is_top {
+                                chrome.text
+                            } else {
+                                chrome.text_muted
+                            }))
+                            .child(entry.title.clone()),
+                    ),
+            );
+        }
 
         div()
             .w(px(230.))
@@ -791,12 +1327,25 @@ impl MdViewApp {
             )
             .child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .p(px(6.))
                     .overflow_hidden()
-                    .child(outline_list),
+                    .child(list_container)
+                    .child(
+                        div()
+                            .absolute()
+                            .top_0()
+                            .right_0()
+                            .bottom_0()
+                            .w(px(SCROLLBAR_TRACK_SIZE))
+                            .child(VerticalScrollbar::new(
+                                "outline-vertical-scrollbar",
+                                self.outline_scroll.clone(),
+                                ScrollbarPalette::from_chrome(&chrome),
+                            )),
+                    ),
             )
             .into_any_element()
     }
@@ -853,6 +1402,7 @@ impl MdViewApp {
                     .flex()
                     .items_center()
                     .gap(px(10.))
+                    .when(self.config.code_wrap, |el| el.child("Wrap").child("·"))
                     .child(zoom_text)
                     .child("·")
                     .child(theme_name),
@@ -870,6 +1420,8 @@ impl MdViewApp {
             body_font: self.settings.effective_body_font(&self.config),
             mono_font: self.settings.effective_mono_font(&self.config),
             font_size: self.config.font_size,
+            content_max_width: self.config.content_max_width,
+            code_wrap: self.config.code_wrap,
             base_dir: self
                 .current_path
                 .as_deref()
@@ -878,10 +1430,14 @@ impl MdViewApp {
             copied_block_ix: self.copied_block_ix,
             total_blocks: doc.blocks.len(),
             highlight_cache: Rc::clone(&self.highlight_cache),
+            text_selection: self.text_selection.clone(),
+            code_scroll_handles: Rc::clone(&self.code_scroll_handles),
+            code_wrap_overrides: Rc::clone(&self.code_wrap_overrides),
+            image_path_cache: Rc::clone(&self.image_path_cache),
             app: cx.entity().downgrade(),
         };
 
-        let content: AnyElement = if doc.blocks.is_empty() && !self.loading {
+        let viewport: AnyElement = if doc.blocks.is_empty() && !self.loading {
             div()
                 .size_full()
                 .flex()
@@ -892,23 +1448,50 @@ impl MdViewApp {
                 .child("Empty Markdown document")
                 .into_any_element()
         } else {
-            list(self.list_state.clone(), move |ix, _window, _cx| {
-                match doc.blocks.get(ix) {
-                    Some(block) => render_block(ix, block, &render_ctx),
-                    None => div().into_any_element(),
-                }
-            })
-            .size_full()
-            .into_any_element()
+            div()
+                .relative()
+                .size_full()
+                .child(
+                    list(self.list_state.clone(), move |ix, _window, _cx| {
+                        match doc.blocks.get(ix) {
+                            Some(block) => render_block(ix, block, &render_ctx),
+                            None => div().into_any_element(),
+                        }
+                    })
+                    .size_full(),
+                )
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .bottom_0()
+                        .w(px(SCROLLBAR_TRACK_SIZE))
+                        .child(ListScrollbar::new(
+                            "doc-vertical-scrollbar",
+                            self.list_state.clone(),
+                            ScrollbarPalette::from_chrome(&chrome),
+                        )),
+                )
+                .into_any_element()
         };
 
         div()
+            .id("doc-canvas")
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
             .bg(hsla_from_rgb(md.canvas_bg))
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    if this.text_selection.clear() {
+                        cx.notify();
+                    }
+                }),
+            )
             .when_some(self.error_banner.as_ref(), |el, err_msg| {
                 el.child(
                     div()
@@ -949,7 +1532,7 @@ impl MdViewApp {
                         ),
                 )
             })
-            .child(div().flex_1().min_h_0().w_full().child(content))
+            .child(div().flex_1().min_h_0().w_full().child(viewport))
             .into_any_element()
     }
 }
@@ -961,11 +1544,18 @@ impl Focusable for MdViewApp {
 }
 
 impl Render for MdViewApp {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let chrome = self.theme.chrome;
+        let key_ctx = if self.show_settings && self.settings.is_search_focused() {
+            "SettingsSearch"
+        } else {
+            "MdView"
+        };
 
         div()
             .id("mdview-root")
+            .relative()
+            .key_context(key_ctx)
             .track_focus(&self.focus_handle)
             .size_full()
             .flex()
@@ -973,11 +1563,26 @@ impl Render for MdViewApp {
             .bg(hsla_from_rgb(chrome.window_bg))
             .text_color(hsla_from_rgb(chrome.text))
             .on_drop(cx.listener(Self::handle_drop))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+                if this.show_settings
+                    && this.settings.is_search_focused()
+                    && this.settings.handle_key_down(event)
+                {
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }))
             .on_action(cx.listener(|this, _: &OpenFile, window, cx| {
                 this.prompt_open_file(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ReloadFile, window, cx| {
                 this.reload_current_file(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
+                this.copy_selection(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ToggleCodeWrap, _, cx| {
+                this.toggle_code_wrap(cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
                 this.toggle_theme(cx);
@@ -1003,7 +1608,7 @@ impl Render for MdViewApp {
             .on_action(cx.listener(|this, _: &CloseDrawer, _, cx| {
                 this.close_drawers(cx);
             }))
-            .child(self.render_top_bar(cx))
+            .child(self.render_titlebar(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -1013,32 +1618,36 @@ impl Render for MdViewApp {
                     .when(self.show_outline && !self.outline.is_empty(), |el| {
                         el.child(self.render_outline_sidebar(cx))
                     })
-                    .child(self.render_document_canvas(cx))
-                    .when(self.show_settings, |el| {
-                        el.child(render_settings_drawer(
-                            &self.settings,
-                            &self.config,
-                            self.theme,
-                            cx,
-                        ))
-                    }),
+                    .child(self.render_document_canvas(cx)),
             )
             .child(self.render_status_bar())
+            .when_some(self.open_menu, |el, menu| {
+                el.child(self.render_menu_dropdown(menu, cx))
+            })
+            .when(self.show_settings, |el| {
+                let callbacks = self.build_settings_callbacks(cx);
+                el.child(render_settings_modal(
+                    &self.settings,
+                    &self.config,
+                    self.theme,
+                    callbacks,
+                ))
+            })
     }
 }
 
-fn toolbar_button(
+fn menu_bar_button(
     id: &'static str,
     label: &'static str,
+    fixed_width: Option<f32>,
     active: bool,
     theme: Theme,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
+) -> gpui::Stateful<gpui::Div> {
     let chrome = theme.chrome;
-    div()
+    let mut el = div()
         .id(id)
         .h(px(24.))
-        .px(px(9.))
         .rounded(px(4.))
         .flex()
         .items_center()
@@ -1065,7 +1674,86 @@ fn toolbar_button(
                 .text_color(hsla_from_rgb(chrome.text))
         })
         .on_click(on_click)
-        .child(label)
+        .child(label);
+
+    if let Some(w) = fixed_width {
+        el = el.w(px(w));
+    } else {
+        el = el.px(px(8.));
+    }
+    el
+}
+
+fn menu_item(
+    id: &'static str,
+    label: &'static str,
+    shortcut: Option<String>,
+    checked: bool,
+    enabled: bool,
+    theme: Theme,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let chrome = theme.chrome;
+    let text_color = if enabled {
+        hsla_from_rgb(chrome.text)
+    } else {
+        hsla_from_rgb(chrome.text_muted)
+    };
+
+    let mut row = div()
+        .id(id)
+        .mx(px(4.))
+        .px(px(8.))
+        .py(px(5.))
+        .rounded(px(4.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(10.))
+        .text_size(px(12.))
+        .text_color(text_color)
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .min_w_0()
+                .child(
+                    div()
+                        .w(px(14.))
+                        .flex_shrink_0()
+                        .text_size(px(11.5))
+                        .text_color(hsla_from_rgb(chrome.accent))
+                        .child(if checked { "✓" } else { "" }),
+                )
+                .child(label),
+        )
+        .when_some(shortcut, |el, hint| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(11.))
+                    .text_color(hsla_from_rgb(chrome.text_muted))
+                    .child(hint),
+            )
+        });
+
+    if enabled {
+        row = row
+            .cursor_pointer()
+            .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+            .on_click(on_click);
+    }
+
+    row.into_any_element()
+}
+
+fn menu_separator(theme: Theme) -> AnyElement {
+    div()
+        .w_full()
+        .my(px(4.))
+        .h(px(1.))
+        .bg(hsla_from_rgb(theme.chrome.border_subtle))
         .into_any_element()
 }
 
@@ -1136,14 +1824,12 @@ pub fn classify_link(raw_url: &str, base_dir: Option<&Path>) -> LinkTarget {
 /// Picks the best Markdown file from a list of dropped external paths.
 pub fn pick_dropped_markdown_path(paths: &[PathBuf]) -> Option<PathBuf> {
     if let Some(md) = paths.iter().find(|p| {
-        p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|ext| {
-                matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "md" | "markdown" | "mdx" | "mkd" | "txt"
-                )
-            })
+        p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+            matches!(
+                ext.to_ascii_lowercase().as_str(),
+                "md" | "markdown" | "mdx" | "mkd" | "txt"
+            )
+        })
     }) {
         return Some(md.clone());
     }
@@ -1183,7 +1869,10 @@ mod tests {
                 anchor: Some("install".into()),
             }
         );
-        assert_eq!(classify_link("diagram.png", Some(base)), LinkTarget::Ignored);
+        assert_eq!(
+            classify_link("diagram.png", Some(base)),
+            LinkTarget::Ignored
+        );
     }
 
     #[test]

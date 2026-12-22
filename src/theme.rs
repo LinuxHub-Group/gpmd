@@ -97,6 +97,7 @@ pub struct ChromePalette {
     pub window_bg: Rgb,
     pub titlebar_bg: Rgb,
     pub panel_bg: Rgb,
+    pub menu_bg: Rgb,
     pub border: Rgb,
     pub border_subtle: Rgb,
     pub text: Rgb,
@@ -104,8 +105,12 @@ pub struct ChromePalette {
     pub accent: Rgb,
     pub hover_bg: Rgb,
     pub active_bg: Rgb,
+    pub selection_bg: Rgb,
     pub scrollbar_thumb: Rgb,
+    pub scrollbar_thumb_hover: Rgb,
     pub scrollbar_track: Rgb,
+    pub close_hover_bg: Rgb,
+    pub close_hover_fg: Rgb,
 }
 
 /// GitHub README document rendering colors.
@@ -194,6 +199,7 @@ impl Theme {
                 window_bg: Rgb::new(0xFFFFFF),
                 titlebar_bg: Rgb::new(0xF6F8FA),
                 panel_bg: Rgb::new(0xFFFFFF),
+                menu_bg: Rgb::new(0xFFFFFF),
                 border: Rgb::new(0xD0D7DE),
                 border_subtle: Rgb::new(0xD8DEE4),
                 text: Rgb::new(0x1F2328),
@@ -201,8 +207,12 @@ impl Theme {
                 accent: Rgb::new(0x0969DA),
                 hover_bg: Rgb::new(0xEAEEF2),
                 active_bg: Rgb::new(0xDDE4EC),
+                selection_bg: Rgb::new(0xB6E3FF),
                 scrollbar_thumb: Rgb::new(0xCFD7DF),
+                scrollbar_thumb_hover: Rgb::new(0x8C959F),
                 scrollbar_track: Rgb::new(0xF6F8FA),
+                close_hover_bg: Rgb::new(0xC42B1C),
+                close_hover_fg: Rgb::new(0xFFFFFF),
             },
             markdown: MarkdownPalette {
                 canvas_bg: Rgb::new(0xFFFFFF),
@@ -249,6 +259,7 @@ impl Theme {
                 window_bg: Rgb::new(0x0D1117),
                 titlebar_bg: Rgb::new(0x161B22),
                 panel_bg: Rgb::new(0x161B22),
+                menu_bg: Rgb::new(0x1C2128),
                 border: Rgb::new(0x30363D),
                 border_subtle: Rgb::new(0x21262D),
                 text: Rgb::new(0xE6EDF3),
@@ -256,8 +267,12 @@ impl Theme {
                 accent: Rgb::new(0x2F81F7),
                 hover_bg: Rgb::new(0x21262D),
                 active_bg: Rgb::new(0x30363D),
+                selection_bg: Rgb::new(0x264F78),
                 scrollbar_thumb: Rgb::new(0x30363D),
+                scrollbar_thumb_hover: Rgb::new(0x484F58),
                 scrollbar_track: Rgb::new(0x0D1117),
+                close_hover_bg: Rgb::new(0xC42B1C),
+                close_hover_fg: Rgb::new(0xFFFFFF),
             },
             markdown: MarkdownPalette {
                 canvas_bg: Rgb::new(0x0D1117),
@@ -319,11 +334,25 @@ mod tests {
     }
 
     #[test]
-    fn palettes_cover_all_token_kinds() {
+    fn palettes_cover_all_token_kinds_and_chrome_tokens() {
         let light = Theme::for_mode(ThemeMode::Light);
         let dark = Theme::for_mode(ThemeMode::Dark);
         assert_ne!(light.markdown.canvas_bg, dark.markdown.canvas_bg);
         assert_ne!(light.chrome.titlebar_bg, dark.chrome.titlebar_bg);
+        assert_ne!(light.chrome.selection_bg, dark.chrome.selection_bg);
+        assert_ne!(light.chrome.menu_bg, dark.chrome.menu_bg);
+        assert_ne!(
+            light.chrome.scrollbar_thumb,
+            light.chrome.scrollbar_thumb_hover
+        );
+        assert_ne!(
+            dark.chrome.scrollbar_thumb,
+            dark.chrome.scrollbar_thumb_hover
+        );
+        assert_eq!(light.chrome.close_hover_bg, Rgb::new(0xC42B1C));
+        assert_eq!(dark.chrome.close_hover_bg, Rgb::new(0xC42B1C));
+        assert_eq!(light.chrome.close_hover_fg, Rgb::new(0xFFFFFF));
+        assert_eq!(dark.chrome.close_hover_fg, Rgb::new(0xFFFFFF));
 
         let kinds = [
             TokenKind::Plain,

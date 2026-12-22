@@ -17,6 +17,13 @@ pub const MIN_FONT_SIZE: f32 = 10.0;
 /// Maximum supported body font size in logical pixels.
 pub const MAX_FONT_SIZE: f32 = 28.0;
 
+/// Default maximum document content column width in logical pixels.
+pub const DEFAULT_CONTENT_WIDTH: f32 = 880.0;
+/// Minimum supported document content column width in logical pixels.
+pub const MIN_CONTENT_WIDTH: f32 = 640.0;
+/// Maximum supported document content column width in logical pixels.
+pub const MAX_CONTENT_WIDTH: f32 = 1280.0;
+
 /// Persistent viewer preferences.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
@@ -28,6 +35,10 @@ pub struct AppConfig {
     pub mono_font: String,
     /// Base prose font size in logical pixels (clamped to `10.0..=28.0`).
     pub font_size: f32,
+    /// Whether fenced code blocks soft-wrap (`true`) or scroll horizontally (`false`, default).
+    pub code_wrap: bool,
+    /// Maximum document reading column width in logical pixels (clamped to `640.0..=1280.0`).
+    pub content_max_width: f32,
 }
 
 impl Default for AppConfig {
@@ -37,6 +48,8 @@ impl Default for AppConfig {
             body_font: String::new(),
             mono_font: String::new(),
             font_size: DEFAULT_FONT_SIZE,
+            code_wrap: false,
+            content_max_width: DEFAULT_CONTENT_WIDTH,
         }
     }
 }
@@ -53,10 +66,27 @@ impl AppConfig {
         }
     }
 
+    /// Clamps a content column max width into `[MIN_CONTENT_WIDTH, MAX_CONTENT_WIDTH]`,
+    /// falling back to [`DEFAULT_CONTENT_WIDTH`] if `width` is NaN or infinite.
+    #[inline]
+    pub fn clamp_content_width(width: f32) -> f32 {
+        if width.is_finite() {
+            width.clamp(MIN_CONTENT_WIDTH, MAX_CONTENT_WIDTH)
+        } else {
+            DEFAULT_CONTENT_WIDTH
+        }
+    }
+
     /// Updates `font_size`, clamping it into the valid range.
     #[inline]
     pub fn set_font_size(&mut self, size: f32) {
         self.font_size = Self::clamp_font_size(size);
+    }
+
+    /// Updates `content_max_width`, clamping it into the valid range.
+    #[inline]
+    pub fn set_content_max_width(&mut self, width: f32) {
+        self.content_max_width = Self::clamp_content_width(width);
     }
 
     /// Increases `font_size` by 1px (clamped to [`MAX_FONT_SIZE`]).
@@ -164,7 +194,8 @@ impl AppConfig {
     /// Serializes the config into a minimal human-readable TOML document.
     pub fn to_toml(&self) -> String {
         let size = Self::clamp_font_size(self.font_size);
-        let mut out = String::with_capacity(160);
+        let content_width = Self::clamp_content_width(self.content_max_width);
+        let mut out = String::with_capacity(224);
         out.push_str("# mdview configuration\n");
         out.push_str("theme_mode = \"");
         out.push_str(self.theme_mode.as_str());
@@ -180,6 +211,16 @@ impl AppConfig {
             out.push_str(&format!("font_size = {:.1}\n", size));
         } else {
             out.push_str(&format!("font_size = {size}\n"));
+        }
+        out.push_str(if self.code_wrap {
+            "code_wrap = true\n"
+        } else {
+            "code_wrap = false\n"
+        });
+        if (content_width.fract()).abs() < 1e-4 {
+            out.push_str(&format!("content_max_width = {:.1}\n", content_width));
+        } else {
+            out.push_str(&format!("content_max_width = {content_width}\n"));
         }
         out
     }
@@ -222,6 +263,17 @@ impl AppConfig {
                         cfg.font_size = Self::clamp_font_size(parsed);
                     }
                 }
+                "code_wrap" => {
+                    if let Some(parsed) = parse_toml_bool(val) {
+                        cfg.code_wrap = parsed;
+                    }
+                }
+                "content_max_width" => {
+                    let numeric = val.trim_matches('"').trim_matches('\'');
+                    if let Ok(parsed) = numeric.parse::<f32>() {
+                        cfg.content_max_width = Self::clamp_content_width(parsed);
+                    }
+                }
                 _ => {}
             }
         }
@@ -260,6 +312,20 @@ fn strip_inline_comment(value: &str) -> &str {
         }
     }
     value
+}
+
+fn parse_toml_bool(raw: &str) -> Option<bool> {
+    match raw
+        .trim_matches('"')
+        .trim_matches('\'')
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "true" => Some(true),
+        "false" => Some(false),
+        _ => None,
+    }
 }
 
 fn parse_toml_string(raw: &str) -> Option<String> {
@@ -302,10 +368,30 @@ mod tests {
             body_font: "Inter \"Display\"".to_string(),
             mono_font: "JetBrains Mono\\NF".to_string(),
             font_size: 17.5,
+            code_wrap: true,
+            content_max_width: 1024.0,
         };
         let serialized = cfg.to_toml();
         let parsed = AppConfig::from_toml(&serialized);
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn from_toml_v01_backwards_compatibility() {
+        let v01 = r#"
+            # mdview v0.1.0 configuration
+            theme_mode = "light"
+            body_font = "Inter"
+            mono_font = "JetBrains Mono"
+            font_size = 16.0
+        "#;
+        let parsed = AppConfig::from_toml(v01);
+        assert_eq!(parsed.theme_mode, ThemeMode::Light);
+        assert_eq!(parsed.body_font, "Inter");
+        assert_eq!(parsed.mono_font, "JetBrains Mono");
+        assert_eq!(parsed.font_size, 16.0);
+        assert!(!parsed.code_wrap);
+        assert_eq!(parsed.content_max_width, DEFAULT_CONTENT_WIDTH);
     }
 
     #[test]
@@ -316,6 +402,8 @@ mod tests {
             body_font = 'IBM Plex Sans'
             mono_font = ""
             font_size = 99.0
+            code_wrap = true # soft wrap enabled
+            content_max_width = 9999.0 # clamped to max
             unknown_key = "ignored"
         "#;
         let parsed = AppConfig::from_toml(raw);
@@ -323,11 +411,25 @@ mod tests {
         assert_eq!(parsed.body_font, "IBM Plex Sans");
         assert_eq!(parsed.mono_font, "");
         assert_eq!(parsed.font_size, MAX_FONT_SIZE);
+        assert!(parsed.code_wrap);
+        assert_eq!(parsed.content_max_width, MAX_CONTENT_WIDTH);
 
-        let too_small = AppConfig::from_toml("font_size = 2.0\n");
+        let too_small = AppConfig::from_toml("font_size = 2.0\ncontent_max_width = 200.0\n");
         assert_eq!(too_small.font_size, MIN_FONT_SIZE);
+        assert_eq!(too_small.content_max_width, MIN_CONTENT_WIDTH);
+
+        let malformed_bool = AppConfig::from_toml("code_wrap = maybe\n");
+        assert!(!malformed_bool.code_wrap);
 
         assert_eq!(AppConfig::clamp_font_size(f32::NAN), DEFAULT_FONT_SIZE);
+        assert_eq!(
+            AppConfig::clamp_content_width(f32::NAN),
+            DEFAULT_CONTENT_WIDTH
+        );
+        assert_eq!(
+            AppConfig::clamp_content_width(f32::INFINITY),
+            DEFAULT_CONTENT_WIDTH
+        );
     }
 
     #[test]
@@ -348,6 +450,8 @@ mod tests {
             body_font: "SF Pro Text".to_string(),
             mono_font: "Fira Code".to_string(),
             font_size: 16.0,
+            code_wrap: true,
+            content_max_width: 960.0,
         };
         cfg.save_to(&path).expect("save_to should succeed");
         let loaded = AppConfig::load_from(&path).expect("load_from should succeed");
@@ -357,9 +461,12 @@ mod tests {
     }
 
     #[test]
-    fn zoom_helpers_clamp() {
+    fn zoom_and_width_helpers_clamp() {
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.font_size, DEFAULT_FONT_SIZE);
+        assert_eq!(cfg.content_max_width, DEFAULT_CONTENT_WIDTH);
+        assert!(!cfg.code_wrap);
+
         cfg.zoom_in();
         assert_eq!(cfg.font_size, 16.0);
         cfg.zoom_out();
@@ -369,5 +476,12 @@ mod tests {
         assert_eq!(cfg.font_size, MAX_FONT_SIZE);
         cfg.reset_zoom();
         assert_eq!(cfg.font_size, DEFAULT_FONT_SIZE);
+
+        cfg.set_content_max_width(400.0);
+        assert_eq!(cfg.content_max_width, MIN_CONTENT_WIDTH);
+        cfg.set_content_max_width(2000.0);
+        assert_eq!(cfg.content_max_width, MAX_CONTENT_WIDTH);
+        cfg.set_content_max_width(920.0);
+        assert_eq!(cfg.content_max_width, 920.0);
     }
 }

@@ -4,14 +4,15 @@ A lightweight, read-only, Zed-styled Markdown viewer built with **Rust** and **G
 
 ## Features
 
-- **GitHub README aesthetic** — crisp Light and Dark themes paired with minimal Zed-inspired chrome.
-- **Virtualized rendering** — GPUI `ListState` / `list()` and `uniform_list()` lay out only visible blocks, keeping scrolling smooth on multi-megabyte documents (huge GFM tables are split into 64-row chunks).
-- **Async background loading** — file reads and Markdown parsing run on GPUI's background executor so the UI never freezes on large files.
-- **Lazy syntax highlighting** — zero-dependency highlighter covering Rust, JavaScript, TypeScript, Python, Go, C, C++, Java, Shell, JSON, YAML, TOML, SQL, HTML, CSS, and Diff, computed on demand per visible code block with a 256-entry FIFO cache and one-click Copy.
-- **Custom typography & persistence** — pick installed Display and Monospace fonts and adjust font size (`10px`–`28px`) from the Settings drawer. Preferences persist automatically to:
+- **GitHub README aesthetic & frameless titlebar** — crisp Light and Dark themes paired with a custom 36px Zed-style titlebar featuring categorized **File** and **View** dropdown menus, a quick theme toggle, platform-appropriate window controls (Windows/Linux Min/Max/Close with Windows Snap Layouts support; macOS traffic-light inset), and a clean drag region.
+- **Virtualized rendering & custom scrollbars** — GPUI `ListState` / `list()` lays out only visible blocks (huge GFM tables are split into 64-row chunks), paired with minimal Zed-styled custom scrollbars for the document viewport, Outline sidebar, and overflowing code blocks.
+- **Real text selection & copy** — drag to select, double-click words (UTF-8/CJK aware), triple-click paragraphs or code blocks, Shift+click to extend, and copy with `Ctrl+C` / `Cmd+C` while preserving clickable Markdown links.
+- **Lazy syntax highlighting with horizontal scroll & wrap** — zero-dependency highlighter covering Rust, JavaScript, TypeScript, Python, Go, C, C++, Java, Shell, JSON, YAML, TOML, SQL, HTML, CSS, and Diff, computed on demand per visible code block with a 256-entry FIFO cache, horizontal scrolling (zero truncation), per-block **Wrap** pill, global soft-wrap toggle (`Alt+Z`), and one-click **Copy**.
+- **Centered Settings modal & persistence** — a clean `740×540` modal with **Appearance**, **Typography**, and **Reading** tabs for switching themes, adjusting reading column width (`640px`–`1280px`) and font size (`10px`–`28px`), toggling default code wrap, and choosing installed Display/Monospace fonts with live search and preview. Preferences persist automatically to:
   - Linux: `$XDG_CONFIG_HOME/mdview/config.toml` (or `~/.config/mdview/config.toml`)
   - macOS: `~/Library/Application Support/mdview/config.toml`
   - Windows: `%APPDATA%\mdview\config.toml`
+- **Async background loading** — file reads and Markdown parsing run on GPUI's background executor so the UI never freezes on large files.
 - **Navigation & drag-and-drop** — heading Outline sidebar, `#anchor` jumps, relative `.md` links, external URLs, drag-and-drop `.md` files, and offline-safe local image rendering with graceful `[alt]` fallback.
 - **0% idle CPU/GPU** — strictly event-driven rendering with no polling loops, timers, or continuous animations.
 
@@ -35,14 +36,16 @@ mdview --version
 | :--- | :---: | ---: |
 | Open Markdown file | `Ctrl+O` | `Cmd+O` |
 | Reload current file | `Ctrl+R` | `Cmd+R` |
+| Copy selected text | `Ctrl+C` | `Cmd+C` |
+| Toggle code line wrap | `Alt+Z` | `Alt+Z` |
 | Toggle Outline sidebar | `Ctrl+Shift+O` | `Cmd+Shift+O` |
 | Toggle Light / Dark theme | `Ctrl+Shift+T` | `Cmd+Shift+T` |
-| Open Settings drawer | `Ctrl+,` | `Cmd+,` |
+| Open Settings modal | `Ctrl+,` | `Cmd+,` |
 | Zoom In | `Ctrl+=` / `Ctrl++` | `Cmd+=` / `Cmd++` |
 | Zoom Out | `Ctrl+-` | `Cmd+-` |
 | Reset Zoom (`15px`) | `Ctrl+0` | `Cmd+0` |
 | Scroll to Top | `Home` / `g` | `Home` / `g` |
-| Close drawer / dismiss error | `Esc` | `Esc` |
+| Close menu / modal / selection | `Esc` | `Esc` |
 | Quit | `Ctrl+Q` | `Cmd+Q` |
 
 ## Building from Source

@@ -12,7 +12,7 @@ use std::sync::Arc;
 
 use gpui::{
     div, img, prelude::*, px, rgb, rgba, AnyElement, ClipboardItem, FontStyle, FontWeight,
-    HighlightStyle, Hsla, InteractiveText, ObjectFit, SharedString, StrikethroughStyle, StyledText,
+    HighlightStyle, Hsla, ObjectFit, ScrollHandle, SharedString, StrikethroughStyle, StyledText,
     UnderlineStyle, WeakEntity,
 };
 use mdview::highlight::{highlight_str, HighlightToken, Language};
@@ -20,6 +20,8 @@ use mdview::markdown::{flatten_spans, Block, TableAlign, TextSpan};
 use mdview::theme::{Rgb, Theme};
 
 use crate::app::MdViewApp;
+use crate::scrollbar::{HorizontalScrollbar, ScrollbarPalette};
+use crate::selectable_text::{SelectableText, TextSelection};
 
 /// Maximum number of highlighted code blocks retained in memory per open document.
 const HIGHLIGHT_CACHE_CAP: usize = 256;
@@ -36,10 +38,27 @@ pub fn hsla_from_rgba(color: Rgb, alpha: u8) -> Hsla {
     rgba(color.with_alpha(alpha)).into()
 }
 
+/// Builds a deterministic, collision-free `u64` ID for a [`SelectableText`] element
+/// belonging to document block `block_ix` and sub-element index `sub_ix`.
+#[inline]
+pub const fn selectable_text_id(block_ix: usize, sub_ix: u32) -> u64 {
+    ((block_ix as u64) << 24) | ((sub_ix as u64) & 0x00FF_FFFF)
+}
+
+/// Cached syntax-highlighted code text and token spans for a single fenced code block.
+///
+/// Caching `text` as a [`SharedString`] eliminates redundant per-frame `code.to_string()`
+/// allocations for both rendering and clipboard copy handlers during fast scrolling.
+#[derive(Clone)]
+pub struct CachedCodeHighlight {
+    pub text: SharedString,
+    pub tokens: Arc<Vec<HighlightToken>>,
+}
+
 /// Bounded, lazily-populated syntax highlighting cache keyed by document block index.
 #[derive(Default)]
 pub struct HighlightCache {
-    entries: HashMap<usize, Arc<Vec<HighlightToken>>>,
+    entries: HashMap<usize, CachedCodeHighlight>,
     order: VecDeque<usize>,
 }
 
@@ -48,21 +67,21 @@ impl HighlightCache {
         Self::default()
     }
 
-    /// Clears all cached token arrays (called when switching or reloading a document).
+    /// Clears all cached token arrays and strings (called when switching or reloading a document).
     pub fn clear(&mut self) {
         self.entries.clear();
         self.order.clear();
     }
 
-    /// Returns cached tokens for `block_ix`, computing them on demand on cache miss.
+    /// Returns cached text and tokens for `block_ix`, computing them on demand on cache miss.
     pub fn get_or_highlight(
         &mut self,
         block_ix: usize,
         code: &str,
         language: Option<&str>,
-    ) -> Arc<Vec<HighlightToken>> {
-        if let Some(tokens) = self.entries.get(&block_ix) {
-            return Arc::clone(tokens);
+    ) -> CachedCodeHighlight {
+        if let Some(entry) = self.entries.get(&block_ix) {
+            return entry.clone();
         }
 
         if self.entries.len() >= HIGHLIGHT_CACHE_CAP {
@@ -71,10 +90,13 @@ impl HighlightCache {
             }
         }
 
-        let tokens = Arc::new(highlight_str(code, language));
-        self.entries.insert(block_ix, Arc::clone(&tokens));
+        let entry = CachedCodeHighlight {
+            text: SharedString::from(code.to_string()),
+            tokens: Arc::new(highlight_str(code, language)),
+        };
+        self.entries.insert(block_ix, entry.clone());
         self.order.push_back(block_ix);
-        tokens
+        entry
     }
 
     #[cfg(test)]
@@ -90,10 +112,16 @@ pub struct RenderContext {
     pub body_font: SharedString,
     pub mono_font: SharedString,
     pub font_size: f32,
+    pub content_max_width: f32,
+    pub code_wrap: bool,
     pub base_dir: Option<PathBuf>,
     pub copied_block_ix: Option<usize>,
     pub total_blocks: usize,
     pub highlight_cache: Rc<RefCell<HighlightCache>>,
+    pub text_selection: TextSelection,
+    pub code_scroll_handles: Rc<RefCell<HashMap<usize, ScrollHandle>>>,
+    pub code_wrap_overrides: Rc<RefCell<HashMap<usize, bool>>>,
+    pub image_path_cache: Rc<RefCell<HashMap<String, Option<PathBuf>>>>,
     pub app: WeakEntity<MdViewApp>,
 }
 
@@ -132,6 +160,7 @@ pub fn render_block(block_ix: usize, block: &Block, ctx: &RenderContext) -> AnyE
 
     div()
         .w_full()
+        .min_w_0()
         .flex()
         .justify_center()
         .pt(top_pad)
@@ -139,7 +168,8 @@ pub fn render_block(block_ix: usize, block: &Block, ctx: &RenderContext) -> AnyE
         .child(
             div()
                 .w_full()
-                .max_w(px(880.))
+                .min_w_0()
+                .max_w(px(ctx.content_max_width))
                 .px(px(36.))
                 .font_family(ctx.body_font.clone())
                 .text_color(hsla_from_rgb(ctx.theme.markdown.text))
@@ -148,9 +178,10 @@ pub fn render_block(block_ix: usize, block: &Block, ctx: &RenderContext) -> AnyE
         .into_any_element()
 }
 
-/// Builds a GPUI [`StyledText`] (wrapped in [`InteractiveText`] when links exist) from spans.
+/// Builds a [`SelectableText`] element (with inline highlights, monospace overrides, and
+/// clickable links preserved) from parsed Markdown [`TextSpan`]s.
 pub fn render_spans(
-    element_id: impl Into<SharedString>,
+    text_id: u64,
     spans: &[TextSpan],
     ctx: &RenderContext,
     base_weight: Option<FontWeight>,
@@ -232,22 +263,32 @@ pub fn render_spans(
         styled = styled.with_font_family_overrides(font_overrides);
     }
 
-    if link_ranges.is_empty() {
-        styled.into_any_element()
-    } else {
-        let app = ctx.app.clone();
-        let id_str: SharedString = element_id.into();
-        InteractiveText::new(id_str, styled)
-            .on_click(link_ranges, move |range_ix, window, cx| {
-                if let Some(url) = link_urls.get(range_ix) {
-                    let target = url.clone();
-                    let _ = app.update(cx, |view, cx| {
-                        view.handle_link(&target, window, cx);
-                    });
-                }
-            })
-            .into_any_element()
+    let app_for_sel = ctx.app.clone();
+    let mut selectable = SelectableText::new(
+        text_id,
+        styled,
+        ctx.text_selection.clone(),
+        hsla_from_rgb(ctx.theme.chrome.selection_bg),
+    )
+    .on_selection_change(move |_window, cx| {
+        let _ = app_for_sel.update(cx, |_view, cx| {
+            cx.notify();
+        });
+    });
+
+    if !link_ranges.is_empty() {
+        let app_for_link = ctx.app.clone();
+        selectable = selectable.on_link_click(link_ranges, move |range_ix, window, cx| {
+            if let Some(url) = link_urls.get(range_ix) {
+                let target = url.clone();
+                let _ = app_for_link.update(cx, |view, cx| {
+                    view.handle_link(&target, window, cx);
+                });
+            }
+        });
     }
+
+    selectable.into_any_element()
 }
 
 fn render_heading(
@@ -272,6 +313,7 @@ fn render_heading(
 
     let mut el = div()
         .w_full()
+        .min_w_0()
         .mt(px(mt))
         .mb(px(bottom_margin))
         .text_size(px(size_px))
@@ -291,7 +333,7 @@ fn render_heading(
     }
 
     el.child(render_spans(
-        format!("heading-{block_ix}"),
+        selectable_text_id(block_ix, 0),
         spans,
         ctx,
         Some(weight),
@@ -303,11 +345,12 @@ fn render_heading(
 fn render_paragraph(block_ix: usize, spans: &[TextSpan], ctx: &RenderContext) -> AnyElement {
     div()
         .w_full()
+        .min_w_0()
         .mb(px(14.))
         .text_size(px(ctx.font_size))
         .line_height(px((ctx.font_size * 1.62).round()))
         .child(render_spans(
-            format!("para-{block_ix}"),
+            selectable_text_id(block_ix, 0),
             spans,
             ctx,
             None,
@@ -329,35 +372,89 @@ fn render_code_block(
 
     let lang_label = code_language_label(language);
     let is_copied = ctx.copied_block_ix == Some(block_ix);
-    let code_for_copy = code.to_string();
-    let app_for_copy = ctx.app.clone();
+    let effective_wrap = ctx
+        .code_wrap_overrides
+        .borrow()
+        .get(&block_ix)
+        .copied()
+        .unwrap_or(ctx.code_wrap);
 
-    // Lazy syntax highlighting: computed only when this code block renders in the viewport.
-    let code_body = if code.is_empty() {
-        div()
-            .text_color(hsla_from_rgb(md.text_muted))
-            .child(" ")
-            .into_any_element()
+    // Lazy syntax highlighting + SharedString cache: zero duplicate `code.to_string()` per frame.
+    let (code_for_copy, code_body): (SharedString, AnyElement) = if code.is_empty() {
+        (
+            SharedString::new_static(""),
+            div()
+                .text_color(hsla_from_rgb(md.text_muted))
+                .child(" ")
+                .into_any_element(),
+        )
     } else {
-        let tokens = ctx
+        let cached = ctx
             .highlight_cache
             .borrow_mut()
             .get_or_highlight(block_ix, code, language);
-        let highlights = tokens.iter().filter(|t| !t.is_empty()).map(|tok| {
+        let highlights = cached.tokens.iter().filter(|t| !t.is_empty()).map(|tok| {
             let style = HighlightStyle {
                 color: Some(hsla_from_rgb(syntax.color_for(tok.kind))),
                 ..Default::default()
             };
             (tok.range(), style)
         });
-        StyledText::new(code.to_string())
-            .with_highlights(highlights)
-            .into_any_element()
+        let styled = StyledText::new(cached.text.clone()).with_highlights(highlights);
+        let app_for_sel = ctx.app.clone();
+        let selectable = SelectableText::new(
+            selectable_text_id(block_ix, 0),
+            styled,
+            ctx.text_selection.clone(),
+            hsla_from_rgb(chrome.selection_bg),
+        )
+        .on_selection_change(move |_window, cx| {
+            let _ = app_for_sel.update(cx, |_view, cx| {
+                cx.notify();
+            });
+        });
+        (cached.text, selectable.into_any_element())
     };
 
     let code_size = (ctx.font_size * 0.88).clamp(11., 24.);
     let code_line_height = (code_size * 1.52).round();
 
+    let app_for_wrap = ctx.app.clone();
+    let wrap_btn = div()
+        .id(SharedString::from(format!("wrap-code-{block_ix}")))
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(px(4.))
+        .text_size(px(11.5))
+        .cursor_pointer()
+        .border_1()
+        .border_color(hsla_from_rgb(if effective_wrap {
+            chrome.accent
+        } else {
+            chrome.border_subtle
+        }))
+        .bg(hsla_from_rgb(if effective_wrap {
+            chrome.active_bg
+        } else {
+            chrome.panel_bg
+        }))
+        .text_color(hsla_from_rgb(if effective_wrap {
+            chrome.accent
+        } else {
+            chrome.text_muted
+        }))
+        .hover(move |s| {
+            s.bg(hsla_from_rgb(chrome.hover_bg))
+                .text_color(hsla_from_rgb(chrome.text))
+        })
+        .on_click(move |_, _, cx| {
+            let _ = app_for_wrap.update(cx, |view, cx| {
+                view.toggle_block_code_wrap(block_ix, cx);
+            });
+        })
+        .child("Wrap");
+
+    let app_for_copy = ctx.app.clone();
     let copy_btn = div()
         .id(SharedString::from(format!("copy-code-{block_ix}")))
         .px(px(8.))
@@ -386,7 +483,7 @@ fn render_code_block(
                 .text_color(hsla_from_rgb(chrome.text))
         })
         .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(code_for_copy.clone()));
+            cx.write_to_clipboard(ClipboardItem::new_string(code_for_copy.to_string()));
             let _ = app_for_copy.update(cx, |view, cx| {
                 view.mark_code_copied(block_ix, cx);
             });
@@ -399,17 +496,80 @@ fn render_code_block(
         "1 line".to_string()
     };
 
+    let code_viewport: AnyElement = if effective_wrap {
+        div()
+            .id(SharedString::from(format!("code-wrap-{block_ix}")))
+            .w_full()
+            .min_w_0()
+            .whitespace_normal()
+            .px(px(14.))
+            .py(px(12.))
+            .font_family(ctx.mono_font.clone())
+            .text_size(px(code_size))
+            .line_height(px(code_line_height))
+            .text_color(hsla_from_rgb(syntax.plain))
+            .child(code_body)
+            .into_any_element()
+    } else {
+        let scroll_handle = ctx
+            .code_scroll_handles
+            .borrow_mut()
+            .entry(block_ix)
+            .or_default()
+            .clone();
+
+        div()
+            .w_full()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id(SharedString::from(format!("code-scroll-{block_ix}")))
+                    .w_full()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .track_scroll(&scroll_handle)
+                    .restrict_scroll_to_axis()
+                    .whitespace_nowrap()
+                    .px(px(14.))
+                    .pt(px(12.))
+                    .pb(px(4.))
+                    .font_family(ctx.mono_font.clone())
+                    .text_size(px(code_size))
+                    .line_height(px(code_line_height))
+                    .text_color(hsla_from_rgb(syntax.plain))
+                    .child(code_body),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .px(px(4.))
+                    .pb(px(2.))
+                    .child(HorizontalScrollbar::new(
+                        SharedString::from(format!("code-hscroll-{block_ix}")),
+                        scroll_handle,
+                        ScrollbarPalette::from_chrome(&chrome),
+                    )),
+            )
+            .into_any_element()
+    };
+
     div()
         .w_full()
+        .min_w_0()
         .mb(px(16.))
         .rounded(px(6.))
         .border_1()
         .border_color(hsla_from_rgb(md.code_block_border))
         .bg(hsla_from_rgb(md.code_block_bg))
         .overflow_hidden()
+        .flex()
+        .flex_col()
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .flex()
                 .items_center()
                 .justify_between()
@@ -420,6 +580,7 @@ fn render_code_block(
                 .bg(hsla_from_rgb(chrome.titlebar_bg))
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(8.))
@@ -437,22 +598,17 @@ fn render_code_block(
                                 .child(line_meta),
                         ),
                 )
-                .child(copy_btn),
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .child(wrap_btn)
+                        .child(copy_btn),
+                ),
         )
-        .child(
-            div()
-                .id(SharedString::from(format!("code-scroll-{block_ix}")))
-                .w_full()
-                .overflow_x_scroll()
-                .whitespace_nowrap()
-                .px(px(14.))
-                .py(px(12.))
-                .font_family(ctx.mono_font.clone())
-                .text_size(px(code_size))
-                .line_height(px(code_line_height))
-                .text_color(hsla_from_rgb(syntax.plain))
-                .child(code_body),
-        )
+        .child(code_viewport)
         .into_any_element()
 }
 
@@ -467,11 +623,13 @@ fn render_blockquote(
 
     div()
         .w_full()
+        .min_w_0()
         .pl(px(indent))
         .mb(px(12.))
         .child(
             div()
                 .w_full()
+                .min_w_0()
                 .pl(px(14.))
                 .py(px(3.))
                 .border_l_4()
@@ -480,7 +638,7 @@ fn render_blockquote(
                 .line_height(px((ctx.font_size * 1.58).round()))
                 .text_color(hsla_from_rgb(md.blockquote_text))
                 .child(render_spans(
-                    format!("quote-{block_ix}"),
+                    selectable_text_id(block_ix, 0),
                     spans,
                     ctx,
                     None,
@@ -522,6 +680,7 @@ fn render_list_item(
 
     div()
         .w_full()
+        .min_w_0()
         .flex()
         .items_start()
         .pl(px(indent))
@@ -541,7 +700,7 @@ fn render_list_item(
                 .child(marker_text),
         )
         .child(div().flex_1().min_w_0().child(render_spans(
-            format!("list-{block_ix}"),
+            selectable_text_id(block_ix, 0),
             spans,
             ctx,
             None,
@@ -570,6 +729,7 @@ fn render_table(
 
     let mut table = div()
         .w_full()
+        .min_w_0()
         .mb(px(16.))
         .rounded(px(6.))
         .border_1()
@@ -581,6 +741,7 @@ fn render_table(
     if !headers.is_empty() {
         let mut header_row = div()
             .w_full()
+            .min_w_0()
             .flex()
             .bg(hsla_from_rgb(md.table_header_bg))
             .border_b_1()
@@ -599,7 +760,7 @@ fn render_table(
                 .line_height(px(cell_line_height))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child(render_spans(
-                    format!("tbl-{block_ix}-h-{col_ix}"),
+                    selectable_text_id(block_ix, col_ix as u32),
                     cell_spans,
                     ctx,
                     Some(FontWeight::SEMIBOLD),
@@ -620,7 +781,7 @@ fn render_table(
         let is_alt = row_ix % 2 == 1;
         let is_last = row_ix + 1 == rows.len();
 
-        let mut row_el = div().w_full().flex();
+        let mut row_el = div().w_full().min_w_0().flex();
         if is_alt {
             row_el = row_el.bg(hsla_from_rgb(md.table_row_alt_bg));
         }
@@ -633,6 +794,7 @@ fn render_table(
         for col_ix in 0..col_count {
             let cell_spans = row.get(col_ix).map(Vec::as_slice).unwrap_or(&[]);
             let align = alignments.get(col_ix).copied().unwrap_or(TableAlign::None);
+            let sub_ix = ((row_ix + 1).saturating_mul(col_count) + col_ix) as u32;
             let mut cell = div()
                 .flex_1()
                 .min_w_0()
@@ -642,7 +804,7 @@ fn render_table(
                 .text_size(px(cell_font_size))
                 .line_height(px(cell_line_height))
                 .child(render_spans(
-                    format!("tbl-{block_ix}-r{row_ix}-c{col_ix}"),
+                    selectable_text_id(block_ix, sub_ix),
                     cell_spans,
                     ctx,
                     None,
@@ -697,7 +859,23 @@ fn render_image(
         url
     };
 
-    if let Some(local_path) = resolve_local_image_path(url, ctx.base_dir.as_deref()) {
+    // Cache local image path resolution so fast scrolling never hits `fs::is_file()` repeatedly.
+    let cached_path = {
+        let cache = ctx.image_path_cache.borrow();
+        cache.get(url).cloned()
+    };
+    let resolved_path = match cached_path {
+        Some(existing) => existing,
+        None => {
+            let computed = resolve_local_image_path(url, ctx.base_dir.as_deref());
+            ctx.image_path_cache
+                .borrow_mut()
+                .insert(url.to_string(), computed.clone());
+            computed
+        }
+    };
+
+    if let Some(local_path) = resolved_path {
         let fallback_alt = caption.to_string();
         let fallback_bg = hsla_from_rgb(md.image_placeholder_bg);
         let fallback_border = hsla_from_rgb(md.code_block_border);
@@ -834,12 +1012,25 @@ mod tests {
     fn highlight_cache_evicts_oldest_beyond_capacity() {
         let mut cache = HighlightCache::new();
         for ix in 0..(HIGHLIGHT_CACHE_CAP + 10) {
-            let tokens = cache.get_or_highlight(ix, "let x = 1;", Some("rust"));
-            assert!(!tokens.is_empty());
+            let entry = cache.get_or_highlight(ix, "let x = 1;", Some("rust"));
+            assert!(!entry.tokens.is_empty());
+            assert_eq!(entry.text.as_ref(), "let x = 1;");
         }
         assert_eq!(cache.len(), HIGHLIGHT_CACHE_CAP);
         cache.clear();
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn selectable_text_ids_are_unique_across_blocks_and_cells() {
+        let b0_c0 = selectable_text_id(0, 0);
+        let b0_c1 = selectable_text_id(0, 1);
+        let b1_c0 = selectable_text_id(1, 0);
+        let b42_c99 = selectable_text_id(42, 99);
+        assert_ne!(b0_c0, b0_c1);
+        assert_ne!(b0_c0, b1_c0);
+        assert_ne!(b0_c1, b1_c0);
+        assert_ne!(b1_c0, b42_c99);
     }
 
     #[test]

@@ -4,12 +4,15 @@
 
 mod app;
 mod render;
+mod scrollbar;
+mod selectable_text;
 mod settings;
 
 use std::path::PathBuf;
 
 use gpui::{
-    px, size, App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds, WindowOptions,
+    point, px, size, App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds,
+    WindowDecorations, WindowOptions,
 };
 use gpui_platform::application;
 
@@ -50,9 +53,10 @@ fn main() {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions {
                 title: Some("mdview".into()),
-                appears_transparent: false,
-                traffic_light_position: None,
+                appears_transparent: true,
+                traffic_light_position: Some(point(px(12.), px(12.))),
             }),
+            window_decorations: Some(WindowDecorations::Client),
             focus: true,
             ..Default::default()
         };
