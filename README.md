@@ -1,6 +1,16 @@
 # mdview
 
+[![CI](https://github.com/Xakura/mdview/actions/workflows/ci.yml/badge.svg)](https://github.com/Xakura/mdview/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/Xakura/mdview)](https://github.com/Xakura/mdview/releases/latest)
+
 A lightweight, read-only, Zed-styled Markdown viewer built with **Rust** and **GPUI**.
+
+> [!NOTE]
+> **Pure Vibe Coding**: This repository is 100% vibe-coded with AI agents. It is shared as-is for exploration, learning, and daily lightweight reading—issues and PRs are welcome!
+
+## Download
+
+Prebuilt binaries for **Windows (x86_64)**, **macOS (Apple Silicon & Intel)**, and **Linux (x86_64)** are available on the [Releases](https://github.com/Xakura/mdview/releases/latest) page.
 
 ## Features
 
