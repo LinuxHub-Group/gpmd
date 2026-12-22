@@ -28,7 +28,7 @@ jobs:
             bin_name: mdview.exe
             archive: mdview-windows-x86_64.zip
           - name: macos-aarch64
-            os: macos-14
+            os: macos-latest
             target: aarch64-apple-darwin
             bin_name: mdview
             archive: mdview-macos-aarch64.tar.gz
