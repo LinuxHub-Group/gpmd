@@ -1,12 +1,15 @@
-# mdview
+# <img src="assets/icon.png" alt="mdview icon" width="28" align="absmiddle" /> mdview
 
 [![CI](https://github.com/Xakura/mdview/actions/workflows/ci.yml/badge.svg)](https://github.com/Xakura/mdview/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/Xakura/mdview)](https://github.com/Xakura/mdview/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A lightweight, read-only, Zed-styled Markdown viewer built with **Rust** and **GPUI**.
 
 > [!NOTE]
 > **Pure Vibe Coding**: This repository is 100% vibe-coded with AI agents. It is shared as-is for exploration, learning, and daily lightweight reading—issues and PRs are welcome!
+
+![mdview screenshot](docs/screenshot.png)
 
 ## Download
 
@@ -80,3 +83,25 @@ The optimized, stripped binary is written to `target/release/mdview` (or `target
 cargo test --release
 cargo clippy --all-targets -- -D warnings
 ```
+
+## Roadmap & Non-Goals
+
+### Non-Goals
+- **Read-only by design**: `mdview` intentionally does not aim to become a Markdown editor or note-taking suite. Keeping it strictly read-only keeps startup instant, memory low, and the UI focused.
+- **No Electron / bundled browser runtime**: everything renders natively via GPUI with event-driven updates (0% idle CPU/GPU).
+
+### Planned
+- [ ] In-document search (`Ctrl+F` / `Cmd+F`) with match highlighting and next/prev navigation
+- [ ] Automatic live reload via native OS filesystem watcher (`inotify` / `FSEvents` / `ReadDirectoryChangesW`)
+- [ ] Follow system Light/Dark appearance automatically
+- [ ] Optional LaTeX math and Mermaid diagram rendering (offline, zero-bloat)
+- [ ] Windows installer with `.md` file association & macOS `.app` bundle packaging
+
+## Changelog
+
+See [CHANGELOG.md](CHANGELOG.md) for release history.
+
+## License
+
+Licensed under the [MIT License](LICENSE).
+
