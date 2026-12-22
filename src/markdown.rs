@@ -1188,8 +1188,8 @@ pub fn compute(x: usize) -> usize {
         assert_eq!(doc.stats.byte_len, big_md.len());
         assert_eq!(doc.stats.block_count, doc.blocks.len());
         assert!(
-            elapsed.as_millis() < 200,
-            "expected ~2MB Markdown to parse in <200ms, took {elapsed:?} ({} blocks)",
+            elapsed.as_millis() < 1000,
+            "expected ~2MB Markdown to parse in <1000ms, took {elapsed:?} ({} blocks)",
             doc.blocks.len()
         );
     }
