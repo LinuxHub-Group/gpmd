@@ -1,0 +1,27 @@
+[package]
+name = "mdview"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight, read-only, Zed-styled Markdown viewer core engine"
+
+[dependencies]
+# Minimal pulldown-cmark: disable default `getopts` and `html` features to keep binary size small.
+pulldown-cmark = { version = "0.13", default-features = false }
+gpui = "0.3.0"
+gpui_platform = { version = "0.3.0", features = ["font-kit", "wayland", "x11"] }
+
+[profile.release]
+# Optimize for small binary size while keeping parsing and rendering fast.
+opt-level = "s"
+# Thin LTO gives most of fat LTO's size/speed wins with much faster builds.
+lto = "thin"
+# Single codegen unit maximizes cross-function inlining and dead-code elimination.
+codegen-units = 1
+# Strip debug symbols from the final release binary.
+strip = true
+# Abort on panic avoids unwinding tables, further reducing binary footprint.
+panic = "abort"
+
+# Keep Markdown parsing fast during `cargo run` and `cargo test` debug builds.
+[profile.dev.package.pulldown-cmark]
+opt-level = 2
