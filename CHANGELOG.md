@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.1] - 2026-12-23
+
+### Fixed
+- **SVG icon rendering**: pass explicit `Hsla` color to GPUI `Svg::text_color` (and `.group_hover(...)` for hover tinting) so all titlebar, sidebar, theme, and modal icons render reliably; added real `SvgRenderer` rasterization unit test.
+- **Task-list checkboxes**: replaced platform-dependent Unicode `☑`/`☐` glyphs with custom rounded GPUI checkboxes and a crisp vector `Icon::Check` (`assets/icons/check.svg`).
+- **Windows maximize/restore**: let Windows native `HTCAPTION` and `HTMINBUTTON`/`HTMAXBUTTON`/`HTCLOSE` handlers toggle maximize ↔ restore cleanly on titlebar double-click and caption button clicks instead of forcing `SW_MAXIMIZE`.
+- **Modal rounded corners**: matched inner header, footer, and sidebar corner radii (`7px`) to the outer modal border (`8px`) so inner backgrounds never poke past rounded corners.
+- **Transient status bar notices**: auto-dismiss copy, anchor jump, and code-wrap toggle notices after 3 seconds instead of lingering permanently.
+
 ## [0.3.0] - 2026-12-23
 
 ### Added
@@ -56,7 +65,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Heading Outline sidebar, `#anchor` jumps, relative `.md` links, drag-and-drop file loading, local image rendering with `[alt]` fallback, and TOML config persistence.
 - Cross-platform release builds for Windows, macOS, and Linux.
 
-[Unreleased]: https://github.com/Xakura/mdview/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/Xakura/mdview/compare/v0.3.1...HEAD
+[0.3.1]: https://github.com/Xakura/mdview/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Xakura/mdview/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Xakura/mdview/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Xakura/mdview/releases/tag/v0.1.0

@@ -2,8 +2,8 @@
 ;
 ; Usage (from repo root):
 ;   makensis \
-;     -DVERSION=0.3.0 \
-;     -DVI_VERSION=0.3.0.0 \
+;     -DVERSION=0.3.1 \
+;     -DVI_VERSION=0.3.1.0 \
 ;     -DAPP_EXE="C:\path\to\mdview.exe" \
 ;     -DOUTPUT_FILE="C:\path\to\mdview-windows-x86_64-setup.exe" \
 ;     packaging\windows\mdview.nsi
@@ -37,12 +37,12 @@ SetCompressor /SOLID lzma
 !endif
 
 !ifndef VERSION
-  !define VERSION "0.3.0"
+  !define VERSION "0.3.1"
 !endif
 
 ; Windows PE version info requires strictly numeric X.X.X.X format.
 !ifndef VI_VERSION
-  !define VI_VERSION "0.3.0.0"
+  !define VI_VERSION "0.3.1.0"
 !endif
 
 ; Relative to packaging/windows/ when not overridden with absolute paths.
