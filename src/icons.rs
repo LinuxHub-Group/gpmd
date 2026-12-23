@@ -6,9 +6,9 @@
 
 use std::borrow::Cow;
 
-use gpui::{px, svg, AssetSource, Result, SharedString, Styled, Svg};
+use gpui::{px, svg, AssetSource, Hsla, Result, SharedString, Styled, Svg};
 
-/// Bundled vector icons rendered inside application chrome.
+/// Bundled vector icons rendered inside application chrome and content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
     PanelLeft,
@@ -19,6 +19,7 @@ pub enum Icon {
     WindowMaximize,
     WindowRestore,
     WindowClose,
+    Check,
 }
 
 impl Icon {
@@ -32,6 +33,7 @@ impl Icon {
         Self::WindowMaximize,
         Self::WindowRestore,
         Self::WindowClose,
+        Self::Check,
     ];
 
     /// Asset path used by [`gpui::Svg::path`] and [`AssetSource::load`].
@@ -46,6 +48,7 @@ impl Icon {
             Self::WindowMaximize => "icons/window-maximize.svg",
             Self::WindowRestore => "icons/window-restore.svg",
             Self::WindowClose => "icons/window-close.svg",
+            Self::Check => "icons/check.svg",
         }
     }
 
@@ -60,6 +63,7 @@ impl Icon {
             Self::WindowMaximize => include_bytes!("../assets/icons/window-maximize.svg"),
             Self::WindowRestore => include_bytes!("../assets/icons/window-restore.svg"),
             Self::WindowClose => include_bytes!("../assets/icons/window-close.svg"),
+            Self::Check => include_bytes!("../assets/icons/check.svg"),
         }
     }
 
@@ -99,21 +103,31 @@ impl AssetSource for Icons {
     }
 }
 
-/// Creates a square [`Svg`] icon element sized in logical pixels.
+/// Creates a square [`Svg`] icon element sized in logical pixels with an explicit tint color.
 ///
-/// Intentionally omits an explicit `text_color` so it inherits both resting and hover
-/// colors from its parent control container.
+/// GPUI's [`Svg`] element checks its own `style.text.color` (not inherited parent `text_color`)
+/// before painting, so every call site must pass an explicit color (and optionally chain
+/// `.group_hover(...)` for hover tinting).
 #[inline]
-pub fn icon_svg(icon: Icon, size_px: f32) -> Svg {
-    svg().path(icon.path()).size(px(size_px)).flex_shrink_0()
+pub fn icon_svg(icon: Icon, size_px: f32, color: Hsla) -> Svg {
+    svg()
+        .path(icon.path())
+        .size(px(size_px))
+        .flex_shrink_0()
+        .text_color(color)
 }
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use gpui::SvgRenderer;
+
     use super::*;
 
     #[test]
-    fn all_icons_load_embedded_svg_bytes() {
+    fn all_icons_load_and_rasterize_non_empty_pixels() {
+        let renderer = SvgRenderer::new(Arc::new(Icons));
         for &icon in Icon::ALL {
             let loaded = Icons
                 .load(icon.path())
@@ -123,6 +137,22 @@ mod tests {
             assert!(
                 text.contains("<svg") && text.contains("</svg>"),
                 "invalid SVG content for {}",
+                icon.path()
+            );
+
+            let rendered = renderer
+                .render_single_frame(&loaded, 2.0)
+                .unwrap_or_else(|err| panic!("failed to rasterize {}: {err}", icon.path()));
+            let frame_size = rendered.size(0);
+            assert!(
+                frame_size.width.0 > 0 && frame_size.height.0 > 0,
+                "zero-sized rasterization for {}",
+                icon.path()
+            );
+            let bytes = rendered.as_bytes(0).expect("rendered frame bytes");
+            assert!(
+                bytes.as_chunks::<4>().0.iter().any(|px| px[3] > 0),
+                "rasterized SVG has no visible alpha pixels for {}",
                 icon.path()
             );
         }
@@ -142,6 +172,9 @@ mod tests {
             .expect("app icon load should succeed")
             .expect("app icon bytes should exist");
         assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-        assert!(Icons.list("").unwrap().contains(&SharedString::from(APP_ICON_PATH)));
+        assert!(Icons
+            .list("")
+            .unwrap()
+            .contains(&SharedString::from(APP_ICON_PATH)));
     }
 }

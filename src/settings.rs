@@ -591,6 +591,7 @@ pub fn render_settings_modal(
                                 .flex_1()
                                 .min_w_0()
                                 .h_full()
+                                .rounded_br(px(RADIUS_MODAL - 1.))
                                 .bg(hsla_rgb(chrome.panel_bg))
                                 .flex()
                                 .flex_col()
@@ -614,6 +615,7 @@ fn render_modal_header(theme: Theme, on_close: SettingsAction) -> AnyElement {
         .items_center()
         .justify_between()
         .gap(px(12.))
+        .rounded_t(px(RADIUS_MODAL - 1.))
         .bg(hsla_rgb(chrome.titlebar_bg))
         .border_b_1()
         .border_color(hsla_rgb(chrome.border_subtle))
@@ -666,6 +668,7 @@ fn render_sidebar(
         .w(px(SIDEBAR_WIDTH))
         .flex_shrink_0()
         .h_full()
+        .rounded_bl(px(RADIUS_MODAL - 1.))
         .bg(hsla_rgb(chrome.titlebar_bg))
         .border_r_1()
         .border_color(hsla_rgb(chrome.border_subtle))
@@ -2203,8 +2206,14 @@ fn icon_close_button(
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let chrome = theme.chrome;
+    let hover_fg = if danger_hover {
+        hsla_rgb(chrome.close_hover_fg)
+    } else {
+        hsla_rgb(chrome.text)
+    };
     div()
         .id(id)
+        .group(id)
         .w(px(size_px))
         .h(px(size_px))
         .rounded(px(RADIUS_CONTROL))
@@ -2212,21 +2221,21 @@ fn icon_close_button(
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_color(hsla_rgb(chrome.text_muted))
         .hover(move |s| {
             if danger_hover {
                 s.bg(hsla_rgb(chrome.close_hover_bg))
-                    .text_color(hsla_rgb(chrome.close_hover_fg))
             } else {
                 s.bg(hsla_rgb(chrome.hover_bg))
-                    .text_color(hsla_rgb(chrome.text))
             }
         })
         .on_click(move |_, window, cx| {
             cx.stop_propagation();
             on_click(window, cx);
         })
-        .child(icon_svg(Icon::WindowClose, icon_px))
+        .child(
+            icon_svg(Icon::WindowClose, icon_px, hsla_rgb(chrome.text_muted))
+                .group_hover(id, move |s| s.text_color(hover_fg)),
+        )
         .into_any_element()
 }
 

@@ -266,6 +266,7 @@ pub fn render_about_modal(
         .items_center()
         .justify_between()
         .gap(px(12.))
+        .rounded_b(px(7.))
         .bg(hsla_from_rgb(chrome.titlebar_bg))
         .border_t_1()
         .border_color(hsla_from_rgb(chrome.border_subtle))
@@ -408,6 +409,7 @@ pub fn render_shortcuts_modal(theme: Theme, on_close: ModalCloseCallback) -> Any
         .items_center()
         .justify_between()
         .gap(px(12.))
+        .rounded_b(px(7.))
         .bg(hsla_from_rgb(chrome.titlebar_bg))
         .border_t_1()
         .border_color(hsla_from_rgb(chrome.border_subtle))
@@ -503,6 +505,7 @@ fn modal_shell(
                 .items_center()
                 .justify_between()
                 .gap(px(12.))
+                .rounded_t(px(7.))
                 .bg(hsla_from_rgb(chrome.titlebar_bg))
                 .border_b_1()
                 .border_color(hsla_from_rgb(chrome.border_subtle))
@@ -531,9 +534,11 @@ fn modal_shell(
                         .items_center()
                         .gap(px(8.))
                         .child(keycap_badge("Esc".to_string(), theme))
-                        .child(
+                        .child({
+                            let close_group = SharedString::from(format!("{id_prefix}-close-btn"));
                             div()
-                                .id(SharedString::from(format!("{id_prefix}-close-btn")))
+                                .id(close_group.clone())
+                                .group(close_group.clone())
                                 .w(px(26.))
                                 .h(px(26.))
                                 .rounded(px(5.))
@@ -541,16 +546,21 @@ fn modal_shell(
                                 .items_center()
                                 .justify_center()
                                 .cursor_pointer()
-                                .text_color(hsla_from_rgb(chrome.text_muted))
-                                .hover(move |s| {
-                                    s.bg(hsla_from_rgb(chrome.close_hover_bg))
-                                        .text_color(hsla_from_rgb(chrome.close_hover_fg))
-                                })
+                                .hover(move |s| s.bg(hsla_from_rgb(chrome.close_hover_bg)))
                                 .on_click(move |_, window, cx| {
                                     on_close_header(window, cx);
                                 })
-                                .child(icon_svg(Icon::WindowClose, 12.)),
-                        ),
+                                .child(
+                                    icon_svg(
+                                        Icon::WindowClose,
+                                        12.,
+                                        hsla_from_rgb(chrome.text_muted),
+                                    )
+                                    .group_hover(close_group, move |s| {
+                                        s.text_color(hsla_from_rgb(chrome.close_hover_fg))
+                                    }),
+                                )
+                        }),
                 ),
         )
         .child(body)

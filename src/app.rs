@@ -7,6 +7,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::time::Duration;
 
 use gpui::{
     actions, div, list, point, prelude::*, px, rgba, AnyElement, App, BoxShadow, ClipboardItem,
@@ -256,9 +257,11 @@ pub struct MdViewApp {
     load_generation: u64,
     copied_block_ix: Option<usize>,
     status_notice: Option<String>,
+    status_notice_generation: u64,
     error_banner: Option<String>,
     focus_handle: FocusHandle,
     _load_task: Option<Task<()>>,
+    _notice_task: Option<Task<()>>,
 }
 
 impl MdViewApp {
@@ -309,9 +312,11 @@ impl MdViewApp {
             load_generation: 0,
             copied_block_ix: None,
             status_notice: None,
+            status_notice_generation: 0,
             error_banner: None,
             focus_handle,
             _load_task: None,
+            _notice_task: None,
         };
 
         app.update_window_title(window);
@@ -468,11 +473,26 @@ impl MdViewApp {
         }
     }
 
+    fn set_transient_notice(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
+        self.status_notice = Some(message.into());
+        self.status_notice_generation = self.status_notice_generation.wrapping_add(1);
+        let gen = self.status_notice_generation;
+        self._notice_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(3)).await;
+            let _ = this.update(cx, |view, cx| {
+                if view.status_notice_generation == gen {
+                    view.status_notice = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+
     /// Copies the currently selected text range to the system clipboard, if non-empty.
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.text_selection.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.status_notice = Some("Copied selection".to_string());
+            self.set_transient_notice("Copied selection", cx);
             cx.notify();
         }
     }
@@ -489,9 +509,9 @@ impl MdViewApp {
         match classify_link(raw_url, base_dir.as_deref()) {
             LinkTarget::Anchor(anchor) => {
                 if self.scroll_to_anchor(&anchor) {
-                    self.status_notice = Some(format!("Jumped to #{anchor}"));
+                    self.set_transient_notice(format!("Jumped to #{anchor}"), cx);
                 } else {
-                    self.status_notice = Some(format!("Heading #{anchor} not found"));
+                    self.set_transient_notice(format!("Heading #{anchor} not found"), cx);
                 }
                 cx.notify();
             }
@@ -522,7 +542,7 @@ impl MdViewApp {
     /// Records the most recently copied code block index for crisp button feedback.
     pub fn mark_code_copied(&mut self, block_ix: usize, cx: &mut Context<Self>) {
         self.copied_block_ix = Some(block_ix);
-        self.status_notice = Some("Copied code block to clipboard".to_string());
+        self.set_transient_notice("Copied code block to clipboard", cx);
         cx.notify();
     }
 
@@ -551,11 +571,14 @@ impl MdViewApp {
         }
         self.config.code_wrap = wrap;
         self.code_wrap_overrides.borrow_mut().clear();
-        self.status_notice = Some(if wrap {
-            "Code line wrapping enabled".to_string()
-        } else {
-            "Code line wrapping disabled".to_string()
-        });
+        self.set_transient_notice(
+            if wrap {
+                "Code line wrapping enabled"
+            } else {
+                "Code line wrapping disabled"
+            },
+            cx,
+        );
         self.persist_config();
         cx.notify();
     }
@@ -892,8 +915,24 @@ impl MdViewApp {
             Icon::WindowMaximize
         };
 
+        let sidebar_fg = if !has_outline {
+            hsla_from_rgb(chrome.text_muted).opacity(0.45)
+        } else if outline_active {
+            hsla_from_rgb(chrome.text)
+        } else {
+            hsla_from_rgb(chrome.text_muted)
+        };
+        let mut sidebar_icon_el = icon_svg(sidebar_icon, 16., sidebar_fg);
+        if has_outline {
+            sidebar_icon_el =
+                sidebar_icon_el.group_hover("titlebar-sidebar-toggle", move |s| {
+                    s.text_color(hsla_from_rgb(chrome.text))
+                });
+        }
+
         let mut sidebar_btn = div()
             .id("titlebar-sidebar-toggle")
+            .group("titlebar-sidebar-toggle")
             .w(px(SIDEBAR_TOGGLE_WIDTH))
             .h(px(24.))
             .flex_shrink_0()
@@ -906,22 +945,12 @@ impl MdViewApp {
             } else {
                 chrome.titlebar_bg
             }))
-            .text_color(if !has_outline {
-                hsla_from_rgb(chrome.text_muted).opacity(0.45)
-            } else if outline_active {
-                hsla_from_rgb(chrome.text)
-            } else {
-                hsla_from_rgb(chrome.text_muted)
-            })
-            .child(icon_svg(sidebar_icon, 16.));
+            .child(sidebar_icon_el);
 
         if has_outline {
             sidebar_btn = sidebar_btn
                 .cursor_pointer()
-                .hover(move |s| {
-                    s.bg(hsla_from_rgb(chrome.hover_bg))
-                        .text_color(hsla_from_rgb(chrome.text))
-                })
+                .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.toggle_outline(cx);
                 }));
@@ -1019,10 +1048,15 @@ impl MdViewApp {
                     if this.open_menu.take().is_some() || this.context_menu.take().is_some() {
                         cx.notify();
                     }
-                    if ev.click_count >= 2 {
-                        window.zoom_window();
-                    } else if !cfg!(target_os = "windows") {
-                        window.start_window_move();
+                    // On Windows, `WindowControlArea::Drag` (`HTCAPTION`) natively handles both
+                    // dragging and double-click maximize/restore via `DefWindowProcW`, whereas
+                    // `window.zoom_window()` unconditionally calls `SW_MAXIMIZE`.
+                    if !cfg!(target_os = "windows") {
+                        if ev.click_count >= 2 {
+                            window.zoom_window();
+                        } else {
+                            window.start_window_move();
+                        }
                     }
                 }),
             )
@@ -1062,6 +1096,7 @@ impl MdViewApp {
 
         let theme_toggle_btn = div()
             .id("titlebar-theme-toggle")
+            .group("titlebar-theme-toggle")
             .w(px(28.))
             .h(px(24.))
             .mr(px(if is_macos { 10. } else { 6. }))
@@ -1070,15 +1105,16 @@ impl MdViewApp {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .text_color(hsla_from_rgb(chrome.text_muted))
-            .hover(move |s| {
-                s.bg(hsla_from_rgb(chrome.hover_bg))
-                    .text_color(hsla_from_rgb(chrome.text))
-            })
+            .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_theme(cx);
             }))
-            .child(icon_svg(theme_icon, 16.));
+            .child(
+                icon_svg(theme_icon, 16., hsla_from_rgb(chrome.text_muted)).group_hover(
+                    "titlebar-theme-toggle",
+                    move |s| s.text_color(hsla_from_rgb(chrome.text)),
+                ),
+            );
 
         let mut right_controls = div()
             .flex_shrink_0()
@@ -1670,6 +1706,7 @@ impl MdViewApp {
                     .child(
                         div()
                             .id("outline-close-btn")
+                            .group("outline-close-btn")
                             .w(px(22.))
                             .h(px(22.))
                             .rounded(px(4.))
@@ -1677,16 +1714,17 @@ impl MdViewApp {
                             .items_center()
                             .justify_center()
                             .cursor_pointer()
-                            .text_color(hsla_from_rgb(chrome.text_muted))
-                            .hover(move |s| {
-                                s.bg(hsla_from_rgb(chrome.hover_bg))
-                                    .text_color(hsla_from_rgb(chrome.text))
-                            })
+                            .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.show_outline = false;
                                 cx.notify();
                             }))
-                            .child(icon_svg(Icon::WindowClose, 10.)),
+                            .child(
+                                icon_svg(Icon::WindowClose, 10., hsla_from_rgb(chrome.text_muted))
+                                    .group_hover("outline-close-btn", move |s| {
+                                        s.text_color(hsla_from_rgb(chrome.text))
+                                    }),
+                            ),
                     ),
             )
             .child(
@@ -2042,19 +2080,28 @@ fn window_control_button(
     hover_fg: Rgb,
     on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
-    div()
+    let mut btn = div()
         .id(id)
+        .group(id)
         .w(px(WIN_CTRL_WIDTH))
         .h_full()
         .flex()
         .items_center()
         .justify_center()
         .cursor_pointer()
-        .text_color(hsla_from_rgb(fg))
         .window_control_area(area)
-        .hover(move |s| s.bg(hsla_from_rgb(hover_bg)).text_color(hsla_from_rgb(hover_fg)))
-        .on_click(on_click)
-        .child(icon_svg(icon, 12.))
+        .hover(move |s| s.bg(hsla_from_rgb(hover_bg)))
+        .child(
+            icon_svg(icon, 12., hsla_from_rgb(fg))
+                .group_hover(id, move |s| s.text_color(hsla_from_rgb(hover_fg))),
+        );
+    // On Windows, `gpui_platform_windows` handles `HTMINBUTTON`, `HTMAXBUTTON` (toggle maximize/
+    // restore), and `HTCLOSE` natively in `WM_NCLBUTTONUP`. Attaching `on_click` here would
+    // invoke `window.zoom_window()`, which unconditionally calls `SW_MAXIMIZE`.
+    if !cfg!(target_os = "windows") {
+        btn = btn.on_click(on_click);
+    }
+    btn
 }
 
 fn menu_bar_button(

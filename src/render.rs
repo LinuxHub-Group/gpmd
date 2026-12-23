@@ -20,6 +20,7 @@ use mdview::markdown::{flatten_spans, Block, TableAlign, TextSpan};
 use mdview::theme::{Rgb, Theme};
 
 use crate::app::MdViewApp;
+use crate::icons::{icon_svg, Icon};
 use crate::scrollbar::{HorizontalScrollbar, ScrollbarPalette};
 use crate::selectable_text::{SelectableText, TextSelection};
 
@@ -684,23 +685,60 @@ fn render_list_item(
     let indent = f32::from(depth) * 22.;
     let line_height = (ctx.font_size * 1.58).round();
 
-    let (marker_text, marker_color) = match checked {
-        Some(true) => ("☑".to_string(), hsla_from_rgb(md.checkbox_checked)),
-        Some(false) => ("☐".to_string(), hsla_from_rgb(md.checkbox_unchecked)),
-        None => match ordered {
-            Some(num) => (format!("{num}."), hsla_from_rgb(md.text_muted)),
-            None => {
-                let bullet = match depth % 3 {
+    let marker_el: AnyElement = match checked {
+        Some(is_checked) => {
+            let box_size = (ctx.font_size * 0.93).round().clamp(13., 16.);
+            let check_size = (box_size - 4.).max(9.);
+            let mut checkbox = div()
+                .size(px(box_size))
+                .rounded(px(3.5))
+                .border_1()
+                .flex()
+                .items_center()
+                .justify_center();
+
+            if is_checked {
+                checkbox = checkbox
+                    .bg(hsla_from_rgb(md.checkbox_checked))
+                    .border_color(hsla_from_rgb(md.checkbox_checked))
+                    .child(icon_svg(Icon::Check, check_size, rgb(0xFFFFFF).into()));
+            } else {
+                checkbox = checkbox
+                    .bg(hsla_from_rgb(md.canvas_bg))
+                    .border_color(hsla_from_rgb(md.checkbox_unchecked));
+            }
+
+            div()
+                .w(px(box_size + 8.))
+                .h(px(line_height))
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_start()
+                .child(checkbox)
+                .into_any_element()
+        }
+        None => {
+            let marker_text = match ordered {
+                Some(num) => format!("{num}."),
+                None => match depth % 3 {
                     0 => "•",
                     1 => "◦",
                     _ => "▪",
-                };
-                (bullet.to_string(), hsla_from_rgb(md.text_muted))
-            }
-        },
-    };
+                }
+                .to_string(),
+            };
+            let marker_width = if ordered.is_some() { 26. } else { 20. };
 
-    let marker_width = if ordered.is_some() { 26. } else { 20. };
+            div()
+                .w(px(marker_width))
+                .flex_shrink_0()
+                .text_color(hsla_from_rgb(md.text_muted))
+                .font_weight(FontWeight::MEDIUM)
+                .child(marker_text)
+                .into_any_element()
+        }
+    };
 
     div()
         .w_full()
@@ -711,18 +749,7 @@ fn render_list_item(
         .mb(px(6.))
         .text_size(px(ctx.font_size))
         .line_height(px(line_height))
-        .child(
-            div()
-                .w(px(marker_width))
-                .flex_shrink_0()
-                .text_color(marker_color)
-                .font_weight(if checked.is_some() {
-                    FontWeight::NORMAL
-                } else {
-                    FontWeight::MEDIUM
-                })
-                .child(marker_text),
-        )
+        .child(marker_el)
         .child(div().flex_1().min_w_0().child(render_spans(
             selectable_text_id(block_ix, 0),
             spans,
