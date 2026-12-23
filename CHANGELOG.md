@@ -7,11 +7,31 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-23
+
 ### Added
+- **Help menu, About & Keyboard Shortcuts modals**: added `Help` menu (`Welcome Guide`, `Keyboard Shortcuts`, `GitHub Repository`, `Report an Issue`, `About mdview`) with centered Zed-styled modals and full-color embedded app icon (`src/about.rs`).
+- **Main-viewport right-click context menu**: viewport-clamped context menu preserving active text selections with `Copy`, `Open File…`, `Reload`, `Outline Sidebar`, `Wrap Code Lines`, Theme toggle, `Scroll to Top`, and `Settings…`.
+- **Embedded monochrome SVG icon system**: zero-dependency `gpui::AssetSource` (`src/icons.rs`, `assets/icons/`) for sidebar toggle, theme toggle, close buttons, and uniform window control buttons.
+- **Cross-platform installers & packaging (`packaging/`)**:
+  - Windows NSIS installer (`mdview-windows-x86_64-setup.exe`) with Explorer right-click menu (`Open with mdview`), Windows 10/11 `Capabilities` + `RegisteredApplications` default-app registration, optional default-handler backup/restore, Start Menu/Desktop shortcuts, and clean uninstall.
+  - macOS `.app` bundle, `.icns` icon generation, ad-hoc signing, `.dmg`, and `.zip` packaging (`x86_64` and `aarch64`).
+  - Linux `.deb` and `.rpm` packages with `.desktop` file and `hicolor` icons.
 - MIT `LICENSE` and complete `Cargo.toml` package metadata.
 - Minimal geometric app icon (`assets/icon.svg`, `assets/icon.png`, `assets/icon.ico`) with Windows executable icon embedding via `build.rs`.
 - Project screenshot, Roadmap / Non-Goals, and Pure Vibe Coding notice in `README.md`.
-- Split GitHub Actions into lightweight Linux-only `ci.yml` and tag/manual `release.yml` with platform selection and single-runner macOS universal builds.
+- Split GitHub Actions into lightweight Linux-only `ci.yml` and tag/manual `release.yml` with platform selection, single-runner macOS universal builds, and installer packaging.
+
+### Changed
+- Replaced titlebar `md` badge with a sidebar toggle button (`Icon::PanelLeft` / `Icon::PanelLeftOpen`).
+- Replaced emoji theme toggle (`☾` / `☀`) and uneven Unicode window control glyphs (`— □ ❐ ✕`) with crisp vector SVG icons.
+- Tightened code block topbar height (`26px`) and button sizing for a sleeker layout.
+- Simplified and visually unified the Settings modal (`src/settings.rs`, −417 lines) while preserving all existing features and controls.
+- Updated `build.rs` to inspect `CARGO_CFG_TARGET_OS` and warn clearly when targeting Windows from a non-Windows host.
+
+### Fixed
+- Fixed missing horizontal scrollbar on overflowing unwrapped code blocks by switching `code-scroll` from default `Display::Block` to `.flex()` so Taffy preserves unwrapped text width.
+
 
 ## [0.2.0] - 2026-12-22
 
@@ -36,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Heading Outline sidebar, `#anchor` jumps, relative `.md` links, drag-and-drop file loading, local image rendering with `[alt]` fallback, and TOML config persistence.
 - Cross-platform release builds for Windows, macOS, and Linux.
 
-[Unreleased]: https://github.com/Xakura/mdview/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/Xakura/mdview/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/Xakura/mdview/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Xakura/mdview/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/Xakura/mdview/releases/tag/v0.1.0

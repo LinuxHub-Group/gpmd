@@ -1,36 +1,48 @@
-//! Professional centered Settings modal for `mdview` (Zed / Linear / macOS caliber).
+//! Centered, Zed-inspired Settings modal for `mdview`.
 //!
-//! Organized into three focused categories (`Appearance`, `Typography`, `Reading`) with:
-//! - Live visual GitHub Dark / Light wireframe theme preview cards
+//! Organized into three categories (`Appearance`, `Typography`, `Reading`) with:
+//! - Live GitHub Dark / Light wireframe theme preview cards
 //! - Reading column width presets (`720px` / `880px` / `1080px` / `1280px`)
-//! - Live typography preview card updating immediately with font family, size, and theme
-//! - Clean expandable font pickers with keyboard-driven search filtering and virtualized
-//!   [`uniform_list`] rendering for 300+ installed system fonts
-//! - Code block line-wrapping mode selector and styled keyboard shortcut reference table
+//! - Live typography preview updating immediately with font family, size, and theme
+//! - Searchable Display and Monospace font pickers with virtualized [`uniform_list`] rendering
+//! - Code block line-wrapping toggle and keyboard shortcut reference table
 
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    div, point, prelude::*, px, relative, rgb, rgba, uniform_list, AnyElement, App, BoxShadow,
-    FontWeight, Hsla, KeyDownEvent, MouseButton, SharedString, UniformListScrollHandle, Window,
+    div, point, prelude::*, px, relative, rgb, rgba, uniform_list, AnyElement, App, BoxShadow, Div,
+    FontWeight, Hsla, KeyDownEvent, MouseButton, SharedString, Stateful, UniformListScrollHandle,
+    Window,
 };
 use mdview::config::{AppConfig, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use mdview::theme::{Rgb, Theme, ThemeMode};
 
-/// Maximum number of characters accepted into the font filter search query.
+use crate::icons::{icon_svg, Icon};
+
 const MAX_SEARCH_QUERY_CHARS: usize = 64;
-
-/// Quick-pick font size presets displayed in the Typography tab.
 const FONT_SIZE_PRESETS: [f32; 4] = [13.0, 15.0, 17.0, 19.0];
-
-/// Reading column width presets `(label, width_caption, logical_px)`.
 const COLUMN_WIDTH_PRESETS: [(&str, &str, f32); 4] = [
     ("Compact", "720px", 720.0),
     ("Standard", "880px", 880.0),
     ("Wide", "1080px", 1080.0),
     ("Full", "1280px", 1280.0),
 ];
+
+// Unified layout & geometry tokens for the Settings modal.
+const MODAL_WIDTH: f32 = 720.0;
+const MODAL_HEIGHT: f32 = 540.0;
+const HEADER_HEIGHT: f32 = 44.0;
+const SIDEBAR_WIDTH: f32 = 160.0;
+const CONTENT_PAD_X: f32 = 22.0;
+const CONTENT_PAD_Y: f32 = 18.0;
+const SECTION_GAP: f32 = 16.0;
+const RADIUS_MODAL: f32 = 8.0;
+const RADIUS_CARD: f32 = 6.0;
+const RADIUS_CONTROL: f32 = 4.0;
+const CONTROL_HEIGHT: f32 = 26.0;
+const SEGMENT_HEIGHT: f32 = 22.0;
+const SEARCH_HEIGHT: f32 = 30.0;
 
 /// Active category tab in the Settings modal's left navigation rail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -77,7 +89,6 @@ impl SettingsState {
         let default_mono_fallback = pick_default_mono_font(&mono_fonts);
         let all_fonts = Arc::new(all_fonts);
         let mono_fonts = Arc::new(mono_fonts);
-
         let filtered_body = Arc::clone(&all_fonts);
         let filtered_mono = if mono_fonts.is_empty() {
             Arc::clone(&all_fonts)
@@ -335,42 +346,34 @@ impl SettingsState {
 
     fn rebuild_filtered_lists(&mut self) {
         let query = self.search_query.trim().to_ascii_lowercase();
-        if query.is_empty() {
-            self.filtered_body = Arc::clone(&self.all_fonts);
-            self.filtered_mono = if self.show_all_for_mono || self.mono_fonts.is_empty() {
-                Arc::clone(&self.all_fonts)
-            } else {
-                Arc::clone(&self.mono_fonts)
-            };
-            return;
-        }
-
-        let tokens: Vec<&str> = query.split_whitespace().collect();
-        let matches = |name: &String| -> bool {
-            let lower = name.to_ascii_lowercase();
-            tokens.iter().all(|tok| lower.contains(tok))
-        };
-
-        self.filtered_body = Arc::new(
-            self.all_fonts
-                .iter()
-                .filter(|name| matches(name))
-                .cloned()
-                .collect(),
-        );
-
         let mono_source = if self.show_all_for_mono || self.mono_fonts.is_empty() {
             &self.all_fonts
         } else {
             &self.mono_fonts
         };
-        self.filtered_mono = Arc::new(
-            mono_source
-                .iter()
-                .filter(|name| matches(name))
-                .cloned()
-                .collect(),
-        );
+
+        if query.is_empty() {
+            self.filtered_body = Arc::clone(&self.all_fonts);
+            self.filtered_mono = Arc::clone(mono_source);
+            return;
+        }
+
+        let tokens: Vec<&str> = query.split_whitespace().collect();
+        let filter_list = |source: &[String]| -> Arc<Vec<String>> {
+            Arc::new(
+                source
+                    .iter()
+                    .filter(|name| {
+                        let lower = name.to_ascii_lowercase();
+                        tokens.iter().all(|tok| lower.contains(tok))
+                    })
+                    .cloned()
+                    .collect(),
+            )
+        };
+
+        self.filtered_body = filter_list(&self.all_fonts);
+        self.filtered_mono = filter_list(mono_source);
     }
 }
 
@@ -476,11 +479,11 @@ fn pick_default_mono_font(mono_fonts: &[String]) -> SharedString {
             return SharedString::from(found.clone());
         }
     }
-    if let Some(first) = mono_fonts.first() {
-        SharedString::from(first.clone())
-    } else {
-        SharedString::from("monospace")
-    }
+    mono_fonts
+        .first()
+        .cloned()
+        .map(SharedString::from)
+        .unwrap_or_else(|| SharedString::from("monospace"))
 }
 
 #[inline]
@@ -493,7 +496,12 @@ fn hsla_rgba(color: Rgb, alpha: u8) -> Hsla {
     rgba(color.with_alpha(alpha)).into()
 }
 
-/// Renders the centered `740px × 540px` Settings modal over a subtle translucent backdrop.
+#[inline]
+fn transparent() -> Hsla {
+    rgba(0x0000_0000).into()
+}
+
+/// Renders the centered Settings modal over a subtle translucent backdrop.
 pub fn render_settings_modal(
     state: &SettingsState,
     config: &AppConfig,
@@ -512,14 +520,14 @@ pub fn render_settings_modal(
 
     let modal_shadows = vec![
         BoxShadow {
-            color: rgba(0x0000005C).into(),
+            color: rgba(0x0000_005C).into(),
             offset: point(px(0.), px(18.)),
             blur_radius: px(44.),
             spread_radius: px(-4.),
             inset: false,
         },
         BoxShadow {
-            color: rgba(0x00000033).into(),
+            color: rgba(0x0000_0033).into(),
             offset: point(px(0.), px(4.)),
             blur_radius: px(12.),
             spread_radius: px(0.),
@@ -537,28 +545,26 @@ pub fn render_settings_modal(
         .justify_center()
         .p(px(20.))
         .occlude()
-        // Translucent backdrop scrim: clicking outside the modal closes it.
         .child(
             div()
                 .id("settings-modal-backdrop")
                 .absolute()
                 .inset_0()
                 .size_full()
-                .bg(rgba(0x00000080))
+                .bg(rgba(0x0000_0078))
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     on_close_backdrop(window, cx);
                 }),
         )
-        // Centered modal dialog surface (740×540 clamped cleanly to smaller windows)
         .child(
             div()
                 .id("settings-modal-surface")
                 .relative()
-                .w(px(740.))
+                .w(px(MODAL_WIDTH))
                 .max_w(relative(1.0))
-                .h(px(540.))
+                .h(px(MODAL_HEIGHT))
                 .max_h(relative(1.0))
-                .rounded(px(8.))
+                .rounded(px(RADIUS_MODAL))
                 .border_1()
                 .border_color(hsla_rgb(chrome.border))
                 .bg(hsla_rgb(chrome.menu_bg))
@@ -571,9 +577,7 @@ pub fn render_settings_modal(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                // Header strip
                 .child(render_modal_header(theme, on_close_header))
-                // Two-column body: 180px left sidebar + flexible right content pane
                 .child(
                     div()
                         .flex_1()
@@ -603,9 +607,9 @@ fn render_modal_header(theme: Theme, on_close: SettingsAction) -> AnyElement {
 
     div()
         .w_full()
-        .h(px(52.))
+        .h(px(HEADER_HEIGHT))
         .flex_shrink_0()
-        .px(px(18.))
+        .px(px(16.))
         .flex()
         .items_center()
         .justify_between()
@@ -615,63 +619,25 @@ fn render_modal_header(theme: Theme, on_close: SettingsAction) -> AnyElement {
         .border_color(hsla_rgb(chrome.border_subtle))
         .child(
             div()
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .child(
-                    div()
-                        .text_size(px(14.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(hsla_rgb(chrome.text))
-                        .child("Settings"),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(hsla_rgb(chrome.text_muted))
-                        .child("Customize appearance, typography, and reading ergonomics"),
-                ),
+                .text_size(px(13.5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(hsla_rgb(chrome.text))
+                .child("Settings"),
         )
         .child(
             div()
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(
-                    div()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .border_1()
-                        .border_color(hsla_rgb(chrome.border_subtle))
-                        .bg(hsla_rgb(chrome.panel_bg))
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(hsla_rgb(chrome.text_muted))
-                        .child("Esc"),
-                )
-                .child(
-                    div()
-                        .id("settings-close-btn")
-                        .w(px(26.))
-                        .h(px(26.))
-                        .rounded(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(hsla_rgb(chrome.text_muted))
-                        .hover(move |s| {
-                            s.bg(hsla_rgb(chrome.close_hover_bg))
-                                .text_color(hsla_rgb(chrome.close_hover_fg))
-                        })
-                        .on_click(move |_, window, cx| {
-                            on_close(window, cx);
-                        })
-                        .child("✕"),
-                ),
+                .child(badge_pill("Esc", theme))
+                .child(icon_close_button(
+                    "settings-close-btn",
+                    24.0,
+                    12.0,
+                    true,
+                    theme,
+                    move |window, cx| on_close(window, cx),
+                )),
         )
         .into_any_element()
 }
@@ -682,9 +648,22 @@ fn render_sidebar(
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
     let chrome = theme.chrome;
+    const TABS: [(&str, &str, SettingsTab); 3] = [
+        (
+            "settings-nav-appearance",
+            "Appearance",
+            SettingsTab::Appearance,
+        ),
+        (
+            "settings-nav-typography",
+            "Typography",
+            SettingsTab::Typography,
+        ),
+        ("settings-nav-reading", "Reading", SettingsTab::Reading),
+    ];
 
     div()
-        .w(px(180.))
+        .w(px(SIDEBAR_WIDTH))
         .flex_shrink_0()
         .h_full()
         .bg(hsla_rgb(chrome.titlebar_bg))
@@ -699,184 +678,74 @@ fn render_sidebar(
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(3.))
-                .child(
+                .gap(px(2.))
+                .children(TABS.into_iter().map(|(id, label, tab)| {
+                    let active = active_tab == tab;
+                    let on_select = Rc::clone(&callbacks.on_select_tab);
+
                     div()
-                        .px(px(8.))
-                        .pt(px(2.))
-                        .pb(px(5.))
-                        .text_size(px(10.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(hsla_rgb(chrome.text_muted))
-                        .child("PREFERENCES"),
-                )
-                .child(render_sidebar_item(
-                    "settings-nav-appearance",
-                    "◐",
-                    "Appearance",
-                    "Theme & layout",
-                    active_tab == SettingsTab::Appearance,
-                    SettingsTab::Appearance,
-                    theme,
-                    Rc::clone(&callbacks.on_select_tab),
-                ))
-                .child(render_sidebar_item(
-                    "settings-nav-typography",
-                    "Aa",
-                    "Typography",
-                    "Fonts & scale",
-                    active_tab == SettingsTab::Typography,
-                    SettingsTab::Typography,
-                    theme,
-                    Rc::clone(&callbacks.on_select_tab),
-                ))
-                .child(render_sidebar_item(
-                    "settings-nav-reading",
-                    "≡",
-                    "Reading",
-                    "Code & shortcuts",
-                    active_tab == SettingsTab::Reading,
-                    SettingsTab::Reading,
-                    theme,
-                    Rc::clone(&callbacks.on_select_tab),
-                )),
+                        .id(id)
+                        .w_full()
+                        .h(px(32.))
+                        .px(px(10.))
+                        .rounded(px(RADIUS_CARD))
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .bg(if active {
+                            hsla_rgb(chrome.active_bg)
+                        } else {
+                            transparent()
+                        })
+                        .hover(move |s| {
+                            s.bg(hsla_rgb(if active {
+                                chrome.active_bg
+                            } else {
+                                chrome.hover_bg
+                            }))
+                            .text_color(hsla_rgb(chrome.text))
+                        })
+                        .on_click(move |_, window, cx| on_select(tab, window, cx))
+                        .child(
+                            div()
+                                .w(px(2.))
+                                .h(px(14.))
+                                .flex_shrink_0()
+                                .rounded_full()
+                                .bg(if active {
+                                    hsla_rgb(chrome.accent)
+                                } else {
+                                    transparent()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(hsla_rgb(if active {
+                                    chrome.text
+                                } else {
+                                    chrome.text_muted
+                                }))
+                                .child(label),
+                        )
+                })),
         )
-        // Subtle footer hint
         .child(
             div()
                 .w_full()
-                .pt(px(10.))
-                .px(px(8.))
+                .px(px(10.))
+                .pt(px(8.))
                 .border_t_1()
                 .border_color(hsla_rgb(chrome.border_subtle))
-                .flex()
-                .flex_col()
-                .gap(px(2.))
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(hsla_rgb(chrome.text_muted))
-                        .child("mdview"),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.))
-                        .text_color(hsla_rgba(chrome.text_muted, 0xB8))
-                        .child("Changes save automatically"),
-                ),
-        )
-        .into_any_element()
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_sidebar_item(
-    id: &'static str,
-    glyph: &'static str,
-    title: &'static str,
-    subtitle: &'static str,
-    active: bool,
-    tab: SettingsTab,
-    theme: Theme,
-    on_select: SettingsCallback<SettingsTab>,
-) -> AnyElement {
-    let chrome = theme.chrome;
-
-    div()
-        .id(id)
-        .w_full()
-        .px(px(8.))
-        .py(px(7.))
-        .rounded(px(6.))
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .gap(px(9.))
-        .bg(if active {
-            hsla_rgb(chrome.active_bg)
-        } else {
-            hsla_rgba(chrome.titlebar_bg, 0x00)
-        })
-        .hover(move |s| {
-            if active {
-                s.bg(hsla_rgb(chrome.active_bg))
-            } else {
-                s.bg(hsla_rgb(chrome.hover_bg))
-            }
-        })
-        .on_click(move |_, window, cx| {
-            on_select(tab, window, cx);
-        })
-        // Crisp active rail bar
-        .child(
-            div()
-                .w(px(3.))
-                .h(px(20.))
-                .flex_shrink_0()
-                .rounded_full()
-                .bg(if active {
-                    hsla_rgb(chrome.accent)
-                } else {
-                    hsla_rgba(chrome.accent, 0x00)
-                }),
-        )
-        // Monochrome glyph badge
-        .child(
-            div()
-                .w(px(22.))
-                .h(px(22.))
-                .flex_shrink_0()
-                .rounded(px(5.))
-                .bg(if active {
-                    hsla_rgba(chrome.accent, 0x24)
-                } else {
-                    hsla_rgb(chrome.panel_bg)
-                })
-                .border_1()
-                .border_color(if active {
-                    hsla_rgba(chrome.accent, 0x66)
-                } else {
-                    hsla_rgb(chrome.border_subtle)
-                })
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(11.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(hsla_rgb(if active {
-                    chrome.accent
-                } else {
-                    chrome.text_muted
-                }))
-                .child(glyph),
-        )
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .child(
-                    div()
-                        .text_size(px(12.5))
-                        .font_weight(if active {
-                            FontWeight::SEMIBOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(hsla_rgb(if active {
-                            chrome.text
-                        } else {
-                            chrome.text_muted
-                        }))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.5))
-                        .text_color(hsla_rgba(chrome.text_muted, 0xCC))
-                        .child(subtitle),
-                ),
+                .text_size(px(10.5))
+                .text_color(hsla_rgba(chrome.text_muted, 0xCC))
+                .child("Saved automatically"),
         )
         .into_any_element()
 }
@@ -890,24 +759,13 @@ fn render_appearance_tab(
     theme: Theme,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
-    div()
-        .id("settings-appearance-scroll")
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .overflow_y_scroll()
-        .px(px(24.))
-        .py(px(20.))
-        .flex()
-        .flex_col()
-        .gap(px(18.))
+    tab_scroll_pane("settings-appearance-scroll")
         .child(tab_header(
             "Appearance",
-            "Choose a GitHub README color scheme and comfortable reading measure.",
+            "Choose a GitHub palette and comfortable reading column width.",
             theme,
         ))
         .child(hairline_divider(theme))
-        // Theme mode preview cards
         .child(
             div()
                 .w_full()
@@ -947,7 +805,6 @@ fn render_appearance_tab(
                 ),
         )
         .child(hairline_divider(theme))
-        // Reading column width segmented control
         .child(render_column_width_picker(
             config.content_max_width,
             theme,
@@ -972,271 +829,174 @@ fn render_theme_preview_card(
     let p_md = preview.markdown;
     let p_syn = preview.syntax;
 
-    div()
+    let mut card = div()
         .id(id)
         .flex_1()
         .min_w_0()
-        .rounded(px(8.))
-        .border_2()
-        .border_color(if selected {
-            hsla_rgb(chrome.accent)
+        .rounded(px(RADIUS_CARD))
+        .border_1()
+        .border_color(hsla_rgb(if selected {
+            chrome.accent
         } else {
-            hsla_rgb(chrome.border)
-        })
+            chrome.border
+        }))
         .bg(hsla_rgb(chrome.titlebar_bg))
         .overflow_hidden()
         .cursor_pointer()
         .flex()
         .flex_col()
         .hover(move |s| {
-            if selected {
-                s.border_color(hsla_rgb(chrome.accent))
+            s.border_color(if selected {
+                hsla_rgb(chrome.accent)
             } else {
-                s.border_color(hsla_rgba(chrome.accent, 0x99))
-            }
+                hsla_rgba(chrome.accent, 0x88)
+            })
         })
-        .on_click(move |_, window, cx| {
-            on_select(mode, window, cx);
-        })
-        // Stylized mini GitHub README window wireframe rendered with real theme colors
-        .child(
-            div()
-                .w_full()
-                .h(px(114.))
-                .flex()
-                .flex_col()
-                .bg(hsla_rgb(p_md.canvas_bg))
-                // Mini titlebar strip
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(18.))
-                        .px(px(8.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .bg(hsla_rgb(p_chrome.titlebar_bg))
-                        .border_b_1()
-                        .border_color(hsla_rgb(p_chrome.border))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .w(px(5.))
-                                        .h(px(5.))
-                                        .rounded_full()
-                                        .bg(hsla_rgba(p_chrome.text_muted, 0x80)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(5.))
-                                        .h(px(5.))
-                                        .rounded_full()
-                                        .bg(hsla_rgba(p_chrome.text_muted, 0x55)),
-                                )
-                                .child(
-                                    div()
-                                        .w(px(5.))
-                                        .h(px(5.))
-                                        .rounded_full()
-                                        .bg(hsla_rgba(p_chrome.text_muted, 0x40)),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .w(px(46.))
-                                .h(px(5.))
-                                .rounded_full()
-                                .bg(hsla_rgba(p_chrome.text_muted, 0x55)),
-                        )
-                        .child(div().w(px(18.))),
-                )
-                // Mini README content body
-                .child(
-                    div()
-                        .flex_1()
-                        .w_full()
-                        .px(px(12.))
-                        .py(px(10.))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        // Mini H1 heading + hairline rule
-                        .child(
-                            div()
-                                .w_full()
-                                .pb(px(4.))
-                                .border_b_1()
-                                .border_color(hsla_rgb(p_md.heading_border))
-                                .child(
-                                    div()
-                                        .w(px(86.))
-                                        .h(px(7.))
-                                        .rounded(px(2.))
-                                        .bg(hsla_rgb(p_md.text)),
-                                ),
-                        )
-                        // Mini paragraph lines with a link accent segment
-                        .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.))
-                                        .child(
-                                            div()
-                                                .w(relative(0.62))
-                                                .h(px(4.))
-                                                .rounded(px(2.))
-                                                .bg(hsla_rgba(p_md.text, 0xB0)),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(relative(0.24))
-                                                .h(px(4.))
-                                                .rounded(px(2.))
-                                                .bg(hsla_rgb(p_md.link)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .w(relative(0.76))
-                                        .h(px(4.))
-                                        .rounded(px(2.))
-                                        .bg(hsla_rgba(p_md.text_muted, 0xB8)),
-                                ),
-                        )
-                        // Mini syntax-highlighted code block
-                        .child(
-                            div()
-                                .w_full()
-                                .mt(px(2.))
-                                .px(px(8.))
-                                .py(px(6.))
-                                .rounded(px(4.))
-                                .bg(hsla_rgb(p_md.code_block_bg))
-                                .border_1()
-                                .border_color(hsla_rgb(p_md.code_block_border))
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .child(
-                                            div()
-                                                .w(px(20.))
-                                                .h(px(4.))
-                                                .rounded(px(2.))
-                                                .bg(hsla_rgb(p_syn.keyword)),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(34.))
-                                                .h(px(4.))
-                                                .rounded(px(2.))
-                                                .bg(hsla_rgb(p_syn.function)),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(24.))
-                                                .h(px(4.))
-                                                .rounded(px(2.))
-                                                .bg(hsla_rgba(p_syn.plain, 0xB0)),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .pl(px(10.))
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(4.))
-                                        .child(
-                                            div()
-                                                .w(px(48.))
-                                                .h(px(4.))
-                                                .rounded(px(2.))
-                                                .bg(hsla_rgb(p_syn.string)),
-                                        )
-                                        .child(
-                                            div()
-                                                .w(px(26.))
-                                                .h(px(4.))
-                                                .rounded(px(2.))
-                                                .bg(hsla_rgb(p_syn.comment)),
-                                        ),
-                                ),
-                        ),
-                ),
-        )
-        // Card footer with title & selection badge
-        .child(
-            div()
-                .w_full()
-                .h(px(40.))
-                .px(px(12.))
-                .border_t_1()
-                .border_color(hsla_rgb(chrome.border_subtle))
-                .bg(hsla_rgb(chrome.titlebar_bg))
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .child(
-                            div()
-                                .text_size(px(12.5))
-                                .font_weight(if selected {
-                                    FontWeight::SEMIBOLD
-                                } else {
-                                    FontWeight::MEDIUM
-                                })
-                                .text_color(hsla_rgb(chrome.text))
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(hsla_rgb(chrome.text_muted))
-                                .child(subtitle),
-                        ),
-                )
-                .child(if selected {
-                    div()
-                        .w(px(18.))
-                        .h(px(18.))
-                        .rounded_full()
-                        .bg(hsla_rgb(chrome.accent))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(0xFFFFFF))
-                        .child("✓")
-                } else {
-                    div()
-                        .w(px(18.))
-                        .h(px(18.))
-                        .rounded_full()
-                        .border_1()
-                        .border_color(hsla_rgb(chrome.border))
-                }),
-        )
-        .into_any_element()
+        .on_click(move |_, window, cx| on_select(mode, window, cx));
+
+    if selected {
+        card = card.shadow(vec![BoxShadow {
+            color: hsla_rgba(chrome.accent, 0x4D),
+            offset: point(px(0.), px(0.)),
+            blur_radius: px(0.),
+            spread_radius: px(1.),
+            inset: false,
+        }]);
+    }
+
+    card.child(
+        // Stylized mini GitHub README wireframe using real theme colors.
+        div()
+            .w_full()
+            .h(px(110.))
+            .flex()
+            .flex_col()
+            .bg(hsla_rgb(p_md.canvas_bg))
+            .child(
+                div()
+                    .w_full()
+                    .h(px(18.))
+                    .px(px(8.))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .bg(hsla_rgb(p_chrome.titlebar_bg))
+                    .border_b_1()
+                    .border_color(hsla_rgb(p_chrome.border))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(3.))
+                            .child(wire_dot(hsla_rgba(p_chrome.text_muted, 0x80)))
+                            .child(wire_dot(hsla_rgba(p_chrome.text_muted, 0x55)))
+                            .child(wire_dot(hsla_rgba(p_chrome.text_muted, 0x3D))),
+                    )
+                    .child(wire_bar(44.0, 4.0, hsla_rgba(p_chrome.text_muted, 0x55)))
+                    .child(div().w(px(16.))),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .w_full()
+                    .px(px(12.))
+                    .py(px(10.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.))
+                    .child(
+                        div()
+                            .w_full()
+                            .pb(px(4.))
+                            .border_b_1()
+                            .border_color(hsla_rgb(p_md.heading_border))
+                            .child(wire_bar(84.0, 6.0, hsla_rgb(p_md.text))),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .child(wire_pct(0.62, 4.0, hsla_rgba(p_md.text, 0xB0)))
+                                    .child(wire_pct(0.24, 4.0, hsla_rgb(p_md.link))),
+                            )
+                            .child(wire_pct(0.74, 4.0, hsla_rgba(p_md.text_muted, 0xB8))),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .mt(px(2.))
+                            .px(px(8.))
+                            .py(px(6.))
+                            .rounded(px(RADIUS_CONTROL))
+                            .bg(hsla_rgb(p_md.code_block_bg))
+                            .border_1()
+                            .border_color(hsla_rgb(p_md.code_block_border))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.))
+                                    .child(wire_bar(20.0, 4.0, hsla_rgb(p_syn.keyword)))
+                                    .child(wire_bar(34.0, 4.0, hsla_rgb(p_syn.function)))
+                                    .child(wire_bar(24.0, 4.0, hsla_rgba(p_syn.plain, 0xB0))),
+                            )
+                            .child(
+                                div()
+                                    .pl(px(10.))
+                                    .flex()
+                                    .gap(px(4.))
+                                    .child(wire_bar(48.0, 4.0, hsla_rgb(p_syn.string)))
+                                    .child(wire_bar(24.0, 4.0, hsla_rgb(p_syn.comment))),
+                            ),
+                    ),
+            ),
+    )
+    .child(
+        div()
+            .w_full()
+            .h(px(40.))
+            .px(px(12.))
+            .border_t_1()
+            .border_color(hsla_rgb(chrome.border_subtle))
+            .bg(hsla_rgb(chrome.titlebar_bg))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .font_weight(if selected {
+                                FontWeight::SEMIBOLD
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(hsla_rgb(chrome.text))
+                            .child(title),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(hsla_rgb(chrome.text_muted))
+                            .child(subtitle),
+                    ),
+            )
+            .child(check_badge(selected, host_theme)),
+    )
+    .into_any_element()
 }
 
 fn render_column_width_picker(
@@ -1251,108 +1011,78 @@ fn render_column_width_picker(
         .flex()
         .flex_col()
         .gap(px(10.))
+        .child(setting_row(
+            setting_label(
+                "Reading Column Width",
+                "Maximum content width for centered Markdown prose and tables.",
+                theme,
+            ),
+            badge_pill(format!("{} px", current_width.round() as i32), theme),
+        ))
         .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .child(setting_label(
-                    "Reading Column Width",
-                    "Maximum content width for centered Markdown prose and tables.",
-                    theme,
-                ))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(8.))
-                        .py(px(3.))
-                        .rounded(px(5.))
-                        .bg(hsla_rgb(chrome.titlebar_bg))
-                        .border_1()
-                        .border_color(hsla_rgb(chrome.border_subtle))
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(hsla_rgb(chrome.text))
-                        .child(format!("{} px", current_width.round() as i32)),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .p(px(3.))
-                .rounded(px(7.))
-                .bg(hsla_rgb(chrome.titlebar_bg))
-                .border_1()
-                .border_color(hsla_rgb(chrome.border_subtle))
-                .flex()
-                .gap(px(3.))
-                .children(COLUMN_WIDTH_PRESETS.iter().enumerate().map(
-                    |(ix, &(label, width_text, width_px))| {
-                        let active = (current_width - width_px).abs() < 1.0;
-                        let on_click = Rc::clone(&on_set_width);
+            segmented_group(theme).children(COLUMN_WIDTH_PRESETS.iter().enumerate().map(
+                |(ix, &(label, width_text, width_px))| {
+                    let active = (current_width - width_px).abs() < 1.0;
+                    let on_click = Rc::clone(&on_set_width);
 
-                        div()
-                            .id(SharedString::from(format!("settings-col-width-{ix}")))
-                            .flex_1()
-                            .py(px(7.))
-                            .px(px(6.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(if active {
-                                hsla_rgb(chrome.accent)
+                    div()
+                        .id(SharedString::from(format!("settings-col-width-{ix}")))
+                        .flex_1()
+                        .py(px(6.))
+                        .px(px(6.))
+                        .rounded(px(RADIUS_CONTROL))
+                        .border_1()
+                        .border_color(if active {
+                            hsla_rgb(chrome.accent)
+                        } else {
+                            transparent()
+                        })
+                        .bg(if active {
+                            hsla_rgb(chrome.active_bg)
+                        } else {
+                            transparent()
+                        })
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(1.))
+                        .hover(move |s| {
+                            s.bg(hsla_rgb(if active {
+                                chrome.active_bg
                             } else {
-                                hsla_rgba(chrome.border_subtle, 0x00)
-                            })
-                            .bg(if active {
-                                hsla_rgb(chrome.active_bg)
-                            } else {
-                                hsla_rgba(chrome.titlebar_bg, 0x00)
-                            })
-                            .cursor_pointer()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(1.))
-                            .hover(move |s| {
-                                if active {
-                                    s.bg(hsla_rgb(chrome.active_bg))
+                                chrome.hover_bg
+                            }))
+                        })
+                        .on_click(move |_, window, cx| on_click(width_px, window, cx))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(if active {
+                                    FontWeight::SEMIBOLD
                                 } else {
-                                    s.bg(hsla_rgb(chrome.hover_bg))
-                                }
-                            })
-                            .on_click(move |_, window, cx| {
-                                on_click(width_px, window, cx);
-                            })
-                            .child(
-                                div()
-                                    .text_size(px(12.))
-                                    .font_weight(if active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::MEDIUM
-                                    })
-                                    .text_color(hsla_rgb(if active {
-                                        chrome.text
-                                    } else {
-                                        chrome.text_muted
-                                    }))
-                                    .child(label),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.5))
-                                    .text_color(hsla_rgb(if active {
-                                        chrome.accent
-                                    } else {
-                                        chrome.text_muted
-                                    }))
-                                    .child(width_text),
-                            )
-                    },
-                )),
+                                    FontWeight::MEDIUM
+                                })
+                                .text_color(hsla_rgb(if active {
+                                    chrome.text
+                                } else {
+                                    chrome.text_muted
+                                }))
+                                .child(label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(hsla_rgb(if active {
+                                    chrome.accent
+                                } else {
+                                    chrome.text_muted
+                                }))
+                                .child(width_text),
+                        )
+                },
+            )),
         )
         .into_any_element()
 }
@@ -1382,35 +1112,22 @@ fn render_typography_tab(
         config.mono_font.clone()
     };
 
-    div()
-        .id("settings-typography-scroll")
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .overflow_y_scroll()
-        .px(px(24.))
-        .py(px(20.))
-        .flex()
-        .flex_col()
-        .gap(px(16.))
+    tab_scroll_pane("settings-typography-scroll")
         .child(tab_header(
             "Typography",
             "Tune prose scale and choose installed Display and Monospace fonts.",
             theme,
         ))
-        // Live typography preview card
         .child(render_live_typography_preview(state, config, theme))
         .child(hairline_divider(theme))
-        // Base font size stepper + quick presets
         .child(render_font_size_section(config, theme, callbacks))
         .child(hairline_divider(theme))
-        // Display font & Code monospace font collapsible selector rows
         .child(
             div()
                 .w_full()
                 .flex()
                 .flex_col()
-                .gap(px(10.))
+                .gap(px(8.))
                 .child(render_font_family_row(
                     "settings-pick-body-font",
                     "settings-reset-body-font",
@@ -1446,29 +1163,26 @@ fn render_live_typography_preview(
     config: &AppConfig,
     theme: Theme,
 ) -> AnyElement {
-    let chrome = theme.chrome;
     let md = theme.markdown;
     let syn = theme.syntax;
     let body_font = state.effective_body_font(config);
     let mono_font = state.effective_mono_font(config);
 
-    // Reflect user's live size while clamping gracefully inside the modal preview card.
-    let body_px = config.font_size.clamp(11.0, 21.0);
-    let heading_px = (body_px * 1.28).clamp(14.0, 25.0);
-    let code_px = (body_px * 0.87).clamp(10.5, 18.0);
+    let body_px = config.font_size.clamp(11.0, 20.0);
+    let heading_px = (body_px * 1.25).clamp(13.5, 24.0);
+    let code_px = (body_px * 0.87).clamp(10.5, 17.5);
 
     div()
         .w_full()
-        .rounded(px(8.))
+        .rounded(px(RADIUS_CARD))
         .border_1()
-        .border_color(hsla_rgb(chrome.border))
+        .border_color(hsla_rgb(theme.chrome.border))
         .bg(hsla_rgb(md.canvas_bg))
         .px(px(14.))
-        .py(px(12.))
+        .py(px(11.))
         .flex()
         .flex_col()
-        .gap(px(8.))
-        // Preview heading + live badge
+        .gap(px(7.))
         .child(
             div()
                 .w_full()
@@ -1491,22 +1205,8 @@ fn render_live_typography_preview(
                         .text_color(hsla_rgb(md.text))
                         .child("Heading Preview"),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(6.))
-                        .py(px(2.))
-                        .rounded(px(4.))
-                        .bg(hsla_rgb(chrome.titlebar_bg))
-                        .border_1()
-                        .border_color(hsla_rgb(chrome.border_subtle))
-                        .text_size(px(9.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(hsla_rgb(chrome.text_muted))
-                        .child("LIVE PREVIEW"),
-                ),
+                .child(badge_pill("LIVE", theme)),
         )
-        // Body prose + inline code + CJK sample
         .child(
             div()
                 .w_full()
@@ -1522,7 +1222,7 @@ fn render_live_typography_preview(
                     div()
                         .px(px(5.))
                         .py(px(1.))
-                        .rounded(px(4.))
+                        .rounded(px(RADIUS_CONTROL))
                         .bg(hsla_rgb(md.inline_code_bg))
                         .font_family(mono_font.clone())
                         .text_size(px(code_px))
@@ -1531,16 +1231,15 @@ fn render_live_typography_preview(
                 )
                 .child("& 中文排版效果"),
         )
-        // Two-line syntax-highlighted monospace code preview box
         .child(
             div()
                 .w_full()
-                .rounded(px(6.))
+                .rounded(px(RADIUS_CONTROL))
                 .bg(hsla_rgb(md.code_block_bg))
                 .border_1()
                 .border_color(hsla_rgb(md.code_block_border))
                 .px(px(10.))
-                .py(px(8.))
+                .py(px(7.))
                 .font_family(mono_font)
                 .text_size(px(code_px))
                 .flex()
@@ -1549,7 +1248,6 @@ fn render_live_typography_preview(
                 .child(
                     div()
                         .flex()
-                        .items_center()
                         .child(div().text_color(hsla_rgb(syn.keyword)).child("fn "))
                         .child(div().text_color(hsla_rgb(syn.function)).child("main"))
                         .child(div().text_color(hsla_rgb(syn.punctuation)).child("() {")),
@@ -1558,7 +1256,6 @@ fn render_live_typography_preview(
                     div()
                         .pl(px(14.))
                         .flex()
-                        .items_center()
                         .child(div().text_color(hsla_rgb(syn.function)).child("println!"))
                         .child(div().text_color(hsla_rgb(syn.punctuation)).child("("))
                         .child(div().text_color(hsla_rgb(syn.string)).child("\"Hello\""))
@@ -1588,66 +1285,61 @@ fn render_font_size_section(
         .flex()
         .flex_col()
         .gap(px(10.))
-        // Main stepper row
-        .child(
+        .child(setting_row(
+            setting_label(
+                "Base Font Size",
+                "Scales document prose, headings, and code proportionally.",
+                theme,
+            ),
             div()
-                .w_full()
+                .flex_shrink_0()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .child(setting_label(
-                    "Base Font Size",
-                    "Scales document prose, headings, and code proportionally.",
+                .gap(px(6.))
+                .child(control_btn(
+                    "settings-font-dec",
+                    "−",
+                    can_zoom_out,
+                    false,
+                    true,
                     theme,
+                    move |window, cx| on_zoom_out(window, cx),
                 ))
                 .child(
                     div()
-                        .flex_shrink_0()
+                        .w(px(54.))
+                        .h(px(CONTROL_HEIGHT))
+                        .rounded(px(RADIUS_CONTROL))
+                        .border_1()
+                        .border_color(hsla_rgb(chrome.border_subtle))
+                        .bg(hsla_rgb(chrome.titlebar_bg))
                         .flex()
                         .items_center()
-                        .gap(px(6.))
-                        .child(stepper_button(
-                            "settings-font-dec",
-                            "−",
-                            can_zoom_out,
-                            theme,
-                            move |window, cx| on_zoom_out(window, cx),
-                        ))
-                        .child(
-                            div()
-                                .w(px(58.))
-                                .h(px(28.))
-                                .rounded(px(5.))
-                                .border_1()
-                                .border_color(hsla_rgb(chrome.border_subtle))
-                                .bg(hsla_rgb(chrome.titlebar_bg))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(hsla_rgb(chrome.text))
-                                .child(format!("{} px", config.font_size.round() as i32)),
-                        )
-                        .child(stepper_button(
-                            "settings-font-inc",
-                            "+",
-                            can_zoom_in,
-                            theme,
-                            move |window, cx| on_zoom_in(window, cx),
-                        ))
-                        .child(small_action_button(
-                            "settings-font-reset",
-                            "Reset",
-                            !is_default,
-                            false,
-                            theme,
-                            move |window, cx| on_reset_zoom(window, cx),
-                        )),
-                ),
-        )
-        // Quick preset pills
+                        .justify_center()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(hsla_rgb(chrome.text))
+                        .child(format!("{} px", config.font_size.round() as i32)),
+                )
+                .child(control_btn(
+                    "settings-font-inc",
+                    "+",
+                    can_zoom_in,
+                    false,
+                    true,
+                    theme,
+                    move |window, cx| on_zoom_in(window, cx),
+                ))
+                .child(control_btn(
+                    "settings-font-reset",
+                    "Reset",
+                    !is_default,
+                    false,
+                    false,
+                    theme,
+                    move |window, cx| on_reset_zoom(window, cx),
+                )),
+        ))
         .child(
             div()
                 .w_full()
@@ -1661,52 +1353,22 @@ fn render_font_size_section(
                         .text_color(hsla_rgb(chrome.text_muted))
                         .child("Quick presets"),
                 )
-                .child(div().flex().items_center().gap(px(6.)).children(
-                    FONT_SIZE_PRESETS.iter().enumerate().map(|(ix, &size)| {
-                        let active = (config.font_size - size).abs() < 0.25;
-                        let on_pick = Rc::clone(&on_set_font_size);
+                .child(
+                    segmented_group(theme).children(FONT_SIZE_PRESETS.iter().enumerate().map(
+                        |(ix, &size)| {
+                            let active = (config.font_size - size).abs() < 0.25;
+                            let on_pick = Rc::clone(&on_set_font_size);
 
-                        div()
-                            .id(SharedString::from(format!("settings-font-preset-{ix}")))
-                            .h(px(24.))
-                            .px(px(10.))
-                            .rounded(px(5.))
-                            .border_1()
-                            .border_color(hsla_rgb(if active {
-                                chrome.accent
-                            } else {
-                                chrome.border_subtle
-                            }))
-                            .bg(hsla_rgb(if active {
-                                chrome.active_bg
-                            } else {
-                                chrome.titlebar_bg
-                            }))
-                            .cursor_pointer()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(11.5))
-                            .font_weight(if active {
-                                FontWeight::SEMIBOLD
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(hsla_rgb(if active {
-                                chrome.text
-                            } else {
-                                chrome.text_muted
-                            }))
-                            .hover(move |s| {
-                                s.bg(hsla_rgb(chrome.hover_bg))
-                                    .text_color(hsla_rgb(chrome.text))
-                            })
-                            .on_click(move |_, window, cx| {
-                                on_pick(size, window, cx);
-                            })
-                            .child(format!("{} px", size as i32))
-                    }),
-                )),
+                            segment_btn(
+                                SharedString::from(format!("settings-font-preset-{ix}")),
+                                format!("{} px", size as i32),
+                                active,
+                                theme,
+                                move |window, cx| on_pick(size, window, cx),
+                            )
+                        },
+                    )),
+                ),
         )
         .into_any_element()
 }
@@ -1727,14 +1389,9 @@ fn render_font_family_row(
 ) -> AnyElement {
     let chrome = theme.chrome;
 
-    div()
-        .w_full()
+    surface_card(theme)
         .px(px(12.))
-        .py(px(10.))
-        .rounded(px(7.))
-        .border_1()
-        .border_color(hsla_rgb(chrome.border_subtle))
-        .bg(hsla_rgb(chrome.titlebar_bg))
+        .py(px(9.))
         .flex()
         .items_center()
         .justify_between()
@@ -1746,22 +1403,10 @@ fn render_font_family_row(
                 .flex()
                 .flex_col()
                 .gap(px(2.))
+                .child(setting_label(title, description, theme))
                 .child(
                     div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(hsla_rgb(chrome.text))
-                        .child(title),
-                )
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(hsla_rgb(chrome.text_muted))
-                        .child(description),
-                )
-                .child(
-                    div()
-                        .mt(px(3.))
+                        .mt(px(2.))
                         .min_w_0()
                         .overflow_hidden()
                         .whitespace_nowrap()
@@ -1784,20 +1429,22 @@ fn render_font_family_row(
                 .items_center()
                 .gap(px(6.))
                 .when(has_override, |el| {
-                    el.child(small_action_button(
+                    el.child(control_btn(
                         reset_id,
                         "Reset",
                         true,
+                        false,
                         false,
                         theme,
                         move |window, cx| on_reset_font(String::new(), window, cx),
                     ))
                 })
-                .child(small_action_button(
+                .child(control_btn(
                     pick_id,
                     "Change…",
                     true,
                     true,
+                    false,
                     theme,
                     move |window, cx| on_open_picker(Some(target), window, cx),
                 )),
@@ -1842,7 +1489,7 @@ fn render_font_picker_view(
         };
 
     let matched_count = fonts_source.len();
-    let item_count = matched_count + 1; // index 0 is always "System Default"
+    let item_count = matched_count + 1;
     let has_override = !selected_font.trim().is_empty();
     let search_query = state.search_query.clone();
     let search_focused = state.is_search_focused();
@@ -1854,7 +1501,6 @@ fn render_font_picker_view(
     let on_toggle_mono = Rc::clone(&callbacks.on_toggle_mono_show_all);
     let on_switch_body = Rc::clone(&callbacks.on_open_font_picker);
     let on_switch_mono = Rc::clone(&callbacks.on_open_font_picker);
-
     let on_pick_font: SettingsCallback<String> = match target {
         FontPickerTarget::Body => Rc::clone(&callbacks.on_select_body_font),
         FontPickerTarget::Mono => Rc::clone(&callbacks.on_select_mono_font),
@@ -1863,144 +1509,142 @@ fn render_font_picker_view(
 
     let fonts_for_list = Arc::clone(&fonts_source);
     let default_hint_for_list = default_hint.clone();
-    let font_list = uniform_list(
-        match target {
-            FontPickerTarget::Body => "settings-body-font-list",
-            FontPickerTarget::Mono => "settings-mono-font-list",
-        },
-        item_count,
-        move |range, _window, _cx| {
-            range
-                .map(|ix| {
-                    let is_default = ix == 0;
-                    let font_name = if is_default {
-                        String::new()
-                    } else {
-                        fonts_for_list.get(ix - 1).cloned().unwrap_or_default()
-                    };
-                    let display = if is_default {
-                        "System Default".to_string()
-                    } else {
-                        font_name.clone()
-                    };
-                    let is_selected = selected_font == font_name;
-                    let on_select = Rc::clone(&on_pick_font);
-                    let chosen = font_name.clone();
-                    let sample_family = if is_default {
-                        SharedString::from(".SystemUIFont")
-                    } else {
-                        SharedString::from(font_name.clone())
-                    };
+    let list_id = match target {
+        FontPickerTarget::Body => "settings-body-font-list",
+        FontPickerTarget::Mono => "settings-mono-font-list",
+    };
 
-                    div()
-                        .id(SharedString::from(format!("font-opt-{target:?}-{ix}")))
-                        .w_full()
-                        .h(px(32.))
-                        .px(px(10.))
-                        .rounded(px(5.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(10.))
-                        .cursor_pointer()
-                        .bg(if is_selected {
-                            hsla_rgb(chrome.active_bg)
-                        } else {
-                            hsla_rgba(chrome.panel_bg, 0x00)
-                        })
-                        .hover(move |s| s.bg(hsla_rgb(chrome.hover_bg)))
-                        .on_click(move |_, window, cx| {
-                            on_select(chosen.clone(), window, cx);
-                        })
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(8.))
-                                .child(
+    let font_list = uniform_list(list_id, item_count, move |range, _window, _cx| {
+        range
+            .map(|ix| {
+                let is_default = ix == 0;
+                let font_name = if is_default {
+                    String::new()
+                } else {
+                    fonts_for_list.get(ix - 1).cloned().unwrap_or_default()
+                };
+                let display = if is_default {
+                    "System Default".to_string()
+                } else {
+                    font_name.clone()
+                };
+                let is_selected = selected_font == font_name;
+                let on_select = Rc::clone(&on_pick_font);
+                let chosen = font_name.clone();
+                let sample_family = if is_default {
+                    SharedString::from(".SystemUIFont")
+                } else {
+                    SharedString::from(font_name.clone())
+                };
+
+                div()
+                    .id(SharedString::from(format!("font-opt-{target:?}-{ix}")))
+                    .w_full()
+                    .h(px(30.))
+                    .px(px(10.))
+                    .rounded(px(RADIUS_CONTROL))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.))
+                    .cursor_pointer()
+                    .bg(if is_selected {
+                        hsla_rgb(chrome.active_bg)
+                    } else {
+                        transparent()
+                    })
+                    .hover(move |s| s.bg(hsla_rgb(chrome.hover_bg)))
+                    .on_click(move |_, window, cx| on_select(chosen.clone(), window, cx))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(
+                                div()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(12.))
+                                    .font_weight(if is_selected {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(hsla_rgb(if is_selected {
+                                        chrome.text
+                                    } else {
+                                        chrome.text_muted
+                                    }))
+                                    .child(display),
+                            )
+                            .when(is_default, |el| {
+                                el.child(
                                     div()
-                                        .min_w_0()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_ellipsis()
-                                        .text_size(px(12.5))
-                                        .font_weight(if is_selected {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(hsla_rgb(if is_selected {
-                                            chrome.text
-                                        } else {
-                                            chrome.text_muted
-                                        }))
-                                        .child(display),
+                                        .flex_shrink_0()
+                                        .text_size(px(10.5))
+                                        .text_color(hsla_rgba(chrome.text_muted, 0xCC))
+                                        .child(default_hint_for_list.clone()),
                                 )
-                                .when(is_default, |el| {
-                                    el.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .text_size(px(10.5))
-                                            .text_color(hsla_rgba(chrome.text_muted, 0xCC))
-                                            .child(default_hint_for_list.clone()),
-                                    )
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .gap(px(10.))
-                                .when(!is_default, |el| {
-                                    el.child(
-                                        div()
-                                            .font_family(sample_family)
-                                            .text_size(px(11.5))
-                                            .text_color(hsla_rgba(chrome.text_muted, 0xCC))
-                                            .child("Aa 01"),
-                                    )
-                                })
-                                .child(
+                            }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(10.))
+                            .when(!is_default, |el| {
+                                el.child(
                                     div()
-                                        .w(px(14.))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .text_size(px(12.))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(hsla_rgb(chrome.accent))
-                                        .child(if is_selected { "✓" } else { "" }),
-                                ),
-                        )
-                })
-                .collect::<Vec<_>>()
-        },
-    )
+                                        .font_family(sample_family)
+                                        .text_size(px(11.5))
+                                        .text_color(hsla_rgba(chrome.text_muted, 0xCC))
+                                        .child("Aa 01"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .w(px(14.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(hsla_rgb(chrome.accent))
+                                    .child(if is_selected { "✓" } else { "" }),
+                            ),
+                    )
+            })
+            .collect::<Vec<_>>()
+    })
     .track_scroll(scroll_handle)
     .size_full();
 
-    let live_sample_family = match target {
-        FontPickerTarget::Body => state.effective_body_font(config),
-        FontPickerTarget::Mono => state.effective_mono_font(config),
-    };
-    let live_sample_text = match target {
-        FontPickerTarget::Body => "The quick brown fox jumps over the lazy dog · 中文排版效果",
-        FontPickerTarget::Mono => "fn parse(src: &str) -> Result<Doc, Error> { Ok(doc) }",
+    let (live_sample_family, live_sample_text) = match target {
+        FontPickerTarget::Body => (
+            state.effective_body_font(config),
+            "The quick brown fox jumps over the lazy dog · 中文排版效果",
+        ),
+        FontPickerTarget::Mono => (
+            state.effective_mono_font(config),
+            "fn parse(src: &str) -> Result<Doc, Error> { Ok(doc) }",
+        ),
     };
 
     div()
         .flex_1()
         .min_h_0()
         .w_full()
-        .px(px(24.))
-        .py(px(16.))
+        .px(px(CONTENT_PAD_X))
+        .py(px(14.))
         .flex()
         .flex_col()
         .gap(px(10.))
-        // Top navigation bar: Back + Font picker switcher + Reset
+        // Top navigation bar
         .child(
             div()
                 .w_full()
@@ -2014,17 +1658,18 @@ fn render_font_picker_view(
                         .flex()
                         .items_center()
                         .gap(px(8.))
-                        .child(small_action_button(
+                        .child(control_btn(
                             "settings-font-picker-back",
                             "← Back",
                             true,
+                            false,
                             false,
                             theme,
                             move |window, cx| on_back(None, window, cx),
                         ))
                         .child(
                             div()
-                                .text_size(px(13.5))
+                                .text_size(px(13.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(hsla_rgb(chrome.text))
                                 .child(title),
@@ -2036,26 +1681,19 @@ fn render_font_picker_view(
                         .items_center()
                         .gap(px(6.))
                         .when(has_override, |el| {
-                            el.child(small_action_button(
+                            el.child(control_btn(
                                 "settings-picker-reset-default",
-                                "Reset to Default",
+                                "Reset",
                                 true,
+                                false,
                                 false,
                                 theme,
                                 move |window, cx| on_reset_default(String::new(), window, cx),
                             ))
                         })
-                        // Quick switcher between Display and Code font pickers
                         .child(
-                            div()
-                                .p(px(2.))
-                                .rounded(px(5.))
-                                .bg(hsla_rgb(chrome.titlebar_bg))
-                                .border_1()
-                                .border_color(hsla_rgb(chrome.border_subtle))
-                                .flex()
-                                .gap(px(2.))
-                                .child(mini_segment(
+                            segmented_group(theme)
+                                .child(segment_btn(
                                     "settings-picker-switch-body",
                                     "Display",
                                     target == FontPickerTarget::Body,
@@ -2064,7 +1702,7 @@ fn render_font_picker_view(
                                         on_switch_body(Some(FontPickerTarget::Body), window, cx)
                                     },
                                 ))
-                                .child(mini_segment(
+                                .child(segment_btn(
                                     "settings-picker-switch-mono",
                                     "Code",
                                     target == FontPickerTarget::Mono,
@@ -2082,8 +1720,8 @@ fn render_font_picker_view(
                 .w_full()
                 .flex_shrink_0()
                 .px(px(12.))
-                .py(px(8.))
-                .rounded(px(6.))
+                .py(px(7.))
+                .rounded(px(RADIUS_CARD))
                 .bg(hsla_rgb(theme.markdown.canvas_bg))
                 .border_1()
                 .border_color(hsla_rgb(chrome.border_subtle))
@@ -2091,11 +1729,11 @@ fn render_font_picker_view(
                 .whitespace_nowrap()
                 .text_ellipsis()
                 .font_family(live_sample_family)
-                .text_size(px(config.font_size.clamp(12., 17.)))
+                .text_size(px(config.font_size.clamp(12., 16.5)))
                 .text_color(hsla_rgb(theme.markdown.text))
                 .child(live_sample_text),
         )
-        // Keyboard-filterable search input + monospace filter segmented toggle
+        // Search input + monospace filter toggle
         .child(
             div()
                 .w_full()
@@ -2103,15 +1741,14 @@ fn render_font_picker_view(
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                // Search input box
                 .child(
                     div()
                         .id("settings-font-search-box")
                         .flex_1()
                         .min_w_0()
-                        .h(px(32.))
+                        .h(px(SEARCH_HEIGHT))
                         .px(px(10.))
-                        .rounded(px(6.))
+                        .rounded(px(RADIUS_CARD))
                         .bg(hsla_rgb(chrome.titlebar_bg))
                         .border_1()
                         .border_color(hsla_rgb(if search_focused {
@@ -2133,51 +1770,30 @@ fn render_font_picker_view(
                                 .min_w_0()
                                 .flex()
                                 .items_center()
-                                .gap(px(6.))
                                 .overflow_hidden()
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .text_size(px(11.))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(hsla_rgb(if search_focused {
-                                            chrome.accent
-                                        } else {
-                                            chrome.text_muted
-                                        }))
-                                        .child("Filter"),
-                                )
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .overflow_hidden()
-                                        .whitespace_nowrap()
-                                        .text_size(px(12.5))
-                                        .text_color(hsla_rgb(if search_query.is_empty() {
-                                            chrome.text_muted
-                                        } else {
-                                            chrome.text
-                                        }))
-                                        .child(if search_query.is_empty() {
-                                            "Type to search installed fonts…".to_string()
-                                        } else {
-                                            search_query.clone()
-                                        })
-                                        .when(search_focused, |el| {
-                                            el.child(
-                                                div()
-                                                    .ml(px(1.))
-                                                    .w(px(1.5))
-                                                    .h(px(14.))
-                                                    .flex_shrink_0()
-                                                    .rounded_full()
-                                                    .bg(hsla_rgb(chrome.accent)),
-                                            )
-                                        }),
-                                ),
+                                .whitespace_nowrap()
+                                .text_size(px(12.))
+                                .text_color(hsla_rgb(if search_query.is_empty() {
+                                    chrome.text_muted
+                                } else {
+                                    chrome.text
+                                }))
+                                .child(if search_query.is_empty() {
+                                    "Search installed fonts…".to_string()
+                                } else {
+                                    search_query.clone()
+                                })
+                                .when(search_focused, |el| {
+                                    el.child(
+                                        div()
+                                            .ml(px(1.))
+                                            .w(px(1.5))
+                                            .h(px(13.))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(hsla_rgb(chrome.accent)),
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -2192,46 +1808,24 @@ fn render_font_picker_view(
                                         .child(format!("{matched_count} / {total_count}")),
                                 )
                                 .when(!search_query.is_empty(), |el| {
-                                    el.child(
-                                        div()
-                                            .id("settings-font-search-clear")
-                                            .w(px(18.))
-                                            .h(px(18.))
-                                            .rounded(px(4.))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .text_size(px(11.))
-                                            .text_color(hsla_rgb(chrome.text_muted))
-                                            .hover(move |s| {
-                                                s.bg(hsla_rgb(chrome.hover_bg))
-                                                    .text_color(hsla_rgb(chrome.text))
-                                            })
-                                            .on_click(move |_, window, cx| {
-                                                cx.stop_propagation();
-                                                on_clear_search(window, cx);
-                                            })
-                                            .child("✕"),
-                                    )
+                                    el.child(icon_close_button(
+                                        "settings-font-search-clear",
+                                        18.0,
+                                        10.0,
+                                        false,
+                                        theme,
+                                        move |window, cx| on_clear_search(window, cx),
+                                    ))
                                 }),
                         ),
                 )
-                // Monospace-only vs All-fonts segmented toggle
                 .when(target == FontPickerTarget::Mono, |el| {
                     let on_mono_only = Rc::clone(&on_toggle_mono);
                     let on_all_fonts = Rc::clone(&on_toggle_mono);
                     el.child(
-                        div()
+                        segmented_group(theme)
                             .flex_shrink_0()
-                            .p(px(2.))
-                            .rounded(px(6.))
-                            .bg(hsla_rgb(chrome.titlebar_bg))
-                            .border_1()
-                            .border_color(hsla_rgb(chrome.border_subtle))
-                            .flex()
-                            .gap(px(2.))
-                            .child(mini_segment(
+                            .child(segment_btn(
                                 "settings-mono-filter-only",
                                 "Monospace only",
                                 !show_all_for_mono,
@@ -2242,7 +1836,7 @@ fn render_font_picker_view(
                                     }
                                 },
                             ))
-                            .child(mini_segment(
+                            .child(segment_btn(
                                 "settings-mono-filter-all",
                                 "All fonts",
                                 show_all_for_mono,
@@ -2256,13 +1850,13 @@ fn render_font_picker_view(
                     )
                 }),
         )
-        // Virtualized font list filling remaining height
+        // Virtualized font list
         .child(
             div()
                 .flex_1()
                 .min_h(px(140.))
                 .w_full()
-                .rounded(px(6.))
+                .rounded(px(RADIUS_CARD))
                 .border_1()
                 .border_color(hsla_rgb(chrome.border_subtle))
                 .bg(hsla_rgb(chrome.panel_bg))
@@ -2283,69 +1877,41 @@ fn render_reading_tab(
     theme: Theme,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
-    let chrome = theme.chrome;
     let on_scroll = Rc::clone(&callbacks.on_toggle_code_wrap);
     let on_wrap = Rc::clone(&callbacks.on_toggle_code_wrap);
     let mono_font = state.effective_mono_font(config);
 
-    div()
-        .id("settings-reading-scroll")
-        .flex_1()
-        .min_h_0()
-        .w_full()
-        .overflow_y_scroll()
-        .px(px(24.))
-        .py(px(20.))
-        .flex()
-        .flex_col()
-        .gap(px(18.))
+    tab_scroll_pane("settings-reading-scroll")
         .child(tab_header(
             "Reading",
             "Configure code block line wrapping and review keyboard shortcuts.",
             theme,
         ))
         .child(hairline_divider(theme))
-        // Code Block Line Wrapping row
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(16.))
-                .child(setting_label(
-                    "Code Block Line Wrapping",
-                    "Wrap long code lines instead of showing a horizontal scrollbar.",
+        .child(setting_row(
+            setting_label(
+                "Code Block Line Wrapping",
+                "Wrap long code lines instead of showing a horizontal scrollbar.",
+                theme,
+            ),
+            segmented_group(theme)
+                .flex_shrink_0()
+                .child(segment_btn(
+                    "settings-code-wrap-scroll",
+                    "Horizontal Scroll",
+                    !config.code_wrap,
                     theme,
+                    move |window, cx| on_scroll(false, window, cx),
                 ))
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .p(px(3.))
-                        .rounded(px(6.))
-                        .bg(hsla_rgb(chrome.titlebar_bg))
-                        .border_1()
-                        .border_color(hsla_rgb(chrome.border_subtle))
-                        .flex()
-                        .gap(px(3.))
-                        .child(segment_option(
-                            "settings-code-wrap-scroll",
-                            "Horizontal Scroll",
-                            !config.code_wrap,
-                            theme,
-                            move |window, cx| on_scroll(false, window, cx),
-                        ))
-                        .child(segment_option(
-                            "settings-code-wrap-soft",
-                            "Soft Wrap",
-                            config.code_wrap,
-                            theme,
-                            move |window, cx| on_wrap(true, window, cx),
-                        )),
-                ),
-        )
+                .child(segment_btn(
+                    "settings-code-wrap-soft",
+                    "Soft Wrap",
+                    config.code_wrap,
+                    theme,
+                    move |window, cx| on_wrap(true, window, cx),
+                )),
+        ))
         .child(hairline_divider(theme))
-        // Keyboard Shortcuts cheat sheet
         .child(
             div()
                 .w_full()
@@ -2380,17 +1946,16 @@ fn render_shortcuts_table(mono_font: SharedString, theme: Theme) -> AnyElement {
 
     div()
         .w_full()
-        .rounded(px(7.))
+        .rounded(px(RADIUS_CARD))
         .border_1()
         .border_color(hsla_rgb(chrome.border_subtle))
         .overflow_hidden()
         .flex()
         .flex_col()
-        // Table column header
         .child(
             div()
                 .w_full()
-                .h(px(28.))
+                .h(px(26.))
                 .px(px(12.))
                 .bg(hsla_rgb(chrome.titlebar_bg))
                 .border_b_1()
@@ -2398,24 +1963,22 @@ fn render_shortcuts_table(mono_font: SharedString, theme: Theme) -> AnyElement {
                 .flex()
                 .items_center()
                 .justify_between()
-                .text_size(px(10.5))
+                .text_size(px(10.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(hsla_rgb(chrome.text_muted))
                 .child("ACTION")
                 .child("SHORTCUT"),
         )
-        // Shortcut rows
         .children(SHORTCUTS.iter().enumerate().map(|(ix, &(action, keys))| {
-            let alt_row = ix % 2 == 1;
             let is_last = ix + 1 == SHORTCUTS.len();
             let is_zoom_combo = keys.len() == 4 && keys[1] == "+";
 
             div()
                 .w_full()
-                .h(px(31.))
+                .h(px(28.))
                 .px(px(12.))
-                .bg(if alt_row {
-                    hsla_rgba(chrome.titlebar_bg, 0x80)
+                .bg(if ix % 2 == 1 {
+                    hsla_rgba(chrome.titlebar_bg, 0x66)
                 } else {
                     hsla_rgb(chrome.panel_bg)
                 })
@@ -2428,7 +1991,7 @@ fn render_shortcuts_table(mono_font: SharedString, theme: Theme) -> AnyElement {
                 .gap(px(12.))
                 .child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(px(11.5))
                         .text_color(hsla_rgb(chrome.text))
                         .child(action),
                 )
@@ -2448,33 +2011,15 @@ fn render_keycap_combo(
     mono_font: SharedString,
     theme: Theme,
 ) -> AnyElement {
-    let chrome = theme.chrome;
-
-    if is_zoom_combo {
-        // Render "Ctrl/Cmd + / - / 0" cleanly with styled keycaps
-        return div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .child(keycap_pill(keys[0], mono_font.clone(), theme))
-            .child(keycap_sep("+", theme))
-            .child(keycap_pill(keys[1], mono_font.clone(), theme))
-            .child(keycap_sep("/", theme))
-            .child(keycap_pill(keys[2], mono_font.clone(), theme))
-            .child(keycap_sep("/", theme))
-            .child(keycap_pill(keys[3], mono_font, theme))
-            .into_any_element();
-    }
-
     let mut row = div().flex_shrink_0().flex().items_center().gap(px(4.));
     for (idx, &key) in keys.iter().enumerate() {
         if idx > 0 {
+            let sep = if is_zoom_combo && idx >= 2 { "/" } else { "+" };
             row = row.child(
                 div()
-                    .text_size(px(10.5))
-                    .text_color(hsla_rgb(chrome.text_muted))
-                    .child("+"),
+                    .text_size(px(10.))
+                    .text_color(hsla_rgb(theme.chrome.text_muted))
+                    .child(sep),
             );
         }
         row = row.child(keycap_pill(key, mono_font.clone(), theme));
@@ -2482,35 +2027,55 @@ fn render_keycap_combo(
     row.into_any_element()
 }
 
-fn keycap_pill(label: &'static str, mono_font: SharedString, theme: Theme) -> AnyElement {
-    let chrome = theme.chrome;
-    div()
-        .px(px(6.))
-        .py(px(2.))
-        .rounded(px(4.))
-        .bg(hsla_rgb(chrome.titlebar_bg))
-        .border_1()
-        .border_b_2()
-        .border_color(hsla_rgb(chrome.border))
-        .font_family(mono_font)
-        .text_size(px(10.5))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(hsla_rgb(chrome.text))
-        .child(label)
-        .into_any_element()
-}
-
-fn keycap_sep(sep: &'static str, theme: Theme) -> AnyElement {
-    div()
-        .text_size(px(10.5))
-        .text_color(hsla_rgb(theme.chrome.text_muted))
-        .child(sep)
-        .into_any_element()
-}
-
 // ---------------------------------------------------------------------------
 // Shared UI Primitives
 // ---------------------------------------------------------------------------
+
+fn tab_scroll_pane(id: &'static str) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex_1()
+        .min_h_0()
+        .w_full()
+        .overflow_y_scroll()
+        .px(px(CONTENT_PAD_X))
+        .py(px(CONTENT_PAD_Y))
+        .flex()
+        .flex_col()
+        .gap(px(SECTION_GAP))
+}
+
+fn surface_card(theme: Theme) -> Div {
+    div()
+        .w_full()
+        .rounded(px(RADIUS_CARD))
+        .border_1()
+        .border_color(hsla_rgb(theme.chrome.border_subtle))
+        .bg(hsla_rgb(theme.chrome.titlebar_bg))
+}
+
+fn segmented_group(theme: Theme) -> Div {
+    div()
+        .p(px(2.))
+        .rounded(px(RADIUS_CARD))
+        .bg(hsla_rgb(theme.chrome.titlebar_bg))
+        .border_1()
+        .border_color(hsla_rgb(theme.chrome.border_subtle))
+        .flex()
+        .gap(px(2.))
+}
+
+fn setting_row(label: impl IntoElement, control: impl IntoElement) -> AnyElement {
+    div()
+        .w_full()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(14.))
+        .child(label)
+        .child(control)
+        .into_any_element()
+}
 
 fn tab_header(title: &'static str, subtitle: &'static str, theme: Theme) -> AnyElement {
     let chrome = theme.chrome;
@@ -2518,17 +2083,17 @@ fn tab_header(title: &'static str, subtitle: &'static str, theme: Theme) -> AnyE
         .w_full()
         .flex()
         .flex_col()
-        .gap(px(3.))
+        .gap(px(2.))
         .child(
             div()
-                .text_size(px(15.))
+                .text_size(px(14.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(hsla_rgb(chrome.text))
                 .child(title),
         )
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(px(11.5))
                 .text_color(hsla_rgb(chrome.text_muted))
                 .child(subtitle),
         )
@@ -2542,7 +2107,7 @@ fn setting_label(title: &'static str, description: &'static str, theme: Theme) -
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(2.))
+        .gap(px(1.))
         .child(
             div()
                 .text_size(px(12.5))
@@ -2552,7 +2117,7 @@ fn setting_label(title: &'static str, description: &'static str, theme: Theme) -
         )
         .child(
             div()
-                .text_size(px(11.5))
+                .text_size(px(11.))
                 .text_color(hsla_rgb(chrome.text_muted))
                 .child(description),
         )
@@ -2568,77 +2133,132 @@ fn hairline_divider(theme: Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn stepper_button(
+fn badge_pill(label: impl Into<SharedString>, theme: Theme) -> AnyElement {
+    let chrome = theme.chrome;
+    div()
+        .flex_shrink_0()
+        .px(px(6.))
+        .py(px(2.))
+        .rounded(px(RADIUS_CONTROL))
+        .bg(hsla_rgb(chrome.titlebar_bg))
+        .border_1()
+        .border_color(hsla_rgb(chrome.border_subtle))
+        .text_size(px(10.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(hsla_rgb(chrome.text_muted))
+        .child(label.into())
+        .into_any_element()
+}
+
+fn keycap_pill(label: &'static str, mono_font: SharedString, theme: Theme) -> AnyElement {
+    let chrome = theme.chrome;
+    div()
+        .px(px(5.5))
+        .py(px(1.5))
+        .rounded(px(RADIUS_CONTROL))
+        .bg(hsla_rgb(chrome.titlebar_bg))
+        .border_1()
+        .border_color(hsla_rgb(chrome.border))
+        .font_family(mono_font)
+        .text_size(px(10.))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(hsla_rgb(chrome.text))
+        .child(label)
+        .into_any_element()
+}
+
+fn check_badge(selected: bool, theme: Theme) -> AnyElement {
+    let chrome = theme.chrome;
+    if selected {
+        div()
+            .w(px(16.))
+            .h(px(16.))
+            .rounded_full()
+            .bg(hsla_rgb(chrome.accent))
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(10.))
+            .font_weight(FontWeight::BOLD)
+            .text_color(rgb(0xFFFFFF))
+            .child("✓")
+            .into_any_element()
+    } else {
+        div()
+            .w(px(16.))
+            .h(px(16.))
+            .rounded_full()
+            .border_1()
+            .border_color(hsla_rgb(chrome.border))
+            .into_any_element()
+    }
+}
+
+fn icon_close_button(
     id: &'static str,
-    label: &'static str,
-    enabled: bool,
+    size_px: f32,
+    icon_px: f32,
+    danger_hover: bool,
     theme: Theme,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let chrome = theme.chrome;
-    let mut el = div()
+    div()
         .id(id)
-        .w(px(28.))
-        .h(px(28.))
-        .rounded(px(5.))
-        .border_1()
-        .border_color(hsla_rgb(chrome.border_subtle))
-        .bg(hsla_rgb(chrome.titlebar_bg))
+        .w(px(size_px))
+        .h(px(size_px))
+        .rounded(px(RADIUS_CONTROL))
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(13.))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(hsla_rgb(if enabled {
-            chrome.text
-        } else {
-            chrome.text_muted
-        }));
-
-    if enabled {
-        el = el
-            .cursor_pointer()
-            .hover(move |s| {
+        .cursor_pointer()
+        .text_color(hsla_rgb(chrome.text_muted))
+        .hover(move |s| {
+            if danger_hover {
+                s.bg(hsla_rgb(chrome.close_hover_bg))
+                    .text_color(hsla_rgb(chrome.close_hover_fg))
+            } else {
                 s.bg(hsla_rgb(chrome.hover_bg))
-                    .border_color(hsla_rgb(chrome.border))
-            })
-            .on_click(move |_, window, cx| {
-                on_click(window, cx);
-            });
-    }
-
-    el.child(label).into_any_element()
+                    .text_color(hsla_rgb(chrome.text))
+            }
+        })
+        .on_click(move |_, window, cx| {
+            cx.stop_propagation();
+            on_click(window, cx);
+        })
+        .child(icon_svg(Icon::WindowClose, icon_px))
+        .into_any_element()
 }
 
-fn small_action_button(
+fn control_btn(
     id: &'static str,
     label: &'static str,
     enabled: bool,
     primary: bool,
+    square: bool,
     theme: Theme,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let chrome = theme.chrome;
     let mut el = div()
         .id(id)
-        .h(px(28.))
-        .px(px(10.))
-        .rounded(px(5.))
+        .h(px(CONTROL_HEIGHT))
+        .rounded(px(RADIUS_CONTROL))
         .border_1()
         .border_color(if primary && enabled {
-            hsla_rgba(chrome.accent, 0x99)
+            hsla_rgba(chrome.accent, 0x88)
         } else {
             hsla_rgb(chrome.border_subtle)
         })
         .bg(if primary && enabled {
-            hsla_rgba(chrome.accent, 0x22)
+            hsla_rgba(chrome.accent, 0x1E)
         } else {
             hsla_rgb(chrome.titlebar_bg)
         })
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(12.))
+        .text_size(px(if square { 13. } else { 11.5 }))
         .font_weight(if primary {
             FontWeight::SEMIBOLD
         } else {
@@ -2652,55 +2272,53 @@ fn small_action_button(
             chrome.text
         }));
 
+    el = if square {
+        el.w(px(CONTROL_HEIGHT))
+    } else {
+        el.px(px(10.))
+    };
+
     if enabled {
         el = el
             .cursor_pointer()
             .hover(move |s| {
                 if primary {
-                    s.bg(hsla_rgba(chrome.accent, 0x33))
+                    s.bg(hsla_rgba(chrome.accent, 0x30))
                         .border_color(hsla_rgb(chrome.accent))
                 } else {
                     s.bg(hsla_rgb(chrome.hover_bg))
                         .border_color(hsla_rgb(chrome.border))
                 }
             })
-            .on_click(move |_, window, cx| {
-                on_click(window, cx);
-            });
+            .on_click(move |_, window, cx| on_click(window, cx));
     }
 
     el.child(label).into_any_element()
 }
 
-fn segment_option(
-    id: &'static str,
-    label: &'static str,
+fn segment_btn(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
     active: bool,
     theme: Theme,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let chrome = theme.chrome;
     div()
-        .id(id)
-        .h(px(28.))
-        .px(px(11.))
-        .rounded(px(4.))
-        .border_1()
-        .border_color(if active {
-            hsla_rgb(chrome.accent)
-        } else {
-            hsla_rgba(chrome.border_subtle, 0x00)
-        })
+        .id(id.into())
+        .h(px(SEGMENT_HEIGHT))
+        .px(px(9.))
+        .rounded(px(RADIUS_CONTROL))
         .bg(if active {
             hsla_rgb(chrome.active_bg)
         } else {
-            hsla_rgba(chrome.titlebar_bg, 0x00)
+            transparent()
         })
         .cursor_pointer()
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.5))
+        .text_size(px(11.))
         .font_weight(if active {
             FontWeight::SEMIBOLD
         } else {
@@ -2719,59 +2337,24 @@ fn segment_option(
                     .text_color(hsla_rgb(chrome.text))
             }
         })
-        .on_click(move |_, window, cx| {
-            on_click(window, cx);
-        })
-        .child(label)
+        .on_click(move |_, window, cx| on_click(window, cx))
+        .child(label.into())
         .into_any_element()
 }
 
-fn mini_segment(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    theme: Theme,
-    on_click: impl Fn(&mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let chrome = theme.chrome;
-    div()
-        .id(id)
-        .h(px(24.))
-        .px(px(8.))
-        .rounded(px(4.))
-        .bg(if active {
-            hsla_rgb(chrome.active_bg)
-        } else {
-            hsla_rgba(chrome.titlebar_bg, 0x00)
-        })
-        .cursor_pointer()
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(11.))
-        .font_weight(if active {
-            FontWeight::SEMIBOLD
-        } else {
-            FontWeight::NORMAL
-        })
-        .text_color(hsla_rgb(if active {
-            chrome.text
-        } else {
-            chrome.text_muted
-        }))
-        .hover(move |s| {
-            if active {
-                s.bg(hsla_rgb(chrome.active_bg))
-            } else {
-                s.bg(hsla_rgb(chrome.hover_bg))
-                    .text_color(hsla_rgb(chrome.text))
-            }
-        })
-        .on_click(move |_, window, cx| {
-            on_click(window, cx);
-        })
-        .child(label)
-        .into_any_element()
+#[inline]
+fn wire_dot(color: Hsla) -> Div {
+    div().w(px(5.)).h(px(5.)).rounded_full().bg(color)
+}
+
+#[inline]
+fn wire_bar(w: f32, h: f32, color: Hsla) -> Div {
+    div().w(px(w)).h(px(h)).rounded(px(2.)).bg(color)
+}
+
+#[inline]
+fn wire_pct(w: f32, h: f32, color: Hsla) -> Div {
+    div().w(relative(w)).h(px(h)).rounded(px(2.)).bg(color)
 }
 
 #[cfg(test)]

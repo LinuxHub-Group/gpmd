@@ -11,9 +11,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    div, img, prelude::*, px, rgb, rgba, AnyElement, ClipboardItem, FontStyle, FontWeight,
-    HighlightStyle, Hsla, ObjectFit, ScrollHandle, SharedString, StrikethroughStyle, StyledText,
-    UnderlineStyle, WeakEntity,
+    div, img, prelude::*, px, relative, rgb, rgba, AnyElement, ClipboardItem, FontStyle,
+    FontWeight, HighlightStyle, Hsla, ObjectFit, ScrollHandle, SharedString, StrikethroughStyle,
+    StyledText, UnderlineStyle, WeakEntity,
 };
 use mdview::highlight::{highlight_str, HighlightToken, Language};
 use mdview::markdown::{flatten_spans, Block, TableAlign, TextSpan};
@@ -25,6 +25,8 @@ use crate::selectable_text::{SelectableText, TextSelection};
 
 /// Maximum number of highlighted code blocks retained in memory per open document.
 const HIGHLIGHT_CACHE_CAP: usize = 256;
+/// Compact height of the code block header bar (slimmer than the 36px window titlebar).
+const CODE_HEADER_HEIGHT: f32 = 26.;
 
 /// Converts a core [`Rgb`] color into a GPUI [`Hsla`] value.
 #[inline]
@@ -422,10 +424,14 @@ fn render_code_block(
     let app_for_wrap = ctx.app.clone();
     let wrap_btn = div()
         .id(SharedString::from(format!("wrap-code-{block_ix}")))
-        .px(px(8.))
-        .py(px(2.))
+        .h(px(19.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(7.))
         .rounded(px(4.))
-        .text_size(px(11.5))
+        .text_size(px(11.))
+        .line_height(px(11.))
         .cursor_pointer()
         .border_1()
         .border_color(hsla_from_rgb(if effective_wrap {
@@ -457,10 +463,14 @@ fn render_code_block(
     let app_for_copy = ctx.app.clone();
     let copy_btn = div()
         .id(SharedString::from(format!("copy-code-{block_ix}")))
-        .px(px(8.))
-        .py(px(2.))
+        .h(px(19.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .px(px(7.))
         .rounded(px(4.))
-        .text_size(px(11.5))
+        .text_size(px(11.))
+        .line_height(px(11.))
         .cursor_pointer()
         .border_1()
         .border_color(hsla_from_rgb(if is_copied {
@@ -503,7 +513,7 @@ fn render_code_block(
             .min_w_0()
             .whitespace_normal()
             .px(px(14.))
-            .py(px(12.))
+            .py(px(10.))
             .font_family(ctx.mono_font.clone())
             .text_size(px(code_size))
             .line_height(px(code_line_height))
@@ -524,26 +534,38 @@ fn render_code_block(
             .flex()
             .flex_col()
             .child(
+                // Use a flex row container with a `flex_none()` child so Taffy measures
+                // unwrapped text at MaxContent width instead of clamping it to the
+                // container's stretch width (which happens in Display::Block and pins
+                // `scroll_handle.max_offset().x` to 0). Keep padding on the inner child
+                // so `max_offset.x` matches the full padded content width exactly.
                 div()
                     .id(SharedString::from(format!("code-scroll-{block_ix}")))
                     .w_full()
                     .min_w_0()
+                    .flex()
                     .overflow_x_scroll()
                     .track_scroll(&scroll_handle)
                     .restrict_scroll_to_axis()
                     .whitespace_nowrap()
-                    .px(px(14.))
-                    .pt(px(12.))
-                    .pb(px(4.))
                     .font_family(ctx.mono_font.clone())
                     .text_size(px(code_size))
                     .line_height(px(code_line_height))
                     .text_color(hsla_from_rgb(syntax.plain))
-                    .child(code_body),
+                    .child(
+                        div()
+                            .flex_none()
+                            .min_w(relative(1.0))
+                            .px(px(14.))
+                            .pt(px(10.))
+                            .pb(px(2.))
+                            .child(code_body),
+                    ),
             )
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .px(px(4.))
                     .pb(px(2.))
                     .child(HorizontalScrollbar::new(
@@ -570,11 +592,11 @@ fn render_code_block(
             div()
                 .w_full()
                 .min_w_0()
+                .h(px(CODE_HEADER_HEIGHT))
                 .flex()
                 .items_center()
                 .justify_between()
-                .px(px(12.))
-                .py(px(6.))
+                .px(px(10.))
                 .border_b_1()
                 .border_color(hsla_from_rgb(chrome.border_subtle))
                 .bg(hsla_from_rgb(chrome.titlebar_bg))
@@ -583,17 +605,19 @@ fn render_code_block(
                         .min_w_0()
                         .flex()
                         .items_center()
-                        .gap(px(8.))
+                        .gap(px(6.))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(px(11.))
+                                .line_height(px(14.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(hsla_from_rgb(md.code_lang_text))
                                 .child(lang_label),
                         )
                         .child(
                             div()
-                                .text_size(px(11.))
+                                .text_size(px(10.5))
+                                .line_height(px(14.))
                                 .text_color(hsla_from_rgba(md.code_lang_text, 0xB0))
                                 .child(line_meta),
                         ),
@@ -603,7 +627,7 @@ fn render_code_block(
                         .flex_shrink_0()
                         .flex()
                         .items_center()
-                        .gap(px(6.))
+                        .gap(px(4.))
                         .child(wrap_btn)
                         .child(copy_btn),
                 ),

@@ -2,7 +2,9 @@
 
 //! Entry point for `mdview` — a lightweight, read-only, Zed-styled Markdown viewer built with GPUI.
 
+mod about;
 mod app;
+mod icons;
 mod render;
 mod scrollbar;
 mod selectable_text;
@@ -17,6 +19,7 @@ use gpui::{
 use gpui_platform::application;
 
 use crate::app::{bind_keys, MdViewApp, Quit};
+use crate::icons::Icons;
 
 fn parse_cli_arg() -> Option<PathBuf> {
     let arg = std::env::args_os().nth(1)?;
@@ -44,7 +47,7 @@ fn parse_cli_arg() -> Option<PathBuf> {
 fn main() {
     let initial_path = parse_cli_arg();
 
-    application().run(move |cx: &mut App| {
+    application().with_assets(Icons).run(move |cx: &mut App| {
         bind_keys(cx);
         cx.on_action(|_: &Quit, cx| cx.quit());
 

@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=mdview
+GenericName=Markdown Viewer
+Comment=Lightweight, read-only, Zed-styled Markdown viewer
+Exec=mdview %f
+Icon=mdview
+Terminal=false
+Categories=Utility;TextEditor;Viewer;
+MimeType=text/markdown;text/x-markdown;
+StartupWMClass=mdview
+Keywords=markdown;md;viewer;reader;

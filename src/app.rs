@@ -11,13 +11,17 @@ use std::sync::Arc;
 use gpui::{
     actions, div, list, point, prelude::*, px, rgba, AnyElement, App, BoxShadow, ClipboardItem,
     Context, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, PathPromptOptions,
-    ScrollHandle, SharedString, Task, Window, WindowControlArea,
+    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, PathPromptOptions, Pixels,
+    Point, ScrollHandle, SharedString, Task, Window, WindowControlArea,
 };
 use mdview::config::AppConfig;
 use mdview::markdown::{self, plain_text, Block, Document};
-use mdview::theme::{Theme, ThemeMode};
+use mdview::theme::{Rgb, Theme, ThemeMode};
 
+use crate::about::{
+    render_about_modal, render_shortcuts_modal, HelpModal, GITHUB_ISSUES_URL, GITHUB_REPO_URL,
+};
+use crate::icons::{icon_svg, Icon};
 use crate::render::{hsla_from_rgb, render_block, HighlightCache, RenderContext};
 use crate::scrollbar::{ListScrollbar, ScrollbarPalette, VerticalScrollbar, SCROLLBAR_TRACK_SIZE};
 use crate::selectable_text::TextSelection;
@@ -94,7 +98,7 @@ Jump directly to [Keyboard Shortcuts](#keyboard-shortcuts), [Syntax Highlighting
 - **Custom typography & reading width**: pick installed Display/Monospace fonts, theme, and column width from **Settings** (`Ctrl+,` / `Cmd+,`).
 - **0% idle CPU/GPU**: strictly event-driven rendering with background async file loading.
 
-> **Tip:** Click the **☀ / ☾** button in the titlebar or press `Ctrl+Shift+T` / `Cmd+Shift+T` to toggle between GitHub Dark and GitHub Light instantly.
+> **Tip:** Click the theme toggle button in the top-right titlebar or press `Ctrl+Shift+T` / `Cmd+Shift+T` to toggle between GitHub Dark and GitHub Light instantly.
 >
 > > Preferences are saved automatically to `~/.config/mdview/config.toml`.
 
@@ -173,6 +177,7 @@ pub enum LinkTarget {
 enum TopMenu {
     File,
     View,
+    Help,
 }
 
 /// Platform modifier label for menu shortcut hints.
@@ -183,6 +188,47 @@ const fn mod_key_label() -> &'static str {
     } else {
         "Ctrl"
     }
+}
+
+const TITLEBAR_HEIGHT: f32 = 36.;
+const STATUS_BAR_HEIGHT: f32 = 24.;
+const TITLEBAR_GAP: f32 = 4.;
+const SIDEBAR_TOGGLE_WIDTH: f32 = 28.;
+const FILE_MENU_WIDTH: f32 = 42.;
+const VIEW_MENU_WIDTH: f32 = 46.;
+const SETTINGS_MENU_WIDTH: f32 = 64.;
+const HELP_MENU_WIDTH: f32 = 44.;
+const WIN_CTRL_WIDTH: f32 = 46.;
+const MENU_DROPDOWN_WIDTH: f32 = 252.;
+const CONTEXT_MENU_WIDTH: f32 = 244.;
+const CONTEXT_MENU_HEIGHT: f32 = 264.;
+const POPUP_VIEWPORT_MARGIN: f32 = 8.;
+
+/// Computes the un-clamped left edge `x` coordinate for a top-bar dropdown menu.
+#[inline]
+const fn menu_anchor_x(menu: TopMenu, is_macos: bool) -> f32 {
+    let left_pad = if is_macos { 72. } else { 10. };
+    let file_x = left_pad + SIDEBAR_TOGGLE_WIDTH + TITLEBAR_GAP;
+    let view_x = file_x + FILE_MENU_WIDTH + TITLEBAR_GAP;
+    let settings_x = view_x + VIEW_MENU_WIDTH + TITLEBAR_GAP;
+    match menu {
+        TopMenu::File => file_x,
+        TopMenu::View => view_x,
+        TopMenu::Help => settings_x + SETTINGS_MENU_WIDTH + TITLEBAR_GAP,
+    }
+}
+
+/// Clamps a floating popup menu origin `(x, y)` so it stays within `(min_x..max_x, min_y..max_y)`.
+#[inline]
+fn clamp_popup_position(
+    (x, y): (f32, f32),
+    (popup_w, popup_h): (f32, f32),
+    (min_x, min_y, max_bound_x, max_bound_y): (f32, f32, f32, f32),
+    margin: f32,
+) -> (f32, f32) {
+    let max_x = (max_bound_x - popup_w - margin).max(min_x);
+    let max_y = (max_bound_y - popup_h - margin).max(min_y);
+    (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
 
 /// Root GPUI view for `mdview`.
@@ -202,6 +248,8 @@ pub struct MdViewApp {
     image_path_cache: Rc<RefCell<HashMap<String, Option<PathBuf>>>>,
     settings: SettingsState,
     open_menu: Option<TopMenu>,
+    context_menu: Option<Point<Pixels>>,
+    active_help_modal: Option<HelpModal>,
     show_outline: bool,
     show_settings: bool,
     loading: bool,
@@ -253,6 +301,8 @@ impl MdViewApp {
             image_path_cache: Rc::new(RefCell::new(HashMap::new())),
             settings,
             open_menu: None,
+            context_menu: None,
+            active_help_modal: None,
             show_outline: false,
             show_settings: false,
             loading: false,
@@ -284,7 +334,8 @@ impl MdViewApp {
         self.load_generation = self.load_generation.wrapping_add(1);
         let gen = self.load_generation;
         self.loading = true;
-        self.open_menu = None;
+        self.dismiss_menus();
+        self.active_help_modal = None;
         self.error_banner = None;
         self.status_notice = Some(format!(
             "Loading {}…",
@@ -389,7 +440,7 @@ impl MdViewApp {
 
     /// Opens the native OS file picker and loads the chosen Markdown file.
     pub fn prompt_open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_menu = None;
+        self.dismiss_menus();
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -411,7 +462,7 @@ impl MdViewApp {
 
     /// Reloads the currently open file from disk.
     pub fn reload_current_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.open_menu = None;
+        self.dismiss_menus();
         if let Some(path) = self.current_path.clone() {
             self.open_path(path, None, window, cx);
         }
@@ -511,12 +562,12 @@ impl MdViewApp {
 
     /// Toggles the global code-block line wrapping preference (`Alt+Z`).
     pub fn toggle_code_wrap(&mut self, cx: &mut Context<Self>) {
-        self.open_menu = None;
+        self.dismiss_menus();
         self.set_code_wrap(!self.config.code_wrap, cx);
     }
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
-        self.open_menu = None;
+        self.dismiss_menus();
         self.set_theme_mode(self.config.theme_mode.toggle(), cx);
     }
 
@@ -567,7 +618,7 @@ impl MdViewApp {
     }
 
     pub fn zoom_in(&mut self, cx: &mut Context<Self>) {
-        self.open_menu = None;
+        self.dismiss_menus();
         let prev = self.config.font_size;
         self.config.zoom_in();
         if (self.config.font_size - prev).abs() > f32::EPSILON {
@@ -577,7 +628,7 @@ impl MdViewApp {
     }
 
     pub fn zoom_out(&mut self, cx: &mut Context<Self>) {
-        self.open_menu = None;
+        self.dismiss_menus();
         let prev = self.config.font_size;
         self.config.zoom_out();
         if (self.config.font_size - prev).abs() > f32::EPSILON {
@@ -587,7 +638,7 @@ impl MdViewApp {
     }
 
     pub fn reset_zoom(&mut self, cx: &mut Context<Self>) {
-        self.open_menu = None;
+        self.dismiss_menus();
         let prev = self.config.font_size;
         self.config.reset_zoom();
         if (self.config.font_size - prev).abs() > f32::EPSILON {
@@ -596,11 +647,69 @@ impl MdViewApp {
         }
     }
 
-    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+    fn dismiss_menus(&mut self) {
         self.open_menu = None;
+        self.context_menu = None;
+    }
+
+    fn close_settings_quiet(&mut self) {
+        self.show_settings = false;
+        self.settings.set_font_picker(None);
+    }
+
+    fn toggle_top_menu(&mut self, menu: TopMenu, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if self.open_menu == Some(menu) {
+            self.open_menu = None;
+        } else {
+            self.active_help_modal = None;
+            self.close_settings_quiet();
+            self.open_menu = Some(menu);
+        }
+        cx.notify();
+    }
+
+    /// Loads the built-in Welcome Guide showcase document and resets scroll/path state.
+    pub fn open_welcome_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.load_generation = self.load_generation.wrapping_add(1);
+        self.loading = false;
+        self._load_task = None;
+        self.dismiss_menus();
+        self.active_help_modal = None;
+        self.close_settings_quiet();
+        self.status_notice = None;
+        let doc = markdown::parse(WELCOME_MARKDOWN);
+        self.apply_document(doc, None, None, window);
+        cx.notify();
+    }
+
+    fn open_help_modal(&mut self, modal: HelpModal, cx: &mut Context<Self>) {
+        self.dismiss_menus();
+        self.close_settings_quiet();
+        self.active_help_modal = Some(modal);
+        cx.notify();
+    }
+
+    fn close_help_modal(&mut self, cx: &mut Context<Self>) {
+        if self.active_help_modal.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn open_context_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.active_help_modal = None;
+        self.close_settings_quiet();
+        self.context_menu = Some(position);
+        cx.notify();
+    }
+
+    pub fn toggle_settings(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_menus();
         if self.show_settings {
             self.close_settings(cx);
         } else {
+            self.active_help_modal = None;
             self.show_settings = true;
             cx.notify();
         }
@@ -610,13 +719,12 @@ impl MdViewApp {
         if !self.show_settings {
             return;
         }
-        self.show_settings = false;
-        self.settings.set_font_picker(None);
+        self.close_settings_quiet();
         cx.notify();
     }
 
     pub fn toggle_outline(&mut self, cx: &mut Context<Self>) {
-        self.open_menu = None;
+        self.dismiss_menus();
         if self.outline.is_empty() {
             return;
         }
@@ -626,12 +734,17 @@ impl MdViewApp {
 
     /// Handles `Escape` with strict precedence:
     /// 1. Font search focus (handled earlier via `on_key_down` / `SettingsState::handle_key_down`)
-    /// 2. Open top-bar menu dropdown
-    /// 3. Settings modal
-    /// 4. Active text selection
-    /// 5. Error banner
+    /// 2. Context menu
+    /// 3. Open top-bar menu dropdown
+    /// 4. About / Keyboard Shortcuts modal
+    /// 5. Settings modal
+    /// 6. Active text selection
+    /// 7. Error banner
     pub fn close_drawers(&mut self, cx: &mut Context<Self>) {
-        if self.open_menu.take().is_some() {
+        if self.context_menu.take().is_some()
+            || self.open_menu.take().is_some()
+            || self.active_help_modal.take().is_some()
+        {
             cx.notify();
         } else if self.show_settings {
             self.close_settings(cx);
@@ -641,7 +754,7 @@ impl MdViewApp {
     }
 
     pub fn scroll_to_top(&mut self, cx: &mut Context<Self>) {
-        self.open_menu = None;
+        self.dismiss_menus();
         self.list_state.scroll_to(ListOffset {
             item_ix: 0,
             offset_in_item: px(0.),
@@ -761,29 +874,71 @@ impl MdViewApp {
 
         let file_active = self.open_menu == Some(TopMenu::File);
         let view_active = self.open_menu == Some(TopMenu::View);
-        let theme_icon = match self.config.theme_mode {
-            ThemeMode::Dark => "☀",
-            ThemeMode::Light => "☾",
+        let help_active = self.open_menu == Some(TopMenu::Help);
+        let has_outline = !self.outline.is_empty();
+        let outline_active = self.show_outline && has_outline;
+        let sidebar_icon = if outline_active {
+            Icon::PanelLeftOpen
+        } else {
+            Icon::PanelLeft
         };
-        let max_icon = if window.is_maximized() { "❐" } else { "□" };
+        let theme_icon = match self.config.theme_mode {
+            ThemeMode::Dark => Icon::Sun,
+            ThemeMode::Light => Icon::Moon,
+        };
+        let max_icon = if window.is_maximized() {
+            Icon::WindowRestore
+        } else {
+            Icon::WindowMaximize
+        };
+
+        let mut sidebar_btn = div()
+            .id("titlebar-sidebar-toggle")
+            .w(px(SIDEBAR_TOGGLE_WIDTH))
+            .h(px(24.))
+            .flex_shrink_0()
+            .rounded(px(4.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .bg(hsla_from_rgb(if outline_active {
+                chrome.active_bg
+            } else {
+                chrome.titlebar_bg
+            }))
+            .text_color(if !has_outline {
+                hsla_from_rgb(chrome.text_muted).opacity(0.45)
+            } else if outline_active {
+                hsla_from_rgb(chrome.text)
+            } else {
+                hsla_from_rgb(chrome.text_muted)
+            })
+            .child(icon_svg(sidebar_icon, 16.));
+
+        if has_outline {
+            sidebar_btn = sidebar_btn
+                .cursor_pointer()
+                .hover(move |s| {
+                    s.bg(hsla_from_rgb(chrome.hover_bg))
+                        .text_color(hsla_from_rgb(chrome.text))
+                })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.toggle_outline(cx);
+                }));
+        }
 
         let file_btn = menu_bar_button(
             "menu-btn-file",
             "File",
-            Some(42.),
+            Some(FILE_MENU_WIDTH),
             file_active,
             self.theme,
             cx.listener(|this, _, _, cx| {
-                this.open_menu = if this.open_menu == Some(TopMenu::File) {
-                    None
-                } else {
-                    Some(TopMenu::File)
-                };
-                cx.notify();
+                this.toggle_top_menu(TopMenu::File, cx);
             }),
         )
         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-            if *hovered && this.open_menu == Some(TopMenu::View) {
+            if *hovered && this.open_menu.is_some() && this.open_menu != Some(TopMenu::File) {
                 this.open_menu = Some(TopMenu::File);
                 cx.notify();
             }
@@ -792,20 +947,15 @@ impl MdViewApp {
         let view_btn = menu_bar_button(
             "menu-btn-view",
             "View",
-            Some(46.),
+            Some(VIEW_MENU_WIDTH),
             view_active,
             self.theme,
             cx.listener(|this, _, _, cx| {
-                this.open_menu = if this.open_menu == Some(TopMenu::View) {
-                    None
-                } else {
-                    Some(TopMenu::View)
-                };
-                cx.notify();
+                this.toggle_top_menu(TopMenu::View, cx);
             }),
         )
         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-            if *hovered && this.open_menu == Some(TopMenu::File) {
+            if *hovered && this.open_menu.is_some() && this.open_menu != Some(TopMenu::View) {
                 this.open_menu = Some(TopMenu::View);
                 cx.notify();
             }
@@ -814,7 +964,7 @@ impl MdViewApp {
         let settings_btn = menu_bar_button(
             "menu-btn-settings",
             "Settings",
-            None,
+            Some(SETTINGS_MENU_WIDTH),
             self.show_settings,
             self.theme,
             cx.listener(|this, _, _, cx| {
@@ -822,31 +972,35 @@ impl MdViewApp {
             }),
         );
 
+        let help_btn = menu_bar_button(
+            "menu-btn-help",
+            "Help",
+            Some(HELP_MENU_WIDTH),
+            help_active,
+            self.theme,
+            cx.listener(|this, _, _, cx| {
+                this.toggle_top_menu(TopMenu::Help, cx);
+            }),
+        )
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            if *hovered && this.open_menu.is_some() && this.open_menu != Some(TopMenu::Help) {
+                this.open_menu = Some(TopMenu::Help);
+                cx.notify();
+            }
+        }));
+
         let left_controls = div()
             .flex_shrink_0()
             .h_full()
             .pl(px(left_pad))
             .flex()
             .items_center()
-            .gap(px(4.))
-            .child(
-                div()
-                    .w(px(28.))
-                    .h(px(20.))
-                    .flex_shrink_0()
-                    .rounded(px(4.))
-                    .bg(hsla_from_rgb(chrome.active_bg))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(hsla_from_rgb(chrome.accent))
-                    .child("md"),
-            )
+            .gap(px(TITLEBAR_GAP))
+            .child(sidebar_btn)
             .child(file_btn)
             .child(view_btn)
-            .child(settings_btn);
+            .child(settings_btn)
+            .child(help_btn);
 
         let drag_region = div()
             .id("titlebar-drag-region")
@@ -862,7 +1016,7 @@ impl MdViewApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
-                    if this.open_menu.take().is_some() {
+                    if this.open_menu.take().is_some() || this.context_menu.take().is_some() {
                         cx.notify();
                     }
                     if ev.click_count >= 2 {
@@ -886,7 +1040,11 @@ impl MdViewApp {
             .when_some(parent_hint, |el, parent| {
                 el.child(
                     div()
-                        .flex_shrink_0()
+                        .min_w_0()
+                        .flex_shrink(1.0)
+                        .overflow_hidden()
+                        .whitespace_nowrap()
+                        .text_ellipsis()
                         .text_size(px(11.5))
                         .text_color(hsla_from_rgb(chrome.text_muted))
                         .child(format!("— {parent}")),
@@ -912,7 +1070,6 @@ impl MdViewApp {
             .items_center()
             .justify_center()
             .cursor_pointer()
-            .text_size(px(13.))
             .text_color(hsla_from_rgb(chrome.text_muted))
             .hover(move |s| {
                 s.bg(hsla_from_rgb(chrome.hover_bg))
@@ -921,7 +1078,7 @@ impl MdViewApp {
             .on_click(cx.listener(|this, _, _, cx| {
                 this.toggle_theme(cx);
             }))
-            .child(theme_icon);
+            .child(icon_svg(theme_icon, 16.));
 
         let mut right_controls = div()
             .flex_shrink_0()
@@ -932,74 +1089,38 @@ impl MdViewApp {
 
         if !is_macos {
             right_controls = right_controls
-                .child(
-                    div()
-                        .id("win-ctrl-min")
-                        .w(px(46.))
-                        .h(px(36.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(px(11.))
-                        .text_color(hsla_from_rgb(chrome.text_muted))
-                        .window_control_area(WindowControlArea::Min)
-                        .hover(move |s| {
-                            s.bg(hsla_from_rgb(chrome.hover_bg))
-                                .text_color(hsla_from_rgb(chrome.text))
-                        })
-                        .on_click(|_, window, _| {
-                            window.minimize_window();
-                        })
-                        .child("—"),
-                )
-                .child(
-                    div()
-                        .id("win-ctrl-max")
-                        .w(px(46.))
-                        .h(px(36.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(px(12.))
-                        .text_color(hsla_from_rgb(chrome.text_muted))
-                        .window_control_area(WindowControlArea::Max)
-                        .hover(move |s| {
-                            s.bg(hsla_from_rgb(chrome.hover_bg))
-                                .text_color(hsla_from_rgb(chrome.text))
-                        })
-                        .on_click(|_, window, _| {
-                            window.zoom_window();
-                        })
-                        .child(max_icon),
-                )
-                .child(
-                    div()
-                        .id("win-ctrl-close")
-                        .w(px(46.))
-                        .h(px(36.))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .text_size(px(11.5))
-                        .text_color(hsla_from_rgb(chrome.text_muted))
-                        .window_control_area(WindowControlArea::Close)
-                        .hover(move |s| {
-                            s.bg(hsla_from_rgb(chrome.close_hover_bg))
-                                .text_color(hsla_from_rgb(chrome.close_hover_fg))
-                        })
-                        .on_click(|_, window, _| {
-                            window.remove_window();
-                        })
-                        .child("✕"),
-                );
+                .child(window_control_button(
+                    "win-ctrl-min",
+                    Icon::WindowMinimize,
+                    WindowControlArea::Min,
+                    chrome.text_muted,
+                    chrome.hover_bg,
+                    chrome.text,
+                    |_, window, _| window.minimize_window(),
+                ))
+                .child(window_control_button(
+                    "win-ctrl-max",
+                    max_icon,
+                    WindowControlArea::Max,
+                    chrome.text_muted,
+                    chrome.hover_bg,
+                    chrome.text,
+                    |_, window, _| window.zoom_window(),
+                ))
+                .child(window_control_button(
+                    "win-ctrl-close",
+                    Icon::WindowClose,
+                    WindowControlArea::Close,
+                    chrome.text_muted,
+                    chrome.close_hover_bg,
+                    chrome.close_hover_fg,
+                    |_, window, _| window.remove_window(),
+                ));
         }
 
         div()
             .w_full()
-            .h(px(36.))
+            .h(px(TITLEBAR_HEIGHT))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -1012,44 +1133,40 @@ impl MdViewApp {
             .into_any_element()
     }
 
-    fn render_menu_dropdown(&self, menu: TopMenu, cx: &mut Context<Self>) -> AnyElement {
+    fn render_menu_dropdown(
+        &self,
+        menu: TopMenu,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let chrome = self.theme.chrome;
         let mod_key = mod_key_label();
-        let left_pad = if cfg!(target_os = "macos") { 72. } else { 10. };
-        let anchor_x = match menu {
-            TopMenu::File => left_pad + 32.,
-            TopMenu::View => left_pad + 78.,
-        };
-
-        let menu_shadows = vec![
-            BoxShadow {
-                color: rgba(0x00000048).into(),
-                offset: point(px(0.), px(10.)),
-                blur_radius: px(24.),
-                spread_radius: px(-2.),
-                inset: false,
-            },
-            BoxShadow {
-                color: rgba(0x00000024).into(),
-                offset: point(px(0.), px(2.)),
-                blur_radius: px(6.),
-                spread_radius: px(0.),
-                inset: false,
-            },
-        ];
+        let viewport = window.viewport_size();
+        let raw_anchor_x = menu_anchor_x(menu, cfg!(target_os = "macos"));
+        let (anchor_x, _) = clamp_popup_position(
+            (raw_anchor_x, TITLEBAR_HEIGHT + 1.),
+            (MENU_DROPDOWN_WIDTH, 0.),
+            (
+                POPUP_VIEWPORT_MARGIN,
+                TITLEBAR_HEIGHT + 1.,
+                f32::from(viewport.width),
+                f32::from(viewport.height),
+            ),
+            POPUP_VIEWPORT_MARGIN,
+        );
 
         let mut panel = div()
             .id("top-menu-dropdown")
             .absolute()
-            .top(px(37.))
+            .top(px(TITLEBAR_HEIGHT + 1.))
             .left(px(anchor_x))
-            .w(px(252.))
+            .w(px(MENU_DROPDOWN_WIDTH))
             .py(px(4.))
             .rounded(px(6.))
             .bg(hsla_from_rgb(chrome.menu_bg))
             .border_1()
             .border_color(hsla_from_rgb(chrome.border))
-            .shadow(menu_shadows)
+            .shadow(popup_shadows())
             .flex()
             .flex_col()
             .occlude();
@@ -1089,7 +1206,7 @@ impl MdViewApp {
                         true,
                         self.theme,
                         cx.listener(|this, _, _, cx| {
-                            this.open_menu = None;
+                            this.dismiss_menus();
                             cx.quit();
                         }),
                     ));
@@ -1182,10 +1299,74 @@ impl MdViewApp {
                         }),
                     ));
             }
+            TopMenu::Help => {
+                panel = panel
+                    .child(menu_item(
+                        "menu-help-welcome",
+                        "Welcome Guide",
+                        None,
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, window, cx| {
+                            this.open_welcome_guide(window, cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "menu-help-shortcuts",
+                        "Keyboard Shortcuts",
+                        None,
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_help_modal(HelpModal::Shortcuts, cx);
+                        }),
+                    ))
+                    .child(menu_separator(self.theme))
+                    .child(menu_item(
+                        "menu-help-github",
+                        "GitHub Repository",
+                        None,
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.dismiss_menus();
+                            cx.open_url(GITHUB_REPO_URL);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(menu_item(
+                        "menu-help-issue",
+                        "Report an Issue",
+                        None,
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.dismiss_menus();
+                            cx.open_url(GITHUB_ISSUES_URL);
+                            cx.notify();
+                        }),
+                    ))
+                    .child(menu_separator(self.theme))
+                    .child(menu_item(
+                        "menu-help-about",
+                        "About mdview",
+                        None,
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_help_modal(HelpModal::About, cx);
+                        }),
+                    ));
+            }
         }
 
-        // Transparent backdrop starts below the 36px titlebar so hovering between `File` and `View`
-        // switches menus smoothly while clicking anywhere in the document closes the menu.
+        // Transparent backdrop starts below the 36px titlebar so hovering between `File`, `View`,
+        // and `Help` switches menus smoothly while clicking anywhere in the document closes the menu.
         div()
             .id("top-menu-overlay")
             .absolute()
@@ -1194,7 +1375,7 @@ impl MdViewApp {
                 div()
                     .id("top-menu-backdrop")
                     .absolute()
-                    .top(px(36.))
+                    .top(px(TITLEBAR_HEIGHT))
                     .left_0()
                     .right_0()
                     .bottom_0()
@@ -1212,6 +1393,187 @@ impl MdViewApp {
                             cx.notify();
                         }),
                     ),
+            )
+            .child(panel)
+            .into_any_element()
+    }
+
+    fn render_context_menu(
+        &self,
+        pos: Point<Pixels>,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let chrome = self.theme.chrome;
+        let mod_key = mod_key_label();
+        let viewport = window.viewport_size();
+        let (x, y) = clamp_popup_position(
+            (f32::from(pos.x), f32::from(pos.y)),
+            (CONTEXT_MENU_WIDTH, CONTEXT_MENU_HEIGHT),
+            (
+                POPUP_VIEWPORT_MARGIN,
+                TITLEBAR_HEIGHT + 4.,
+                f32::from(viewport.width),
+                f32::from(viewport.height) - STATUS_BAR_HEIGHT,
+            ),
+            POPUP_VIEWPORT_MARGIN,
+        );
+
+        let has_selection = self.text_selection.has_selection();
+        let has_file = self.current_path.is_some();
+        let has_outline = !self.outline.is_empty();
+        let theme_switch_label = match self.config.theme_mode {
+            ThemeMode::Dark => "Switch to Light Theme",
+            ThemeMode::Light => "Switch to Dark Theme",
+        };
+
+        let panel = div()
+            .id("viewport-context-menu")
+            .absolute()
+            .top(px(y))
+            .left(px(x))
+            .w(px(CONTEXT_MENU_WIDTH))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(hsla_from_rgb(chrome.menu_bg))
+            .border_1()
+            .border_color(hsla_from_rgb(chrome.border))
+            .shadow(popup_shadows())
+            .flex()
+            .flex_col()
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .child(menu_item(
+                "ctx-copy",
+                "Copy",
+                Some(format!("{mod_key}+C")),
+                false,
+                has_selection,
+                self.theme,
+                cx.listener(|this, _, _, cx| {
+                    this.context_menu = None;
+                    this.copy_selection(cx);
+                    cx.notify();
+                }),
+            ))
+            .child(menu_separator(self.theme))
+            .child(menu_item(
+                "ctx-open-file",
+                "Open File…",
+                Some(format!("{mod_key}+O")),
+                false,
+                true,
+                self.theme,
+                cx.listener(|this, _, window, cx| {
+                    this.prompt_open_file(window, cx);
+                }),
+            ))
+            .child(menu_item(
+                "ctx-reload",
+                "Reload",
+                Some(format!("{mod_key}+R")),
+                false,
+                has_file,
+                self.theme,
+                cx.listener(|this, _, window, cx| {
+                    this.reload_current_file(window, cx);
+                }),
+            ))
+            .child(menu_separator(self.theme))
+            .child(menu_item(
+                "ctx-outline",
+                "Outline Sidebar",
+                Some(format!("{mod_key}+Shift+O")),
+                self.show_outline && has_outline,
+                has_outline,
+                self.theme,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_outline(cx);
+                }),
+            ))
+            .child(menu_item(
+                "ctx-code-wrap",
+                "Wrap Code Lines",
+                Some("Alt+Z".to_string()),
+                self.config.code_wrap,
+                true,
+                self.theme,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_code_wrap(cx);
+                }),
+            ))
+            .child(menu_item(
+                "ctx-theme",
+                theme_switch_label,
+                Some(format!("{mod_key}+Shift+T")),
+                false,
+                true,
+                self.theme,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_theme(cx);
+                }),
+            ))
+            .child(menu_separator(self.theme))
+            .child(menu_item(
+                "ctx-scroll-top",
+                "Scroll to Top",
+                Some("Home".to_string()),
+                false,
+                true,
+                self.theme,
+                cx.listener(|this, _, _, cx| {
+                    this.scroll_to_top(cx);
+                }),
+            ))
+            .child(menu_item(
+                "ctx-settings",
+                "Settings…",
+                Some(format!("{mod_key}+,")),
+                false,
+                true,
+                self.theme,
+                cx.listener(|this, _, _, cx| {
+                    this.toggle_settings(cx);
+                }),
+            ));
+
+        div()
+            .id("context-menu-overlay")
+            .absolute()
+            .inset_0()
+            .child(
+                div()
+                    .id("context-menu-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            if this.context_menu.take().is_some() {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            if this.context_menu.take().is_some() {
+                                cx.stop_propagation();
+                                cx.notify();
+                            }
+                        }),
+                    )
+                    .on_scroll(cx.listener(|this, _, _, cx| {
+                        if this.context_menu.take().is_some() {
+                            cx.notify();
+                        }
+                    })),
             )
             .child(panel)
             .into_any_element()
@@ -1308,11 +1670,13 @@ impl MdViewApp {
                     .child(
                         div()
                             .id("outline-close-btn")
-                            .px(px(5.))
-                            .py(px(1.))
+                            .w(px(22.))
+                            .h(px(22.))
                             .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
                             .cursor_pointer()
-                            .text_size(px(12.5))
                             .text_color(hsla_from_rgb(chrome.text_muted))
                             .hover(move |s| {
                                 s.bg(hsla_from_rgb(chrome.hover_bg))
@@ -1322,7 +1686,7 @@ impl MdViewApp {
                                 this.show_outline = false;
                                 cx.notify();
                             }))
-                            .child("×"),
+                            .child(icon_svg(Icon::WindowClose, 10.)),
                     ),
             )
             .child(
@@ -1365,7 +1729,7 @@ impl MdViewApp {
 
         div()
             .w_full()
-            .h(px(24.))
+            .h(px(STATUS_BAR_HEIGHT))
             .flex_shrink_0()
             .px(px(12.))
             .flex()
@@ -1492,6 +1856,18 @@ impl MdViewApp {
                     }
                 }),
             )
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, ev: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.open_context_menu(ev.position, cx);
+                }),
+            )
+            .on_scroll(cx.listener(|this, _, _, cx| {
+                if this.context_menu.take().is_some() {
+                    cx.notify();
+                }
+            }))
             .when_some(self.error_banner.as_ref(), |el, err_msg| {
                 el.child(
                     div()
@@ -1622,7 +1998,28 @@ impl Render for MdViewApp {
             )
             .child(self.render_status_bar())
             .when_some(self.open_menu, |el, menu| {
-                el.child(self.render_menu_dropdown(menu, cx))
+                el.child(self.render_menu_dropdown(menu, window, cx))
+            })
+            .when_some(self.context_menu, |el, pos| {
+                el.child(self.render_context_menu(pos, window, cx))
+            })
+            .when_some(self.active_help_modal, |el, modal| {
+                let close_entity = cx.entity().downgrade();
+                let on_close = Rc::new(move |_window: &mut Window, cx: &mut App| {
+                    let _ = close_entity.update(cx, |view, cx| view.close_help_modal(cx));
+                });
+                match modal {
+                    HelpModal::About => {
+                        let on_open_url =
+                            Rc::new(|url: &'static str, _window: &mut Window, cx: &mut App| {
+                                cx.open_url(url);
+                            });
+                        el.child(render_about_modal(self.theme, on_close, on_open_url))
+                    }
+                    HelpModal::Shortcuts => {
+                        el.child(render_shortcuts_modal(self.theme, on_close))
+                    }
+                }
             })
             .when(self.show_settings, |el| {
                 let callbacks = self.build_settings_callbacks(cx);
@@ -1634,6 +2031,30 @@ impl Render for MdViewApp {
                 ))
             })
     }
+}
+
+fn window_control_button(
+    id: &'static str,
+    icon: Icon,
+    area: WindowControlArea,
+    fg: Rgb,
+    hover_bg: Rgb,
+    hover_fg: Rgb,
+    on_click: impl Fn(&gpui::ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    div()
+        .id(id)
+        .w(px(WIN_CTRL_WIDTH))
+        .h_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .text_color(hsla_from_rgb(fg))
+        .window_control_area(area)
+        .hover(move |s| s.bg(hsla_from_rgb(hover_bg)).text_color(hsla_from_rgb(hover_fg)))
+        .on_click(on_click)
+        .child(icon_svg(icon, 12.))
 }
 
 fn menu_bar_button(
@@ -1755,6 +2176,25 @@ fn menu_separator(theme: Theme) -> AnyElement {
         .h(px(1.))
         .bg(hsla_from_rgb(theme.chrome.border_subtle))
         .into_any_element()
+}
+
+fn popup_shadows() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: rgba(0x00000048).into(),
+            offset: point(px(0.), px(10.)),
+            blur_radius: px(24.),
+            spread_radius: px(-2.),
+            inset: false,
+        },
+        BoxShadow {
+            color: rgba(0x00000024).into(),
+            offset: point(px(0.), px(2.)),
+            blur_radius: px(6.),
+            spread_radius: px(0.),
+            inset: false,
+        },
+    ]
 }
 
 /// Extracts heading entries and an anchor-id-to-block-index lookup map from a parsed [`Document`].
@@ -1884,6 +2324,54 @@ mod tests {
         assert_eq!(
             pick_dropped_markdown_path(&paths),
             Some(PathBuf::from("/tmp/notes.md"))
+        );
+    }
+
+    #[test]
+    fn menu_anchor_x_aligns_file_view_and_help() {
+        let file = menu_anchor_x(TopMenu::File, false);
+        let view = menu_anchor_x(TopMenu::View, false);
+        let help = menu_anchor_x(TopMenu::Help, false);
+        assert_eq!(file, 10. + SIDEBAR_TOGGLE_WIDTH + TITLEBAR_GAP);
+        assert_eq!(view, file + FILE_MENU_WIDTH + TITLEBAR_GAP);
+        assert_eq!(
+            help,
+            view + VIEW_MENU_WIDTH + TITLEBAR_GAP + SETTINGS_MENU_WIDTH + TITLEBAR_GAP
+        );
+
+        assert_eq!(menu_anchor_x(TopMenu::File, true) - file, 62.);
+        assert_eq!(menu_anchor_x(TopMenu::View, true) - view, 62.);
+        assert_eq!(menu_anchor_x(TopMenu::Help, true) - help, 62.);
+    }
+
+    #[test]
+    fn clamp_popup_position_keeps_menu_inside_viewport() {
+        let usable_h = 760. - STATUS_BAR_HEIGHT;
+        let bounds = (POPUP_VIEWPORT_MARGIN, TITLEBAR_HEIGHT + 4., 1060., usable_h);
+        let menu_size = (CONTEXT_MENU_WIDTH, CONTEXT_MENU_HEIGHT);
+        // Interior position stays unchanged.
+        assert_eq!(
+            clamp_popup_position((200., 180.), menu_size, bounds, POPUP_VIEWPORT_MARGIN),
+            (200., 180.)
+        );
+        // Right/bottom edges clamp with uniform 8px margin inside the document viewport.
+        assert_eq!(
+            clamp_popup_position((1040., 750.), menu_size, bounds, POPUP_VIEWPORT_MARGIN),
+            (
+                1060. - CONTEXT_MENU_WIDTH - POPUP_VIEWPORT_MARGIN,
+                usable_h - CONTEXT_MENU_HEIGHT - POPUP_VIEWPORT_MARGIN
+            )
+        );
+        // Above titlebar or left of margin clamps to minimum safe origin.
+        assert_eq!(
+            clamp_popup_position((-10., 12.), menu_size, bounds, POPUP_VIEWPORT_MARGIN),
+            (POPUP_VIEWPORT_MARGIN, TITLEBAR_HEIGHT + 4.)
+        );
+        // Tiny viewport smaller than menu still pins safely to min_x / min_y.
+        let tiny_bounds = (POPUP_VIEWPORT_MARGIN, TITLEBAR_HEIGHT + 4., 180., 200.);
+        assert_eq!(
+            clamp_popup_position((100., 100.), menu_size, tiny_bounds, POPUP_VIEWPORT_MARGIN),
+            (POPUP_VIEWPORT_MARGIN, TITLEBAR_HEIGHT + 4.)
         );
     }
 }

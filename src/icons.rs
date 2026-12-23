@@ -1,0 +1,147 @@
+//! Embedded monochrome SVG icons served through GPUI's [`AssetSource`].
+//!
+//! GPUI rasterizes SVG assets as alpha masks via `usvg`/`resvg` and tints them using the
+//! active inherited `text_color`, giving crisp, platform-independent icons at any DPI scale
+//! without adding any extra Cargo dependencies.
+
+use std::borrow::Cow;
+
+use gpui::{px, svg, AssetSource, Result, SharedString, Styled, Svg};
+
+/// Bundled vector icons rendered inside application chrome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Icon {
+    PanelLeft,
+    PanelLeftOpen,
+    Sun,
+    Moon,
+    WindowMinimize,
+    WindowMaximize,
+    WindowRestore,
+    WindowClose,
+}
+
+impl Icon {
+    /// All bundled icons exposed through [`Icons`].
+    pub const ALL: &'static [Icon] = &[
+        Self::PanelLeft,
+        Self::PanelLeftOpen,
+        Self::Sun,
+        Self::Moon,
+        Self::WindowMinimize,
+        Self::WindowMaximize,
+        Self::WindowRestore,
+        Self::WindowClose,
+    ];
+
+    /// Asset path used by [`gpui::Svg::path`] and [`AssetSource::load`].
+    #[inline]
+    pub const fn path(self) -> &'static str {
+        match self {
+            Self::PanelLeft => "icons/panel-left.svg",
+            Self::PanelLeftOpen => "icons/panel-left-open.svg",
+            Self::Sun => "icons/sun.svg",
+            Self::Moon => "icons/moon.svg",
+            Self::WindowMinimize => "icons/window-minimize.svg",
+            Self::WindowMaximize => "icons/window-maximize.svg",
+            Self::WindowRestore => "icons/window-restore.svg",
+            Self::WindowClose => "icons/window-close.svg",
+        }
+    }
+
+    #[inline]
+    const fn bytes(self) -> &'static [u8] {
+        match self {
+            Self::PanelLeft => include_bytes!("../assets/icons/panel-left.svg"),
+            Self::PanelLeftOpen => include_bytes!("../assets/icons/panel-left-open.svg"),
+            Self::Sun => include_bytes!("../assets/icons/sun.svg"),
+            Self::Moon => include_bytes!("../assets/icons/moon.svg"),
+            Self::WindowMinimize => include_bytes!("../assets/icons/window-minimize.svg"),
+            Self::WindowMaximize => include_bytes!("../assets/icons/window-maximize.svg"),
+            Self::WindowRestore => include_bytes!("../assets/icons/window-restore.svg"),
+            Self::WindowClose => include_bytes!("../assets/icons/window-close.svg"),
+        }
+    }
+
+    fn from_path(path: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|icon| icon.path() == path)
+    }
+}
+
+/// Asset path for the embedded full-color application icon PNG (`assets/icon.png`).
+pub const APP_ICON_PATH: &str = "icon.png";
+
+const APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon.png");
+
+/// Zero-size [`AssetSource`] serving embedded monochrome SVG icons and the app icon PNG from memory.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Icons;
+
+impl AssetSource for Icons {
+    fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        if path == APP_ICON_PATH {
+            return Ok(Some(Cow::Borrowed(APP_ICON_PNG)));
+        }
+        Ok(Icon::from_path(path).map(|icon| Cow::Borrowed(icon.bytes())))
+    }
+
+    fn list(&self, path: &str) -> Result<Vec<SharedString>> {
+        let prefix = path.trim_end_matches('/');
+        let mut items: Vec<SharedString> = Icon::ALL
+            .iter()
+            .filter(|icon| prefix.is_empty() || icon.path().starts_with(prefix))
+            .map(|icon| SharedString::from(icon.path()))
+            .collect();
+        if prefix.is_empty() || APP_ICON_PATH.starts_with(prefix) {
+            items.push(SharedString::from(APP_ICON_PATH));
+        }
+        Ok(items)
+    }
+}
+
+/// Creates a square [`Svg`] icon element sized in logical pixels.
+///
+/// Intentionally omits an explicit `text_color` so it inherits both resting and hover
+/// colors from its parent control container.
+#[inline]
+pub fn icon_svg(icon: Icon, size_px: f32) -> Svg {
+    svg().path(icon.path()).size(px(size_px)).flex_shrink_0()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_icons_load_embedded_svg_bytes() {
+        for &icon in Icon::ALL {
+            let loaded = Icons
+                .load(icon.path())
+                .expect("asset load should succeed")
+                .expect("icon bytes should exist");
+            let text = std::str::from_utf8(&loaded).expect("icon SVG must be valid UTF-8");
+            assert!(
+                text.contains("<svg") && text.contains("</svg>"),
+                "invalid SVG content for {}",
+                icon.path()
+            );
+        }
+    }
+
+    #[test]
+    fn unknown_asset_returns_none_and_list_includes_icons() {
+        assert!(Icons.load("icons/does-not-exist.svg").unwrap().is_none());
+        let listed = Icons.list("icons").unwrap();
+        assert_eq!(listed.len(), Icon::ALL.len());
+    }
+
+    #[test]
+    fn app_icon_png_loads_from_asset_source() {
+        let bytes = Icons
+            .load(APP_ICON_PATH)
+            .expect("app icon load should succeed")
+            .expect("app icon bytes should exist");
+        assert!(bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(Icons.list("").unwrap().contains(&SharedString::from(APP_ICON_PATH)));
+    }
+}

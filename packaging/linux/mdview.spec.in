@@ -1,0 +1,80 @@
+# Disable debuginfo subpackage and re-stripping because Cargo already strips release binaries.
+%global debug_package %{nil}
+%global __strip /bin/true
+%global __brp_check_rpaths %{nil}
+
+# Use explicit cross-distro runtime dependencies instead of host ELF auto-probes
+# so RPMs built on Ubuntu install cleanly on Fedora, RHEL, AlmaLinux, and openSUSE.
+AutoReqProv:    no
+
+Name:           mdview
+Version:        __RPM_VERSION__
+Release:        __RPM_RELEASE__%{?dist}
+Summary:        Lightweight, read-only, Zed-styled Markdown viewer
+
+License:        MIT
+URL:            https://github.com/Xakura/mdview
+
+Source0:        mdview
+Source1:        mdview.desktop
+Source2:        icon.png
+Source3:        icon.svg
+Source4:        LICENSE
+Source5:        README.md
+
+BuildArch:      __RPM_ARCH__
+
+Requires:       glibc
+Requires:       fontconfig
+Requires:       libxkbcommon
+Requires:       libxkbcommon-x11
+Requires:       libxcb
+Requires:       libwayland-client
+Requires:       vulkan-loader
+
+%description
+mdview is a fast, read-only Markdown viewer built with Rust and GPUI.
+It supports Light/Dark themes, heading outline navigation, lazy syntax
+highlighting, real text selection, and custom scrollbars with 0% idle usage.
+
+%prep
+%setup -c -T
+cp -a %{SOURCE0} %{SOURCE1} %{SOURCE2} %{SOURCE3} %{SOURCE4} %{SOURCE5} .
+
+%build
+# Binary is prebuilt with cargo build --release.
+
+%install
+rm -rf %{buildroot}
+install -D -m 0755 mdview %{buildroot}%{_bindir}/mdview
+install -D -m 0644 mdview.desktop %{buildroot}%{_datadir}/applications/mdview.desktop
+install -D -m 0644 icon.png %{buildroot}%{_datadir}/icons/hicolor/512x512/apps/mdview.png
+install -D -m 0644 icon.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/mdview.svg
+
+%post
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q %{_datadir}/applications || :
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f %{_datadir}/icons/hicolor || :
+fi
+
+%postun
+if command -v update-desktop-database >/dev/null 2>&1; then
+  update-desktop-database -q %{_datadir}/applications || :
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+  gtk-update-icon-cache -q -t -f %{_datadir}/icons/hicolor || :
+fi
+
+%files
+%license LICENSE
+%doc README.md
+%attr(0755, root, root) %{_bindir}/mdview
+%{_datadir}/applications/mdview.desktop
+%{_datadir}/icons/hicolor/512x512/apps/mdview.png
+%{_datadir}/icons/hicolor/scalable/apps/mdview.svg
+
+%changelog
+* __CHANGELOG_DATE__ Xakura <https://github.com/Xakura/mdview> - __RPM_VERSION__-__RPM_RELEASE__
+- Packaged mdview __RAW_VERSION__

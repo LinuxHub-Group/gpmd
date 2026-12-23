@@ -41,15 +41,52 @@ jobs:
         with:
           key: windows-x86_64
 
+      - name: Extract version
+        shell: pwsh
+        run: |
+          $cargoToml = Get-Content Cargo.toml -Raw
+          if ($cargoToml -match '(?m)^version\s*=\s*"([^"]+)"') {
+            $ver = $matches[1]
+          } else {
+            throw "Failed to extract version from Cargo.toml"
+          }
+          $base = ($ver -replace '[-+].*$', '')
+          $parts = @($base.Split('.'))
+          while ($parts.Count -lt 4) { $parts += '0' }
+          $viVer = ($parts[0..3] -join '.')
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "APP_VI_VERSION=$viVer" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
       - name: Build release binary
         run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          $nsis = Get-Command makensis -ErrorAction SilentlyContinue
+          if (-not $nsis -and (Test-Path "C:\Program Files (x86)\NSIS\makensis.exe")) {
+            "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          } elseif (-not $nsis) {
+            choco install nsis -y --no-progress
+            "C:\Program Files (x86)\NSIS" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+          }
 
       - name: Package Windows artifacts
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/x86_64-pc-windows-msvc/release/mdview.exe" "dist/mdview-windows-x86_64.exe"
-          Compress-Archive -Path "target/x86_64-pc-windows-msvc/release/mdview.exe", "README.md" -DestinationPath "dist/mdview-windows-x86_64.zip" -Force
+          $distDir = Join-Path $env:GITHUB_WORKSPACE "dist"
+          $binPath = Join-Path $env:GITHUB_WORKSPACE "target\x86_64-pc-windows-msvc\release\mdview.exe"
+          $setupPath = Join-Path $distDir "mdview-windows-x86_64-setup.exe"
+          New-Item -ItemType Directory -Force -Path $distDir | Out-Null
+          Copy-Item $binPath (Join-Path $distDir "mdview-windows-x86_64.exe") -Force
+          Compress-Archive -Path $binPath, "README.md", "LICENSE" -DestinationPath (Join-Path $distDir "mdview-windows-x86_64.zip") -Force
+          makensis `
+            "-DVERSION=$env:APP_VERSION" `
+            "-DVI_VERSION=$env:APP_VI_VERSION" `
+            "-DREPO_ROOT=$env:GITHUB_WORKSPACE" `
+            "-DAPP_EXE=$binPath" `
+            "-DOUTPUT_FILE=$setupPath" `
+            "packaging\windows\mdview.nsi"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -74,7 +111,8 @@ jobs:
             libxkbcommon-dev \
             libxcb1-dev \
             libxkbcommon-x11-dev \
-            libvulkan1
+            libvulkan1 \
+            rpm
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -84,13 +122,34 @@ jobs:
         with:
           key: linux-x86_64
 
+      - name: Extract version
+        run: |
+          APP_VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n1)"
+          if [[ -z "${APP_VERSION}" ]]; then
+            echo "Failed to extract version from Cargo.toml" >&2
+            exit 1
+          fi
+          echo "APP_VERSION=${APP_VERSION}" >> "${GITHUB_ENV}"
+
       - name: Build release binary
         run: cargo build --release --target x86_64-unknown-linux-gnu
 
-      - name: Package Linux artifact
+      - name: Package Linux artifacts
         run: |
+          set -euo pipefail
+          BIN="target/x86_64-unknown-linux-gnu/release/mdview"
           mkdir -p dist
-          tar -czf "dist/mdview-linux-x86_64.tar.gz" -C "target/x86_64-unknown-linux-gnu/release" mdview -C "$GITHUB_WORKSPACE" README.md
+          tar -czf "dist/mdview-linux-x86_64.tar.gz" -C "target/x86_64-unknown-linux-gnu/release" mdview -C "${GITHUB_WORKSPACE}" README.md LICENSE
+          bash packaging/linux/build-deb.sh \
+            --binary "${BIN}" \
+            --version "${APP_VERSION}" \
+            --arch amd64 \
+            --out-dir dist
+          bash packaging/linux/build-rpm.sh \
+            --binary "${BIN}" \
+            --version "${APP_VERSION}" \
+            --arch x86_64 \
+            --out-dir dist
 
       - uses: actions/upload-artifact@v4
         with:
@@ -112,6 +171,15 @@ jobs:
         with:
           key: macos-x86_64
 
+      - name: Extract version
+        run: |
+          APP_VERSION="$(sed -nE 's/^version[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' Cargo.toml | head -n1)"
+          if [[ -z "${APP_VERSION}" ]]; then
+            echo "Failed to extract version from Cargo.toml" >&2
+            exit 1
+          fi
+          echo "APP_VERSION=${APP_VERSION}" >> "${GITHUB_ENV}"
+
       - name: Build macOS x86_64
         run: cargo build --release --target x86_64-apple-darwin
 
@@ -120,9 +188,22 @@ jobs:
 
       - name: Package macOS artifacts
         run: |
+          set -euo pipefail
           mkdir -p dist
-          tar -czf "dist/mdview-macos-x86_64.tar.gz" -C "target/x86_64-apple-darwin/release" mdview -C "$GITHUB_WORKSPACE" README.md
-          tar -czf "dist/mdview-macos-aarch64.tar.gz" -C "target/aarch64-apple-darwin/release" mdview -C "$GITHUB_WORKSPACE" README.md
+          tar -czf "dist/mdview-macos-x86_64.tar.gz" -C "target/x86_64-apple-darwin/release" mdview -C "${GITHUB_WORKSPACE}" README.md LICENSE
+          tar -czf "dist/mdview-macos-aarch64.tar.gz" -C "target/aarch64-apple-darwin/release" mdview -C "${GITHUB_WORKSPACE}" README.md LICENSE
+          bash packaging/macos/package.sh \
+            --binary "target/x86_64-apple-darwin/release/mdview" \
+            --arch x86_64 \
+            --version "${APP_VERSION}" \
+            --out-dir dist \
+            --format both
+          bash packaging/macos/package.sh \
+            --binary "target/aarch64-apple-darwin/release/mdview" \
+            --arch aarch64 \
+            --version "${APP_VERSION}" \
+            --out-dir dist \
+            --format both
 
       - uses: actions/upload-artifact@v4
         with:
