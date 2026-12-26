@@ -10,10 +10,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    actions, div, list, point, prelude::*, px, rgba, AnyElement, App, BoxShadow, ClipboardItem,
-    Context, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, PathPromptOptions, Pixels,
-    Point, ScrollHandle, SharedString, Task, Window, WindowControlArea,
+    actions, div, list, point, prelude::*, px, rgba, uniform_list, AnyElement, App, BoxShadow,
+    ClipboardItem, Context, ExternalPaths, FocusHandle, Focusable, FontWeight, KeyBinding,
+    KeyDownEvent, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent,
+    PathPromptOptions, Pixels, Point, SharedString, Task, UniformListScrollHandle, Window,
+    WindowControlArea,
 };
 use mdview::config::AppConfig;
 use mdview::markdown::{self, plain_text, Block, Document};
@@ -23,9 +24,15 @@ use crate::about::{
     render_about_modal, render_shortcuts_modal, HelpModal, GITHUB_ISSUES_URL, GITHUB_REPO_URL,
 };
 use crate::icons::{icon_svg, Icon};
-use crate::render::{hsla_from_rgb, render_block, HighlightCache, RenderContext};
-use crate::scrollbar::{ListScrollbar, ScrollbarPalette, VerticalScrollbar, SCROLLBAR_TRACK_SIZE};
-use crate::selectable_text::TextSelection;
+use crate::render::{
+    hsla_from_rgb, render_block, CodeScrollHandleCache, HighlightCache, ImagePathCache,
+    InlineRenderCache, RenderContext,
+};
+use crate::scrollbar::{
+    HintedList, ListHintTracker, ListScrollbar, ScrollbarPalette, VerticalScrollbar,
+    SCROLLBAR_TRACK_SIZE,
+};
+use crate::selectable_text::{SelectionChangeHandler, TextSelection};
 use crate::settings::{render_settings_modal, SettingsCallbacks, SettingsState};
 
 actions!(
@@ -42,6 +49,11 @@ actions!(
         ZoomOut,
         ResetZoom,
         ScrollToTop,
+        ScrollToBottom,
+        PageDown,
+        PageUp,
+        ScrollLineDown,
+        ScrollLineUp,
         CloseDrawer,
         Quit,
     ]
@@ -71,10 +83,20 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("cmd--", ZoomOut, None),
         KeyBinding::new("ctrl-0", ResetZoom, None),
         KeyBinding::new("cmd-0", ResetZoom, None),
-        // Scoped to `MdView` so typing `g`, `home`, or `escape` inside the Settings font search
-        // box routes directly to `SettingsState::handle_key_down`.
+        // Scoped to `MdView` so typing inside the Settings font search box routes directly
+        // to `SettingsState::handle_key_down`.
         KeyBinding::new("home", ScrollToTop, Some("MdView")),
         KeyBinding::new("g", ScrollToTop, Some("MdView")),
+        KeyBinding::new("end", ScrollToBottom, Some("MdView")),
+        KeyBinding::new("shift-g", ScrollToBottom, Some("MdView")),
+        KeyBinding::new("pagedown", PageDown, Some("MdView")),
+        KeyBinding::new("space", PageDown, Some("MdView")),
+        KeyBinding::new("pageup", PageUp, Some("MdView")),
+        KeyBinding::new("shift-space", PageUp, Some("MdView")),
+        KeyBinding::new("down", ScrollLineDown, Some("MdView")),
+        KeyBinding::new("j", ScrollLineDown, Some("MdView")),
+        KeyBinding::new("up", ScrollLineUp, Some("MdView")),
+        KeyBinding::new("k", ScrollLineUp, Some("MdView")),
         KeyBinding::new("escape", CloseDrawer, Some("MdView")),
         KeyBinding::new("ctrl-q", Quit, None),
         KeyBinding::new("cmd-q", Quit, None),
@@ -241,12 +263,16 @@ pub struct MdViewApp {
     outline: Arc<Vec<OutlineEntry>>,
     heading_anchors: HashMap<String, usize>,
     list_state: ListState,
-    outline_scroll: ScrollHandle,
+    list_hint_tracker: ListHintTracker,
+    layout_generation: u64,
+    estimated_item_height: f32,
+    outline_scroll: UniformListScrollHandle,
     highlight_cache: Rc<RefCell<HighlightCache>>,
+    inline_cache: Rc<RefCell<InlineRenderCache>>,
     text_selection: TextSelection,
-    code_scroll_handles: Rc<RefCell<HashMap<usize, ScrollHandle>>>,
+    code_scroll_handles: Rc<RefCell<CodeScrollHandleCache>>,
     code_wrap_overrides: Rc<RefCell<HashMap<usize, bool>>>,
-    image_path_cache: Rc<RefCell<HashMap<String, Option<PathBuf>>>>,
+    image_path_cache: Rc<RefCell<ImagePathCache>>,
     settings: SettingsState,
     open_menu: Option<TopMenu>,
     context_menu: Option<Point<Pixels>>,
@@ -255,13 +281,21 @@ pub struct MdViewApp {
     show_settings: bool,
     loading: bool,
     load_generation: u64,
-    copied_block_ix: Option<usize>,
+    copied_code_group: Option<usize>,
     status_notice: Option<String>,
     status_notice_generation: u64,
     error_banner: Option<String>,
     focus_handle: FocusHandle,
     _load_task: Option<Task<()>>,
     _notice_task: Option<Task<()>>,
+}
+
+struct LoadedDocument {
+    doc: Document,
+    outline: Vec<OutlineEntry>,
+    heading_anchors: HashMap<String, usize>,
+    estimated_item_height: f32,
+    lossy_utf8: bool,
 }
 
 impl MdViewApp {
@@ -283,8 +317,11 @@ impl MdViewApp {
             markdown::parse(WELCOME_MARKDOWN)
         };
 
+        let estimated_item_height =
+            initial_doc.estimate_mean_block_height(config.font_size, config.content_max_width);
         let (outline, heading_anchors) = build_outline(&initial_doc);
-        let list_state = ListState::new(initial_doc.blocks.len(), ListAlignment::Top, px(400.));
+        let list_state = ListState::new(initial_doc.blocks.len(), ListAlignment::Top, px(480.))
+            .with_uniform_item_height(px(estimated_item_height));
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -296,12 +333,16 @@ impl MdViewApp {
             outline: Arc::new(outline),
             heading_anchors,
             list_state,
-            outline_scroll: ScrollHandle::new(),
+            list_hint_tracker: ListHintTracker::new(),
+            layout_generation: 1,
+            estimated_item_height,
+            outline_scroll: UniformListScrollHandle::new(),
             highlight_cache: Rc::new(RefCell::new(HighlightCache::new())),
+            inline_cache: Rc::new(RefCell::new(InlineRenderCache::new())),
             text_selection: TextSelection::new(),
-            code_scroll_handles: Rc::new(RefCell::new(HashMap::new())),
+            code_scroll_handles: Rc::new(RefCell::new(CodeScrollHandleCache::new())),
             code_wrap_overrides: Rc::new(RefCell::new(HashMap::new())),
-            image_path_cache: Rc::new(RefCell::new(HashMap::new())),
+            image_path_cache: Rc::new(RefCell::new(ImagePathCache::new())),
             settings,
             open_menu: None,
             context_menu: None,
@@ -310,7 +351,7 @@ impl MdViewApp {
             show_settings: false,
             loading: false,
             load_generation: 0,
-            copied_block_ix: None,
+            copied_code_group: None,
             status_notice: None,
             status_notice_generation: 0,
             error_banner: None,
@@ -328,7 +369,8 @@ impl MdViewApp {
         app
     }
 
-    /// Opens and parses a Markdown file on the background executor without blocking the UI.
+    /// Opens, parses, and builds the heading outline of a Markdown file entirely on the
+    /// background executor without blocking the UI thread.
     pub fn open_path(
         &mut self,
         path: PathBuf,
@@ -351,12 +393,34 @@ impl MdViewApp {
         cx.notify();
 
         let path_for_bg = path.clone();
+        let font_size = self.config.font_size;
+        let max_width = self.config.content_max_width;
         let task = cx.spawn_in(window, async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let raw = std::fs::read_to_string(&path_for_bg)?;
-                    Ok::<Document, std::io::Error>(markdown::parse(&raw))
+                    let bytes = std::fs::read(&path_for_bg)?;
+                    let (raw, lossy_utf8) = match String::from_utf8(bytes) {
+                        Ok(s) => (s, false),
+                        Err(err) => (
+                            String::from_utf8_lossy(err.as_bytes()).into_owned(),
+                            true,
+                        ),
+                    };
+                    let doc = markdown::parse(&raw);
+                    // Free the raw source buffer immediately before building outline metadata
+                    // to keep peak RAM as low as possible on multi-megabyte documents.
+                    drop(raw);
+                    let (outline, heading_anchors) = build_outline(&doc);
+                    let estimated_item_height =
+                        doc.estimate_mean_block_height(font_size, max_width);
+                    Ok::<LoadedDocument, std::io::Error>(LoadedDocument {
+                        doc,
+                        outline,
+                        heading_anchors,
+                        estimated_item_height,
+                        lossy_utf8,
+                    })
                 })
                 .await;
 
@@ -366,9 +430,17 @@ impl MdViewApp {
                 }
                 view.loading = false;
                 match result {
-                    Ok(doc) => {
-                        view.apply_document(doc, Some(path), anchor.as_deref(), window);
-                        view.status_notice = None;
+                    Ok(loaded) => {
+                        let lossy = loaded.lossy_utf8;
+                        view.apply_loaded_document(loaded, Some(path), anchor.as_deref(), window, cx);
+                        if lossy {
+                            view.set_transient_notice(
+                                "Opened with non-UTF-8 characters replaced",
+                                cx,
+                            );
+                        } else {
+                            view.status_notice = None;
+                        }
                     }
                     Err(err) => {
                         view.error_banner =
@@ -383,29 +455,50 @@ impl MdViewApp {
         self._load_task = Some(task);
     }
 
-    fn apply_document(
+    fn apply_loaded_document(
         &mut self,
-        doc: Document,
+        loaded: LoadedDocument,
         path: Option<PathBuf>,
         anchor: Option<&str>,
         window: &mut Window,
+        cx: &mut Context<Self>,
     ) {
-        let (outline, heading_anchors) = build_outline(&doc);
-        let block_count = doc.blocks.len();
+        let block_count = loaded.doc.blocks.len();
+        let estimated_h = loaded.estimated_item_height;
 
         self.highlight_cache.borrow_mut().clear();
+        self.inline_cache.borrow_mut().clear();
         self.text_selection.clear();
         self.code_scroll_handles.borrow_mut().clear();
         self.code_wrap_overrides.borrow_mut().clear();
         self.image_path_cache.borrow_mut().clear();
-        self.outline_scroll.set_offset(point(px(0.), px(0.)));
-        self.copied_block_ix = None;
+        self.outline_scroll
+            .0
+            .borrow()
+            .base_handle
+            .set_offset(point(px(0.), px(0.)));
+        self.copied_code_group = None;
         self.error_banner = None;
         self.current_path = path;
-        self.outline = Arc::new(outline);
-        self.heading_anchors = heading_anchors;
-        self.document = Arc::new(doc);
-        self.list_state.reset(block_count);
+        self.estimated_item_height = estimated_h;
+        self.layout_generation = self.layout_generation.wrapping_add(1);
+        self.list_hint_tracker.invalidate();
+
+        let old_outline = std::mem::replace(&mut self.outline, Arc::new(loaded.outline));
+        let old_anchors = std::mem::replace(&mut self.heading_anchors, loaded.heading_anchors);
+        let old_doc = std::mem::replace(&mut self.document, Arc::new(loaded.doc));
+
+        // Drop previous large document structures off the UI thread so switching files stays instant.
+        if old_doc.blocks.len() > 256 || old_outline.len() > 256 {
+            cx.background_executor()
+                .spawn(async move {
+                    drop((old_doc, old_outline, old_anchors));
+                })
+                .detach();
+        }
+
+        self.list_state
+            .reset_with_uniform_height(block_count, px(estimated_h));
 
         if self.outline.is_empty() {
             self.show_outline = false;
@@ -426,6 +519,17 @@ impl MdViewApp {
         }
 
         self.update_window_title(window);
+    }
+
+    /// Recomputes estimated block heights and asks GPUI's `ListState` to remeasure items while
+    /// preserving the current reading position (called after zoom, column width, font, or wrap changes).
+    fn invalidate_document_layout(&mut self) {
+        self.estimated_item_height = self
+            .document
+            .estimate_mean_block_height(self.config.font_size, self.config.content_max_width);
+        self.layout_generation = self.layout_generation.wrapping_add(1);
+        self.list_hint_tracker.invalidate();
+        self.list_state.remeasure();
     }
 
     fn update_window_title(&self, window: &mut Window) {
@@ -525,41 +629,79 @@ impl MdViewApp {
         }
     }
 
+    /// Jumps directly to `block_ix`, placing it crisply at the top of the document viewport.
+    pub fn jump_to_block(&mut self, block_ix: usize, cx: &mut Context<Self>) {
+        self.dismiss_menus();
+        self.list_state.scroll_to(ListOffset {
+            item_ix: block_ix.min(self.document.blocks.len()),
+            offset_in_item: px(0.),
+        });
+        cx.notify();
+    }
+
     fn scroll_to_anchor(&self, anchor: &str) -> bool {
         let key = anchor.trim().trim_start_matches('#');
         if let Some(&block_ix) = self.heading_anchors.get(key) {
-            self.list_state.scroll_to_reveal_item(block_ix);
+            self.list_state.scroll_to(ListOffset {
+                item_ix: block_ix,
+                offset_in_item: px(0.),
+            });
             return true;
         }
         let lower = key.to_ascii_lowercase();
         if let Some(&block_ix) = self.heading_anchors.get(&lower) {
-            self.list_state.scroll_to_reveal_item(block_ix);
+            self.list_state.scroll_to(ListOffset {
+                item_ix: block_ix,
+                offset_in_item: px(0.),
+            });
             return true;
         }
         false
     }
 
-    /// Records the most recently copied code block index for crisp button feedback.
-    pub fn mark_code_copied(&mut self, block_ix: usize, cx: &mut Context<Self>) {
-        self.copied_block_ix = Some(block_ix);
+    /// Records the most recently copied code block group for crisp button feedback.
+    pub fn mark_code_copied(&mut self, group_id: usize, cx: &mut Context<Self>) {
+        self.copied_code_group = Some(group_id);
         self.set_transient_notice("Copied code block to clipboard", cx);
         cx.notify();
     }
 
-    /// Toggles soft-wrap for a single code block without mutating the persistent default.
-    pub fn toggle_block_code_wrap(&mut self, block_ix: usize, cx: &mut Context<Self>) {
+    /// Toggles soft-wrap for a single code block (all chunks sharing `group_id`) without mutating
+    /// the persistent default.
+    pub fn toggle_block_code_wrap(&mut self, group_id: usize, cx: &mut Context<Self>) {
         let mut overrides = self.code_wrap_overrides.borrow_mut();
         let current = overrides
-            .get(&block_ix)
+            .get(&group_id)
             .copied()
             .unwrap_or(self.config.code_wrap);
         let next = !current;
         if next == self.config.code_wrap {
-            overrides.remove(&block_ix);
+            overrides.remove(&group_id);
         } else {
-            overrides.insert(block_ix, next);
+            overrides.insert(group_id, next);
         }
         drop(overrides);
+
+        // Remeasure every chunk belonging to this code block group so cached heights stay accurate.
+        let mut first_ix = None;
+        let mut last_ix = None;
+        for (ix, block) in self.document.blocks.iter().enumerate() {
+            if let Block::CodeBlock(data) = block {
+                if data.group_id == group_id {
+                    if first_ix.is_none() {
+                        first_ix = Some(ix);
+                    }
+                    last_ix = Some(ix);
+                } else if first_ix.is_some() {
+                    break;
+                }
+            } else if first_ix.is_some() {
+                break;
+            }
+        }
+        if let (Some(start), Some(end)) = (first_ix, last_ix) {
+            self.list_state.remeasure_items(start..(end + 1));
+        }
         cx.notify();
     }
 
@@ -571,6 +713,7 @@ impl MdViewApp {
         }
         self.config.code_wrap = wrap;
         self.code_wrap_overrides.borrow_mut().clear();
+        self.invalidate_document_layout();
         self.set_transient_notice(
             if wrap {
                 "Code line wrapping enabled"
@@ -608,6 +751,7 @@ impl MdViewApp {
         let prev = self.config.content_max_width;
         self.config.set_content_max_width(width);
         if (self.config.content_max_width - prev).abs() > f32::EPSILON {
+            self.invalidate_document_layout();
             self.persist_config();
             cx.notify();
         }
@@ -617,6 +761,7 @@ impl MdViewApp {
         let prev = self.config.font_size;
         self.config.set_font_size(size);
         if (self.config.font_size - prev).abs() > f32::EPSILON {
+            self.invalidate_document_layout();
             self.persist_config();
             cx.notify();
         }
@@ -627,6 +772,7 @@ impl MdViewApp {
             return;
         }
         self.config.body_font = font;
+        self.invalidate_document_layout();
         self.persist_config();
         cx.notify();
     }
@@ -636,6 +782,7 @@ impl MdViewApp {
             return;
         }
         self.config.mono_font = font;
+        self.invalidate_document_layout();
         self.persist_config();
         cx.notify();
     }
@@ -645,6 +792,7 @@ impl MdViewApp {
         let prev = self.config.font_size;
         self.config.zoom_in();
         if (self.config.font_size - prev).abs() > f32::EPSILON {
+            self.invalidate_document_layout();
             self.persist_config();
             cx.notify();
         }
@@ -655,6 +803,7 @@ impl MdViewApp {
         let prev = self.config.font_size;
         self.config.zoom_out();
         if (self.config.font_size - prev).abs() > f32::EPSILON {
+            self.invalidate_document_layout();
             self.persist_config();
             cx.notify();
         }
@@ -665,6 +814,7 @@ impl MdViewApp {
         let prev = self.config.font_size;
         self.config.reset_zoom();
         if (self.config.font_size - prev).abs() > f32::EPSILON {
+            self.invalidate_document_layout();
             self.persist_config();
             cx.notify();
         }
@@ -702,7 +852,22 @@ impl MdViewApp {
         self.close_settings_quiet();
         self.status_notice = None;
         let doc = markdown::parse(WELCOME_MARKDOWN);
-        self.apply_document(doc, None, None, window);
+        let (outline, heading_anchors) = build_outline(&doc);
+        let estimated_item_height =
+            doc.estimate_mean_block_height(self.config.font_size, self.config.content_max_width);
+        self.apply_loaded_document(
+            LoadedDocument {
+                doc,
+                outline,
+                heading_anchors,
+                estimated_item_height,
+                lossy_utf8: false,
+            },
+            None,
+            None,
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -783,6 +948,24 @@ impl MdViewApp {
             offset_in_item: px(0.),
         });
         cx.notify();
+    }
+
+    pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_menus();
+        self.list_state.scroll_to_end();
+        cx.notify();
+    }
+
+    fn scroll_by_px(&mut self, delta_px: f32, cx: &mut Context<Self>) {
+        self.dismiss_menus();
+        self.list_state.scroll_by(px(delta_px));
+        cx.notify();
+    }
+
+    fn scroll_by_page(&mut self, direction: f32, cx: &mut Context<Self>) {
+        let vp_h = f32::from(self.list_state.viewport_bounds().size.height);
+        let page_px = if vp_h > 80.0 { vp_h * 0.85 } else { 520.0 };
+        self.scroll_by_px(direction * page_px, cx);
     }
 
     fn persist_config(&mut self) {
@@ -1615,66 +1798,109 @@ impl MdViewApp {
             .into_any_element()
     }
 
+    fn active_outline_index(&self) -> Option<usize> {
+        if self.outline.is_empty() {
+            return None;
+        }
+        let top_block = self.list_state.logical_scroll_top().item_ix;
+        let idx = self.outline.partition_point(|e| e.block_ix <= top_block);
+        Some(idx.saturating_sub(1))
+    }
+
+    fn scroll_progress_percent(&self) -> Option<u8> {
+        let total_blocks = self.document.blocks.len();
+        if total_blocks == 0 {
+            return None;
+        }
+        let max_offset = f32::from(self.list_state.max_offset_for_scrollbar().y);
+        if max_offset <= 1.0 {
+            return None;
+        }
+        let scroll_pos = (-f32::from(self.list_state.scroll_px_offset_for_scrollbar().y))
+            .clamp(0.0, max_offset);
+        let pct = ((scroll_pos / max_offset) * 100.0).round().clamp(0.0, 100.0) as u8;
+        Some(pct)
+    }
+
     fn render_outline_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
         let count = self.outline.len();
+        let outline = Arc::clone(&self.outline);
+        let active_ix = self.active_outline_index();
+        let app_weak = cx.entity().downgrade();
 
-        let mut list_container = div()
-            .id("doc-outline-scroll")
-            .size_full()
-            .overflow_y_scroll()
-            .track_scroll(&self.outline_scroll)
-            .p(px(6.))
-            .pr(px(SCROLLBAR_TRACK_SIZE + 4.))
-            .flex()
-            .flex_col();
+        let outline_list = uniform_list(
+            "doc-outline-list",
+            count,
+            move |range, _window, _cx| {
+                let mut items = Vec::with_capacity(range.len());
+                for ix in range {
+                    let Some(entry) = outline.get(ix) else {
+                        continue;
+                    };
+                    let indent = f32::from(entry.level.saturating_sub(1)) * 12.;
+                    let block_ix = entry.block_ix;
+                    let is_top = entry.level <= 2;
+                    let is_active = active_ix == Some(ix);
+                    let app_for_click = app_weak.clone();
 
-        for (ix, entry) in self.outline.iter().enumerate() {
-            let indent = f32::from(entry.level.saturating_sub(1)) * 12.;
-            let block_ix = entry.block_ix;
-            let scroll_list = self.list_state.clone();
-            let is_top = entry.level <= 2;
-
-            list_container = list_container.child(
-                div()
-                    .id(SharedString::from(format!("outline-item-{ix}")))
-                    .w_full()
-                    .h(px(26.))
-                    .flex_shrink_0()
-                    .pl(px(10. + indent))
-                    .pr(px(8.))
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .cursor_pointer()
-                    .hover(move |s| {
-                        s.bg(hsla_from_rgb(chrome.hover_bg))
-                            .text_color(hsla_from_rgb(chrome.text))
-                    })
-                    .on_click(move |_, _, _| {
-                        scroll_list.scroll_to_reveal_item(block_ix);
-                    })
-                    .child(
+                    items.push(
                         div()
+                            .id(SharedString::from(format!("outline-item-{ix}")))
                             .w_full()
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .text_size(px(if is_top { 12. } else { 11.5 }))
-                            .font_weight(if entry.level == 1 {
-                                FontWeight::SEMIBOLD
+                            .h(px(26.))
+                            .pl(px(10. + indent))
+                            .pr(px(8.))
+                            .rounded(px(4.))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .bg(hsla_from_rgb(if is_active {
+                                chrome.active_bg
                             } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(hsla_from_rgb(if is_top {
-                                chrome.text
-                            } else {
-                                chrome.text_muted
+                                chrome.panel_bg
                             }))
-                            .child(entry.title.clone()),
-                    ),
-            );
-        }
+                            .hover(move |s| {
+                                s.bg(hsla_from_rgb(chrome.hover_bg))
+                                    .text_color(hsla_from_rgb(chrome.text))
+                            })
+                            .on_click(move |_, _, cx| {
+                                let _ = app_for_click.update(cx, |view, cx| {
+                                    view.jump_to_block(block_ix, cx);
+                                });
+                            })
+                            .child(
+                                div()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_ellipsis()
+                                    .text_size(px(if is_top { 12. } else { 11.5 }))
+                                    .font_weight(if entry.level == 1 || is_active {
+                                        FontWeight::SEMIBOLD
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(hsla_from_rgb(if is_active {
+                                        chrome.accent
+                                    } else if is_top {
+                                        chrome.text
+                                    } else {
+                                        chrome.text_muted
+                                    }))
+                                    .child(entry.title.clone()),
+                            ),
+                    );
+                }
+                items
+            },
+        )
+        .size_full()
+        .p(px(6.))
+        .pr(px(SCROLLBAR_TRACK_SIZE + 4.))
+        .track_scroll(&self.outline_scroll);
+
+        let base_outline_scroll = self.outline_scroll.0.borrow().base_handle.clone();
 
         div()
             .w(px(230.))
@@ -1734,7 +1960,7 @@ impl MdViewApp {
                     .min_h_0()
                     .w_full()
                     .overflow_hidden()
-                    .child(list_container)
+                    .child(outline_list)
                     .child(
                         div()
                             .absolute()
@@ -1744,7 +1970,7 @@ impl MdViewApp {
                             .w(px(SCROLLBAR_TRACK_SIZE))
                             .child(VerticalScrollbar::new(
                                 "outline-vertical-scrollbar",
-                                self.outline_scroll.clone(),
+                                base_outline_scroll,
                                 ScrollbarPalette::from_chrome(&chrome),
                             )),
                     ),
@@ -1755,10 +1981,12 @@ impl MdViewApp {
     fn render_status_bar(&self) -> AnyElement {
         let chrome = self.theme.chrome;
         let stats = &self.document.stats;
+        let size_label = format_byte_size(stats.byte_len);
         let stats_text = format!(
-            "{} lines · {} words · {} blocks",
-            stats.line_count, stats.word_count, stats.block_count
+            "{} · {} lines · {} words · {} blocks",
+            size_label, stats.line_count, stats.word_count, stats.block_count
         );
+        let progress_text = self.scroll_progress_percent().map(|pct| format!("{pct}%"));
         let theme_name = match self.config.theme_mode {
             ThemeMode::Dark => "GitHub Dark",
             ThemeMode::Light => "GitHub Light",
@@ -1804,6 +2032,7 @@ impl MdViewApp {
                     .flex()
                     .items_center()
                     .gap(px(10.))
+                    .when_some(progress_text, |el, pct| el.child(pct).child("·"))
                     .when(self.config.code_wrap, |el| el.child("Wrap").child("·"))
                     .child(zoom_text)
                     .child("·")
@@ -1816,6 +2045,13 @@ impl MdViewApp {
         let chrome = self.theme.chrome;
         let md = self.theme.markdown;
         let doc = Arc::clone(&self.document);
+        let app_weak = cx.entity().downgrade();
+        let app_for_sel = app_weak.clone();
+        let on_selection_change: SelectionChangeHandler = Rc::new(move |_window, cx| {
+            let _ = app_for_sel.update(cx, |_view, cx| {
+                cx.notify();
+            });
+        });
 
         let render_ctx = RenderContext {
             theme: self.theme,
@@ -1829,14 +2065,16 @@ impl MdViewApp {
                 .as_deref()
                 .and_then(Path::parent)
                 .map(Path::to_path_buf),
-            copied_block_ix: self.copied_block_ix,
+            copied_code_group: self.copied_code_group,
             total_blocks: doc.blocks.len(),
             highlight_cache: Rc::clone(&self.highlight_cache),
+            inline_cache: Rc::clone(&self.inline_cache),
             text_selection: self.text_selection.clone(),
+            on_selection_change,
             code_scroll_handles: Rc::clone(&self.code_scroll_handles),
             code_wrap_overrides: Rc::clone(&self.code_wrap_overrides),
             image_path_cache: Rc::clone(&self.image_path_cache),
-            app: cx.entity().downgrade(),
+            app: app_weak,
         };
 
         let viewport: AnyElement = if doc.blocks.is_empty() && !self.loading {
@@ -1850,18 +2088,24 @@ impl MdViewApp {
                 .child("Empty Markdown document")
                 .into_any_element()
         } else {
+            let list_el = list(self.list_state.clone(), move |ix, _window, _cx| {
+                match doc.blocks.get(ix) {
+                    Some(block) => render_block(ix, block, &render_ctx),
+                    None => div().into_any_element(),
+                }
+            })
+            .size_full();
+
             div()
                 .relative()
                 .size_full()
-                .child(
-                    list(self.list_state.clone(), move |ix, _window, _cx| {
-                        match doc.blocks.get(ix) {
-                            Some(block) => render_block(ix, block, &render_ctx),
-                            None => div().into_any_element(),
-                        }
-                    })
-                    .size_full(),
-                )
+                .child(HintedList::new(
+                    list_el,
+                    self.list_state.clone(),
+                    self.list_hint_tracker.clone(),
+                    self.layout_generation,
+                    px(self.estimated_item_height),
+                ))
                 .child(
                     div()
                         .absolute()
@@ -1892,6 +2136,12 @@ impl MdViewApp {
                     if this.text_selection.clear() {
                         cx.notify();
                     }
+                }),
+            )
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.text_selection.end_drag();
                 }),
             )
             .on_mouse_down(
@@ -2018,6 +2268,21 @@ impl Render for MdViewApp {
             }))
             .on_action(cx.listener(|this, _: &ScrollToTop, _, cx| {
                 this.scroll_to_top(cx);
+            }))
+            .on_action(cx.listener(|this, _: &ScrollToBottom, _, cx| {
+                this.scroll_to_bottom(cx);
+            }))
+            .on_action(cx.listener(|this, _: &PageDown, _, cx| {
+                this.scroll_by_page(1.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &PageUp, _, cx| {
+                this.scroll_by_page(-1.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ScrollLineDown, _, cx| {
+                this.scroll_by_px(72.0, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ScrollLineUp, _, cx| {
+                this.scroll_by_px(-72.0, cx);
             }))
             .on_action(cx.listener(|this, _: &CloseDrawer, _, cx| {
                 this.close_drawers(cx);
@@ -2244,6 +2509,24 @@ fn popup_shadows() -> Vec<BoxShadow> {
     ]
 }
 
+/// Formats a byte length into a concise human-readable label (e.g. `512 B`, `42.3 KB`, `6.1 MB`).
+pub fn format_byte_size(bytes: usize) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
 /// Extracts heading entries and an anchor-id-to-block-index lookup map from a parsed [`Document`].
 pub fn build_outline(doc: &Document) -> (Vec<OutlineEntry>, HashMap<String, usize>) {
     let mut entries = Vec::with_capacity(doc.stats.heading_count);
@@ -2252,14 +2535,15 @@ pub fn build_outline(doc: &Document) -> (Vec<OutlineEntry>, HashMap<String, usiz
     for (block_ix, block) in doc.blocks.iter().enumerate() {
         if let Block::Heading { level, spans, id } = block {
             let title = plain_text(spans);
-            if !id.is_empty() {
-                anchors.entry(id.clone()).or_insert(block_ix);
+            let id_str = id.to_string();
+            if !id_str.is_empty() {
+                anchors.entry(id_str.clone()).or_insert(block_ix);
             }
             entries.push(OutlineEntry {
                 block_ix,
                 level: *level,
                 title,
-                id: id.clone(),
+                id: id_str,
             });
         }
     }
@@ -2420,5 +2704,13 @@ mod tests {
             clamp_popup_position((100., 100.), menu_size, tiny_bounds, POPUP_VIEWPORT_MARGIN),
             (POPUP_VIEWPORT_MARGIN, TITLEBAR_HEIGHT + 4.)
         );
+    }
+
+    #[test]
+    fn format_byte_size_formats_human_readable_units() {
+        assert_eq!(format_byte_size(0), "0 B");
+        assert_eq!(format_byte_size(512), "512 B");
+        assert_eq!(format_byte_size(1536), "1.5 KB");
+        assert_eq!(format_byte_size(6 * 1024 * 1024 + 1024 * 100), "6.1 MB");
     }
 }

@@ -296,7 +296,8 @@ struct SelectableTextState {
 }
 
 type LinkClickHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
-type SelectionChangeHandler = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Shared callback invoked when a [`SelectableText`] selection starts, updates, or clears.
+pub type SelectionChangeHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// A GPUI [`Element`] wrapping [`StyledText`] with native-feeling mouse selection,
 /// double-click word selection, triple-click block selection, Shift+click extension,
@@ -344,11 +345,19 @@ impl SelectableText {
 
     /// Registers a callback invoked only when selection actually starts, updates, or clears
     /// (typically calling `cx.notify()` on the parent view for zero idle redraws).
+    #[allow(dead_code)]
     pub fn on_selection_change(
         mut self,
         handler: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         self.on_selection_change = Some(Rc::new(handler));
+        self
+    }
+
+    /// Registers an already-shared selection-change callback (avoids allocating a fresh `Rc`
+    /// closure for every visible text block / table cell on each frame).
+    pub fn on_selection_change_shared(mut self, handler: SelectionChangeHandler) -> Self {
+        self.on_selection_change = Some(handler);
         self
     }
 }
@@ -560,9 +569,15 @@ impl Element for SelectableText {
         };
 
         let id = self.id;
+        let is_dragging_now = self.selection.is_dragging(id);
+        let has_links = !self.link_ranges.is_empty();
         let selection = self.selection.clone();
         let on_selection_change = self.on_selection_change.clone();
-        let link_ranges = Rc::new(std::mem::take(&mut self.link_ranges));
+        let link_ranges = if has_links {
+            Some(Rc::new(std::mem::take(&mut self.link_ranges)))
+        } else {
+            None
+        };
         let on_link_click = self.on_link_click.take();
 
         // 5a. MouseDown: single click (drag / Shift-extend), double click (word), triple click (block).
@@ -584,17 +599,20 @@ impl Element for SelectableText {
                     let raw_idx = closest_index_for_position(&layout, ev.position);
                     let idx = clamp_to_char_boundary(&full_text, raw_idx);
 
+                    let mut started_drag = false;
                     let should_notify = if ev.click_count >= 3 {
                         selection.set_selection(id, full_text.clone(), 0, full_text.len())
                     } else if ev.click_count == 2 {
                         let range = word_range_at(&full_text, idx);
                         selection.set_selection(id, full_text, range.start, range.end)
                     } else if ev.modifiers.shift && selection.active_id() == Some(id) {
+                        started_drag = true;
                         selection.extend_from_anchor(id, idx)
                     } else {
                         let had_prev = selection.has_selection();
                         let exact_idx = layout.index_for_position(ev.position).ok();
                         selection.begin_drag_internal(id, full_text, idx, idx, exact_idx);
+                        started_drag = true;
                         had_prev
                     };
 
@@ -606,13 +624,18 @@ impl Element for SelectableText {
                         } else {
                             window.refresh();
                         }
+                    } else if started_drag {
+                        // Refresh once on drag start so the next frame attaches the active
+                        // MouseMove/MouseUp handlers while idle text elements register none.
+                        window.refresh();
                     }
                 },
             );
         }
 
-        // 5b. MouseMove: update active drag selection OR flip link cursor on enter/leave only.
-        {
+        // 5b. MouseMove: attach ONLY while actively dragging this element OR when links exist.
+        // Idle plain-text paragraphs, code blocks, and table cells register zero MouseMove listeners.
+        if is_dragging_now || has_links {
             let layout = layout.clone();
             let hitbox = hitbox.clone();
             let selection = selection.clone();
@@ -641,12 +664,12 @@ impl Element for SelectableText {
                         return;
                     }
 
-                    if !link_ranges.is_empty() {
+                    if let Some(link_ranges) = link_ranges.as_ref() {
                         let now_hovering = hitbox.is_hovered(window)
                             && layout
                                 .index_for_position(ev.position)
                                 .ok()
-                                .is_some_and(|ix| find_link_range_index(&link_ranges, ix).is_some());
+                                .is_some_and(|ix| find_link_range_index(link_ranges, ix).is_some());
                         if now_hovering != hovering_link_cell.get() {
                             hovering_link_cell.set(now_hovering);
                             window.refresh();
@@ -656,8 +679,8 @@ impl Element for SelectableText {
             );
         }
 
-        // 5c. MouseUp: finalize drag; if it was a plain click on a link, invoke link handler.
-        {
+        // 5c. MouseUp: attach ONLY while dragging or when clickable links are present.
+        if is_dragging_now || has_links {
             let layout = layout.clone();
             let hitbox = hitbox.clone();
             let selection = selection.clone();
@@ -675,13 +698,14 @@ impl Element for SelectableText {
                     selection.end_drag();
 
                     if was_plain_click && hitbox.is_hovered(window) {
-                        if let (Some(handler), Some(up_idx)) = (
+                        if let (Some(handler), Some(ranges), Some(up_idx)) = (
                             on_link_click.as_ref(),
+                            link_ranges.as_ref(),
                             layout.index_for_position(ev.position).ok(),
                         ) {
-                            if let Some(up_range_ix) = find_link_range_index(&link_ranges, up_idx) {
+                            if let Some(up_range_ix) = find_link_range_index(ranges, up_idx) {
                                 let down_matches = down_exact.is_none_or(|down_idx| {
-                                    link_ranges[up_range_ix].contains(&down_idx)
+                                    ranges[up_range_ix].contains(&down_idx)
                                 });
                                 if down_matches {
                                     handler(up_range_ix, window, cx);

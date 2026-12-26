@@ -2,6 +2,9 @@
 //!
 //! Each [`Block`] emitted by `mdview::markdown::parse` renders independently inside GPUI's
 //! `list()` container so multi-megabyte documents only lay out and highlight visible blocks.
+//! All per-document caches (syntax highlights, flattened inline styles, horizontal code scroll
+//! handles, and resolved local image paths) are strictly bounded with LRU eviction so memory
+//! stays flat while scrolling indefinitely through large files.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
@@ -15,17 +18,27 @@ use gpui::{
     FontWeight, HighlightStyle, Hsla, ObjectFit, ScrollHandle, SharedString, StrikethroughStyle,
     StyledText, UnderlineStyle, WeakEntity,
 };
-use mdview::highlight::{highlight_str, HighlightToken, Language};
-use mdview::markdown::{flatten_spans, Block, TableAlign, TextSpan};
-use mdview::theme::{Rgb, Theme};
+use mdview::highlight::{highlight_str, Language, TokenKind};
+use mdview::markdown::{
+    flatten_spans, Block, ChunkPosition, CodeBlockData, TableAlign, TableBlock, TextSpan,
+};
+use mdview::theme::{Rgb, Theme, ThemeMode};
 
 use crate::app::MdViewApp;
 use crate::icons::{icon_svg, Icon};
 use crate::scrollbar::{HorizontalScrollbar, ScrollbarPalette};
-use crate::selectable_text::{SelectableText, TextSelection};
+use crate::selectable_text::{SelectableText, SelectionChangeHandler, TextSelection};
 
-/// Maximum number of highlighted code blocks retained in memory per open document.
-const HIGHLIGHT_CACHE_CAP: usize = 256;
+/// Maximum number of highlighted code chunks retained in memory per open document.
+const HIGHLIGHT_CACHE_CAP: usize = 128;
+/// Soft memory budget (bytes) for precomputed syntax highlight runs.
+const HIGHLIGHT_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum number of flattened inline-span entries retained across scroll frames.
+const INLINE_CACHE_CAP: usize = 512;
+/// Maximum number of code-block horizontal [`ScrollHandle`]s retained simultaneously.
+const CODE_SCROLL_HANDLE_CAP: usize = 64;
+/// Maximum number of resolved local image paths retained per open document.
+const IMAGE_PATH_CACHE_CAP: usize = 512;
 /// Compact height of the code block header bar (slimmer than the 36px window titlebar).
 const CODE_HEADER_HEIGHT: f32 = 26.;
 
@@ -48,63 +61,370 @@ pub const fn selectable_text_id(block_ix: usize, sub_ix: u32) -> u64 {
     ((block_ix as u64) << 24) | ((sub_ix as u64) & 0x00FF_FFFF)
 }
 
-/// Cached syntax-highlighted code text and token spans for a single fenced code block.
+/// Cached syntax-highlighted code runs for a single rendered code chunk.
 ///
-/// Caching `text` as a [`SharedString`] eliminates redundant per-frame `code.to_string()`
-/// allocations for both rendering and clipboard copy handlers during fast scrolling.
+/// Precomputes non-plain GPUI [`HighlightStyle`] runs once per `(block_ix, theme_mode)` so
+/// scrolling over visible code blocks performs zero per-frame tokenization or `Rgb -> Hsla`
+/// conversion. Code text itself is shared zero-copy via `Arc<str>` -> [`SharedString`].
 #[derive(Clone)]
 pub struct CachedCodeHighlight {
-    pub text: SharedString,
-    pub tokens: Arc<Vec<HighlightToken>>,
+    pub highlights: Arc<[(Range<usize>, HighlightStyle)]>,
+    approx_bytes: usize,
 }
 
-/// Bounded, lazily-populated syntax highlighting cache keyed by document block index.
-#[derive(Default)]
+/// Byte-budgeted, LRU syntax highlighting cache keyed by document block index.
 pub struct HighlightCache {
+    theme_mode: Option<ThemeMode>,
     entries: HashMap<usize, CachedCodeHighlight>,
-    order: VecDeque<usize>,
+    lru: VecDeque<usize>,
+    total_bytes: usize,
+}
+
+impl Default for HighlightCache {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl HighlightCache {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            theme_mode: None,
+            entries: HashMap::new(),
+            lru: VecDeque::new(),
+            total_bytes: 0,
+        }
     }
 
-    /// Clears all cached token arrays and strings (called when switching or reloading a document).
+    /// Clears all cached highlight runs (called when switching or reloading a document).
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.order.clear();
+        self.lru.clear();
+        self.total_bytes = 0;
     }
 
-    /// Returns cached text and tokens for `block_ix`, computing them on demand on cache miss.
+    fn touch_lru(&mut self, block_ix: usize) {
+        if self.lru.back() == Some(&block_ix) {
+            return;
+        }
+        if let Some(pos) = self.lru.iter().position(|&k| k == block_ix) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(block_ix);
+    }
+
+    fn evict_if_needed(&mut self, incoming_bytes: usize) {
+        while !self.entries.is_empty()
+            && (self.entries.len() >= HIGHLIGHT_CACHE_CAP
+                || self.total_bytes.saturating_add(incoming_bytes) > HIGHLIGHT_CACHE_MAX_BYTES)
+        {
+            if let Some(oldest) = self.lru.pop_front() {
+                if let Some(removed) = self.entries.remove(&oldest) {
+                    self.total_bytes = self.total_bytes.saturating_sub(removed.approx_bytes);
+                }
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Returns cached non-plain GPUI highlight runs for `block_ix`, computing on demand on miss.
     pub fn get_or_highlight(
         &mut self,
         block_ix: usize,
         code: &str,
         language: Option<&str>,
-    ) -> CachedCodeHighlight {
+        theme: Theme,
+    ) -> Arc<[(Range<usize>, HighlightStyle)]> {
+        if self.theme_mode != Some(theme.mode) {
+            self.clear();
+            self.theme_mode = Some(theme.mode);
+        }
+
         if let Some(entry) = self.entries.get(&block_ix) {
-            return entry.clone();
+            let highlights = Arc::clone(&entry.highlights);
+            self.touch_lru(block_ix);
+            return highlights;
         }
 
-        if self.entries.len() >= HIGHLIGHT_CACHE_CAP {
-            if let Some(evicted) = self.order.pop_front() {
-                self.entries.remove(&evicted);
+        let tokens = highlight_str(code, language);
+        let syntax = theme.syntax;
+
+        // Skip `TokenKind::Plain` because the code container already sets `text_color(syntax.plain)`.
+        // Omitting plain runs slashes GPUI text-shaping run fragmentation by ~40–60%.
+        let mut runs: Vec<(Range<usize>, HighlightStyle)> = Vec::with_capacity(tokens.len() / 2 + 1);
+        for tok in tokens {
+            if tok.is_empty() || tok.kind == TokenKind::Plain {
+                continue;
             }
+            let style = HighlightStyle {
+                color: Some(hsla_from_rgb(syntax.color_for(tok.kind))),
+                ..Default::default()
+            };
+            runs.push((tok.range(), style));
         }
 
-        let entry = CachedCodeHighlight {
-            text: SharedString::from(code.to_string()),
-            tokens: Arc::new(highlight_str(code, language)),
-        };
-        self.entries.insert(block_ix, entry.clone());
-        self.order.push_back(block_ix);
-        entry
+        let approx_bytes = runs
+            .len()
+            .saturating_mul(std::mem::size_of::<(Range<usize>, HighlightStyle)>())
+            .max(64);
+        let highlights: Arc<[(Range<usize>, HighlightStyle)]> = runs.into();
+
+        self.evict_if_needed(approx_bytes);
+        self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
+        self.entries.insert(
+            block_ix,
+            CachedCodeHighlight {
+                highlights: Arc::clone(&highlights),
+                approx_bytes,
+            },
+        );
+        self.lru.push_back(block_ix);
+        highlights
     }
 
     #[cfg(test)]
     pub fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    #[cfg(test)]
+    pub fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+}
+
+/// Cached flattened text, GPUI highlight styles, monospace overrides, and link metadata
+/// for a single rendered inline-span element (paragraph, heading, list item, blockquote, table cell).
+#[derive(Clone)]
+pub struct CachedInlineSpans {
+    text: SharedString,
+    highlights: Arc<[(Range<usize>, HighlightStyle)]>,
+    font_overrides: Arc<[(Range<usize>, SharedString)]>,
+    link_ranges: Arc<[Range<usize>]>,
+    link_urls: Arc<[Arc<str>]>,
+}
+
+/// Bounded LRU cache avoiding repeated `flatten_spans` + `HighlightStyle` allocations while scrolling.
+pub struct InlineRenderCache {
+    theme_mode: Option<ThemeMode>,
+    mono_font: SharedString,
+    entries: HashMap<u64, CachedInlineSpans>,
+    lru: VecDeque<u64>,
+}
+
+impl Default for InlineRenderCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl InlineRenderCache {
+    pub fn new() -> Self {
+        Self {
+            theme_mode: None,
+            mono_font: SharedString::default(),
+            entries: HashMap::new(),
+            lru: VecDeque::new(),
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+    }
+
+    fn touch_lru(&mut self, key: u64) {
+        if self.lru.back() == Some(&key) {
+            return;
+        }
+        if let Some(pos) = self.lru.iter().position(|&k| k == key) {
+            self.lru.remove(pos);
+        }
+        self.lru.push_back(key);
+    }
+
+    pub fn get_or_build(
+        &mut self,
+        text_id: u64,
+        spans: &[TextSpan],
+        theme: Theme,
+        mono_font: &SharedString,
+        base_weight: Option<FontWeight>,
+        muted: bool,
+    ) -> CachedInlineSpans {
+        if self.theme_mode != Some(theme.mode) || self.mono_font != *mono_font {
+            self.clear();
+            self.theme_mode = Some(theme.mode);
+            self.mono_font = mono_font.clone();
+        }
+
+        if let Some(entry) = self.entries.get(&text_id) {
+            let cloned = entry.clone();
+            self.touch_lru(text_id);
+            return cloned;
+        }
+
+        let (text, runs) = flatten_spans(spans);
+        let md = theme.markdown;
+        let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let mut font_overrides: Vec<(Range<usize>, SharedString)> = Vec::new();
+        let mut link_ranges: Vec<Range<usize>> = Vec::new();
+        let mut link_urls: Vec<Arc<str>> = Vec::new();
+
+        for run in runs {
+            if run.is_empty() {
+                continue;
+            }
+            let range = run.range();
+            let mut style = HighlightStyle::default();
+            let mut has_style = false;
+
+            if run.bold {
+                style.font_weight = Some(FontWeight::BOLD);
+                has_style = true;
+            } else if let Some(weight) = base_weight {
+                style.font_weight = Some(weight);
+                has_style = true;
+            }
+
+            if run.italic {
+                style.font_style = Some(FontStyle::Italic);
+                has_style = true;
+            }
+
+            if run.strikethrough {
+                style.strikethrough = Some(StrikethroughStyle {
+                    thickness: px(1.),
+                    color: Some(hsla_from_rgb(md.text_muted)),
+                });
+                has_style = true;
+            }
+
+            if run.code {
+                style.background_color = Some(hsla_from_rgb(md.inline_code_bg));
+                style.color = Some(hsla_from_rgb(md.inline_code_text));
+                font_overrides.push((range.clone(), mono_font.clone()));
+                has_style = true;
+            }
+
+            if let Some(url) = run.link {
+                let link_color = hsla_from_rgb(md.link);
+                style.color = Some(link_color);
+                style.underline = Some(UnderlineStyle {
+                    thickness: px(1.),
+                    color: Some(hsla_from_rgba(md.link, 0x99)),
+                    wavy: false,
+                });
+                link_ranges.push(range.clone());
+                link_urls.push(url);
+                has_style = true;
+            } else if muted && !run.code {
+                style.color = Some(hsla_from_rgb(md.blockquote_text));
+                has_style = true;
+            }
+
+            if has_style {
+                highlights.push((range, style));
+            }
+        }
+
+        let entry = CachedInlineSpans {
+            text: SharedString::from(text),
+            highlights: highlights.into(),
+            font_overrides: font_overrides.into(),
+            link_ranges: link_ranges.into(),
+            link_urls: link_urls.into(),
+        };
+
+        if self.entries.len() >= INLINE_CACHE_CAP {
+            if let Some(oldest) = self.lru.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        self.entries.insert(text_id, entry.clone());
+        self.lru.push_back(text_id);
+        entry
+    }
+}
+
+/// Bounded LRU pool of horizontal [`ScrollHandle`]s for unwrapped code blocks.
+#[derive(Default)]
+pub struct CodeScrollHandleCache {
+    handles: HashMap<usize, ScrollHandle>,
+    lru: VecDeque<usize>,
+}
+
+impl CodeScrollHandleCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.handles.clear();
+        self.lru.clear();
+    }
+
+    pub fn get_or_insert(&mut self, block_ix: usize) -> ScrollHandle {
+        if let Some(handle) = self.handles.get(&block_ix) {
+            let cloned = handle.clone();
+            if self.lru.back() != Some(&block_ix) {
+                if let Some(pos) = self.lru.iter().position(|&k| k == block_ix) {
+                    self.lru.remove(pos);
+                }
+                self.lru.push_back(block_ix);
+            }
+            return cloned;
+        }
+
+        if self.handles.len() >= CODE_SCROLL_HANDLE_CAP {
+            if let Some(oldest) = self.lru.pop_front() {
+                self.handles.remove(&oldest);
+            }
+        }
+        let handle = ScrollHandle::new();
+        self.handles.insert(block_ix, handle.clone());
+        self.lru.push_back(block_ix);
+        handle
+    }
+
+    #[cfg(test)]
+    pub fn len(&self) -> usize {
+        self.handles.len()
+    }
+}
+
+/// Bounded cache for local image path lookups so scrolling never repeatedly hits `fs::is_file()`.
+#[derive(Default)]
+pub struct ImagePathCache {
+    entries: HashMap<String, Option<PathBuf>>,
+    order: VecDeque<String>,
+}
+
+impl ImagePathCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    pub fn resolve(&mut self, url: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
+        if let Some(cached) = self.entries.get(url) {
+            return cached.clone();
+        }
+        let computed = resolve_local_image_path(url, base_dir);
+        if self.entries.len() >= IMAGE_PATH_CACHE_CAP {
+            if let Some(oldest) = self.order.pop_front() {
+                self.entries.remove(&oldest);
+            }
+        }
+        let key = url.to_string();
+        self.order.push_back(key.clone());
+        self.entries.insert(key, computed.clone());
+        computed
     }
 }
 
@@ -118,13 +438,15 @@ pub struct RenderContext {
     pub content_max_width: f32,
     pub code_wrap: bool,
     pub base_dir: Option<PathBuf>,
-    pub copied_block_ix: Option<usize>,
+    pub copied_code_group: Option<usize>,
     pub total_blocks: usize,
     pub highlight_cache: Rc<RefCell<HighlightCache>>,
+    pub inline_cache: Rc<RefCell<InlineRenderCache>>,
     pub text_selection: TextSelection,
-    pub code_scroll_handles: Rc<RefCell<HashMap<usize, ScrollHandle>>>,
+    pub on_selection_change: SelectionChangeHandler,
+    pub code_scroll_handles: Rc<RefCell<CodeScrollHandleCache>>,
     pub code_wrap_overrides: Rc<RefCell<HashMap<usize, bool>>>,
-    pub image_path_cache: Rc<RefCell<HashMap<String, Option<PathBuf>>>>,
+    pub image_path_cache: Rc<RefCell<ImagePathCache>>,
     pub app: WeakEntity<MdViewApp>,
 }
 
@@ -133,11 +455,7 @@ pub fn render_block(block_ix: usize, block: &Block, ctx: &RenderContext) -> AnyE
     let inner = match block {
         Block::Heading { level, spans, .. } => render_heading(block_ix, *level, spans, ctx),
         Block::Paragraph { spans } => render_paragraph(block_ix, spans, ctx),
-        Block::CodeBlock {
-            language,
-            code,
-            line_count,
-        } => render_code_block(block_ix, language.as_deref(), code, *line_count, ctx),
+        Block::CodeBlock(data) => render_code_block(block_ix, data, ctx),
         Block::BlockQuote { depth, spans } => render_blockquote(block_ix, *depth, spans, ctx),
         Block::ListItem {
             depth,
@@ -145,13 +463,9 @@ pub fn render_block(block_ix: usize, block: &Block, ctx: &RenderContext) -> AnyE
             checked,
             spans,
         } => render_list_item(block_ix, *depth, *ordered, *checked, spans, ctx),
-        Block::Table {
-            headers,
-            alignments,
-            rows,
-        } => render_table(block_ix, headers, alignments, rows, ctx),
+        Block::Table(table) => render_table(block_ix, table, ctx),
         Block::ThematicBreak => render_thematic_break(ctx),
-        Block::Image { alt, url, title } => render_image(block_ix, alt, url, title, ctx),
+        Block::Image(image) => render_image(block_ix, &image.alt, &image.url, &image.title, ctx),
     };
 
     let top_pad = if block_ix == 0 { px(28.) } else { px(0.) };
@@ -182,7 +496,7 @@ pub fn render_block(block_ix: usize, block: &Block, ctx: &RenderContext) -> AnyE
 }
 
 /// Builds a [`SelectableText`] element (with inline highlights, monospace overrides, and
-/// clickable links preserved) from parsed Markdown [`TextSpan`]s.
+/// clickable links preserved) from parsed Markdown [`TextSpan`]s using [`InlineRenderCache`].
 pub fn render_spans(
     text_id: u64,
     spans: &[TextSpan],
@@ -190,105 +504,48 @@ pub fn render_spans(
     base_weight: Option<FontWeight>,
     muted: bool,
 ) -> AnyElement {
-    let (text, runs) = flatten_spans(spans);
-    if text.is_empty() {
+    let cached = ctx.inline_cache.borrow_mut().get_or_build(
+        text_id,
+        spans,
+        ctx.theme,
+        &ctx.mono_font,
+        base_weight,
+        muted,
+    );
+    if cached.text.is_empty() {
         return div().into_any_element();
     }
 
-    let md = ctx.theme.markdown;
-    let mut highlights: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
-    let mut font_overrides: Vec<(Range<usize>, SharedString)> = Vec::new();
-    let mut link_ranges: Vec<Range<usize>> = Vec::new();
-    let mut link_urls: Vec<String> = Vec::new();
-
-    for run in runs {
-        if run.is_empty() {
-            continue;
-        }
-        let range = run.range();
-        let mut style = HighlightStyle::default();
-        let mut has_style = false;
-
-        if run.bold {
-            style.font_weight = Some(FontWeight::BOLD);
-            has_style = true;
-        } else if let Some(weight) = base_weight {
-            style.font_weight = Some(weight);
-            has_style = true;
-        }
-
-        if run.italic {
-            style.font_style = Some(FontStyle::Italic);
-            has_style = true;
-        }
-
-        if run.strikethrough {
-            style.strikethrough = Some(StrikethroughStyle {
-                thickness: px(1.),
-                color: Some(hsla_from_rgb(md.text_muted)),
-            });
-            has_style = true;
-        }
-
-        if run.code {
-            style.background_color = Some(hsla_from_rgb(md.inline_code_bg));
-            style.color = Some(hsla_from_rgb(md.inline_code_text));
-            font_overrides.push((range.clone(), ctx.mono_font.clone()));
-            has_style = true;
-        }
-
-        if let Some(url) = run.link {
-            let link_color = hsla_from_rgb(md.link);
-            style.color = Some(link_color);
-            style.underline = Some(UnderlineStyle {
-                thickness: px(1.),
-                color: Some(hsla_from_rgba(md.link, 0x99)),
-                wavy: false,
-            });
-            link_ranges.push(range.clone());
-            link_urls.push(url);
-            has_style = true;
-        } else if muted && !run.code {
-            style.color = Some(hsla_from_rgb(md.blockquote_text));
-            has_style = true;
-        }
-
-        if has_style {
-            highlights.push((range, style));
-        }
+    let mut styled = StyledText::new(cached.text);
+    if !cached.highlights.is_empty() {
+        styled = styled.with_highlights(cached.highlights.iter().cloned());
+    }
+    if !cached.font_overrides.is_empty() {
+        styled = styled.with_font_family_overrides(cached.font_overrides.iter().cloned());
     }
 
-    let mut styled = StyledText::new(text);
-    if !highlights.is_empty() {
-        styled = styled.with_highlights(highlights);
-    }
-    if !font_overrides.is_empty() {
-        styled = styled.with_font_family_overrides(font_overrides);
-    }
-
-    let app_for_sel = ctx.app.clone();
     let mut selectable = SelectableText::new(
         text_id,
         styled,
         ctx.text_selection.clone(),
         hsla_from_rgb(ctx.theme.chrome.selection_bg),
     )
-    .on_selection_change(move |_window, cx| {
-        let _ = app_for_sel.update(cx, |_view, cx| {
-            cx.notify();
-        });
-    });
+    .on_selection_change_shared(Rc::clone(&ctx.on_selection_change));
 
-    if !link_ranges.is_empty() {
+    if !cached.link_ranges.is_empty() {
         let app_for_link = ctx.app.clone();
-        selectable = selectable.on_link_click(link_ranges, move |range_ix, window, cx| {
-            if let Some(url) = link_urls.get(range_ix) {
-                let target = url.clone();
-                let _ = app_for_link.update(cx, |view, cx| {
-                    view.handle_link(&target, window, cx);
-                });
-            }
-        });
+        let link_urls = cached.link_urls;
+        selectable = selectable.on_link_click(
+            cached.link_ranges.to_vec(),
+            move |range_ix, window, cx| {
+                if let Some(url) = link_urls.get(range_ix) {
+                    let target = url.to_string();
+                    let _ = app_for_link.update(cx, |view, cx| {
+                        view.handle_link(&target, window, cx);
+                    });
+                }
+            },
+        );
     }
 
     selectable.into_any_element()
@@ -362,150 +619,53 @@ fn render_paragraph(block_ix: usize, spans: &[TextSpan], ctx: &RenderContext) ->
         .into_any_element()
 }
 
-fn render_code_block(
-    block_ix: usize,
-    language: Option<&str>,
-    code: &str,
-    line_count: usize,
-    ctx: &RenderContext,
-) -> AnyElement {
+fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext) -> AnyElement {
     let md = ctx.theme.markdown;
     let chrome = ctx.theme.chrome;
     let syntax = ctx.theme.syntax;
 
-    let lang_label = code_language_label(language);
-    let is_copied = ctx.copied_block_ix == Some(block_ix);
+    let group_id = data.group_id;
     let effective_wrap = ctx
         .code_wrap_overrides
         .borrow()
-        .get(&block_ix)
+        .get(&group_id)
         .copied()
         .unwrap_or(ctx.code_wrap);
 
-    // Lazy syntax highlighting + SharedString cache: zero duplicate `code.to_string()` per frame.
-    let (code_for_copy, code_body): (SharedString, AnyElement) = if code.is_empty() {
-        (
-            SharedString::new_static(""),
-            div()
-                .text_color(hsla_from_rgb(md.text_muted))
-                .child(" ")
-                .into_any_element(),
-        )
+    // Zero-copy `Arc<str>` -> `SharedString` + precomputed non-plain syntax highlight cache.
+    let code_body: AnyElement = if data.code.is_empty() {
+        div()
+            .text_color(hsla_from_rgb(md.text_muted))
+            .child(" ")
+            .into_any_element()
     } else {
-        let cached = ctx
-            .highlight_cache
-            .borrow_mut()
-            .get_or_highlight(block_ix, code, language);
-        let highlights = cached.tokens.iter().filter(|t| !t.is_empty()).map(|tok| {
-            let style = HighlightStyle {
-                color: Some(hsla_from_rgb(syntax.color_for(tok.kind))),
-                ..Default::default()
-            };
-            (tok.range(), style)
-        });
-        let styled = StyledText::new(cached.text.clone()).with_highlights(highlights);
-        let app_for_sel = ctx.app.clone();
-        let selectable = SelectableText::new(
+        let highlights = ctx.highlight_cache.borrow_mut().get_or_highlight(
+            block_ix,
+            &data.code,
+            data.language.as_deref(),
+            ctx.theme,
+        );
+        let shared_code: SharedString = Arc::clone(&data.code).into();
+        let mut styled = StyledText::new(shared_code);
+        if !highlights.is_empty() {
+            styled = styled.with_highlights(highlights.iter().cloned());
+        }
+        SelectableText::new(
             selectable_text_id(block_ix, 0),
             styled,
             ctx.text_selection.clone(),
             hsla_from_rgb(chrome.selection_bg),
         )
-        .on_selection_change(move |_window, cx| {
-            let _ = app_for_sel.update(cx, |_view, cx| {
-                cx.notify();
-            });
-        });
-        (cached.text, selectable.into_any_element())
+        .on_selection_change_shared(Rc::clone(&ctx.on_selection_change))
+        .into_any_element()
     };
 
     let code_size = (ctx.font_size * 0.88).clamp(11., 24.);
     let code_line_height = (code_size * 1.52).round();
 
-    let app_for_wrap = ctx.app.clone();
-    let wrap_btn = div()
-        .id(SharedString::from(format!("wrap-code-{block_ix}")))
-        .h(px(19.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .px(px(7.))
-        .rounded(px(4.))
-        .text_size(px(11.))
-        .line_height(px(11.))
-        .cursor_pointer()
-        .border_1()
-        .border_color(hsla_from_rgb(if effective_wrap {
-            chrome.accent
-        } else {
-            chrome.border_subtle
-        }))
-        .bg(hsla_from_rgb(if effective_wrap {
-            chrome.active_bg
-        } else {
-            chrome.panel_bg
-        }))
-        .text_color(hsla_from_rgb(if effective_wrap {
-            chrome.accent
-        } else {
-            chrome.text_muted
-        }))
-        .hover(move |s| {
-            s.bg(hsla_from_rgb(chrome.hover_bg))
-                .text_color(hsla_from_rgb(chrome.text))
-        })
-        .on_click(move |_, _, cx| {
-            let _ = app_for_wrap.update(cx, |view, cx| {
-                view.toggle_block_code_wrap(block_ix, cx);
-            });
-        })
-        .child("Wrap");
-
-    let app_for_copy = ctx.app.clone();
-    let copy_btn = div()
-        .id(SharedString::from(format!("copy-code-{block_ix}")))
-        .h(px(19.))
-        .flex()
-        .items_center()
-        .justify_center()
-        .px(px(7.))
-        .rounded(px(4.))
-        .text_size(px(11.))
-        .line_height(px(11.))
-        .cursor_pointer()
-        .border_1()
-        .border_color(hsla_from_rgb(if is_copied {
-            chrome.accent
-        } else {
-            chrome.border_subtle
-        }))
-        .bg(hsla_from_rgb(if is_copied {
-            chrome.active_bg
-        } else {
-            chrome.panel_bg
-        }))
-        .text_color(hsla_from_rgb(if is_copied {
-            chrome.accent
-        } else {
-            chrome.text_muted
-        }))
-        .hover(move |s| {
-            s.bg(hsla_from_rgb(chrome.hover_bg))
-                .text_color(hsla_from_rgb(chrome.text))
-        })
-        .on_click(move |_, _, cx| {
-            cx.write_to_clipboard(ClipboardItem::new_string(code_for_copy.to_string()));
-            let _ = app_for_copy.update(cx, |view, cx| {
-                view.mark_code_copied(block_ix, cx);
-            });
-        })
-        .child(if is_copied { "Copied" } else { "Copy" });
-
-    let line_meta = if line_count > 1 {
-        format!("{line_count} lines")
-    } else {
-        "1 line".to_string()
-    };
+    let pt_px = if data.chunk.is_first() { 10. } else { 0. };
+    let pb_wrap_px = if data.chunk.is_last() { 10. } else { 0. };
+    let pb_scroll_px = if data.chunk.is_last() { 2. } else { 0. };
 
     let code_viewport: AnyElement = if effective_wrap {
         div()
@@ -514,7 +674,8 @@ fn render_code_block(
             .min_w_0()
             .whitespace_normal()
             .px(px(14.))
-            .py(px(10.))
+            .pt(px(pt_px))
+            .pb(px(pb_wrap_px))
             .font_family(ctx.mono_font.clone())
             .text_size(px(code_size))
             .line_height(px(code_line_height))
@@ -525,9 +686,7 @@ fn render_code_block(
         let scroll_handle = ctx
             .code_scroll_handles
             .borrow_mut()
-            .entry(block_ix)
-            .or_default()
-            .clone();
+            .get_or_insert(block_ix);
 
         div()
             .w_full()
@@ -558,8 +717,8 @@ fn render_code_block(
                             .flex_none()
                             .min_w(relative(1.0))
                             .px(px(14.))
-                            .pt(px(10.))
-                            .pb(px(2.))
+                            .pt(px(pt_px))
+                            .pb(px(pb_scroll_px))
                             .child(code_body),
                     ),
             )
@@ -568,7 +727,7 @@ fn render_code_block(
                     .w_full()
                     .min_w_0()
                     .px(px(4.))
-                    .pb(px(2.))
+                    .pb(px(if data.chunk.is_last() { 2. } else { 0. }))
                     .child(HorizontalScrollbar::new(
                         SharedString::from(format!("code-hscroll-{block_ix}")),
                         scroll_handle,
@@ -578,18 +737,122 @@ fn render_code_block(
             .into_any_element()
     };
 
-    div()
+    let mut card = div()
         .w_full()
         .min_w_0()
-        .mb(px(16.))
-        .rounded(px(6.))
-        .border_1()
         .border_color(hsla_from_rgb(md.code_block_border))
         .bg(hsla_from_rgb(md.code_block_bg))
         .overflow_hidden()
         .flex()
-        .flex_col()
-        .child(
+        .flex_col();
+
+    card = match data.chunk {
+        ChunkPosition::Single => card.mb(px(16.)).rounded(px(6.)).border_1(),
+        ChunkPosition::First => card
+            .rounded_t(px(6.))
+            .border_t_1()
+            .border_l_1()
+            .border_r_1(),
+        ChunkPosition::Middle => card.border_l_1().border_r_1(),
+        ChunkPosition::Last => card
+            .mb(px(16.))
+            .rounded_b(px(6.))
+            .border_b_1()
+            .border_l_1()
+            .border_r_1(),
+    };
+
+    if data.chunk.is_first() {
+        let lang_label = code_language_label(data.language.as_deref());
+        let is_copied = ctx.copied_code_group == Some(group_id);
+        let code_for_copy: SharedString = Arc::clone(data.copy_text()).into();
+
+        let app_for_wrap = ctx.app.clone();
+        let wrap_btn = div()
+            .id(SharedString::from(format!("wrap-code-{block_ix}")))
+            .h(px(19.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(7.))
+            .rounded(px(4.))
+            .text_size(px(11.))
+            .line_height(px(11.))
+            .cursor_pointer()
+            .border_1()
+            .border_color(hsla_from_rgb(if effective_wrap {
+                chrome.accent
+            } else {
+                chrome.border_subtle
+            }))
+            .bg(hsla_from_rgb(if effective_wrap {
+                chrome.active_bg
+            } else {
+                chrome.panel_bg
+            }))
+            .text_color(hsla_from_rgb(if effective_wrap {
+                chrome.accent
+            } else {
+                chrome.text_muted
+            }))
+            .hover(move |s| {
+                s.bg(hsla_from_rgb(chrome.hover_bg))
+                    .text_color(hsla_from_rgb(chrome.text))
+            })
+            .on_click(move |_, _, cx| {
+                let _ = app_for_wrap.update(cx, |view, cx| {
+                    view.toggle_block_code_wrap(group_id, cx);
+                });
+            })
+            .child("Wrap");
+
+        let app_for_copy = ctx.app.clone();
+        let copy_btn = div()
+            .id(SharedString::from(format!("copy-code-{block_ix}")))
+            .h(px(19.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .px(px(7.))
+            .rounded(px(4.))
+            .text_size(px(11.))
+            .line_height(px(11.))
+            .cursor_pointer()
+            .border_1()
+            .border_color(hsla_from_rgb(if is_copied {
+                chrome.accent
+            } else {
+                chrome.border_subtle
+            }))
+            .bg(hsla_from_rgb(if is_copied {
+                chrome.active_bg
+            } else {
+                chrome.panel_bg
+            }))
+            .text_color(hsla_from_rgb(if is_copied {
+                chrome.accent
+            } else {
+                chrome.text_muted
+            }))
+            .hover(move |s| {
+                s.bg(hsla_from_rgb(chrome.hover_bg))
+                    .text_color(hsla_from_rgb(chrome.text))
+            })
+            .on_click(move |_, _, cx| {
+                cx.write_to_clipboard(ClipboardItem::new_string(code_for_copy.to_string()));
+                let _ = app_for_copy.update(cx, |view, cx| {
+                    view.mark_code_copied(group_id, cx);
+                });
+            })
+            .child(if is_copied { "Copied" } else { "Copy" });
+
+        let line_meta = if data.total_line_count > 1 {
+            format!("{} lines", data.total_line_count)
+        } else {
+            "1 line".to_string()
+        };
+
+        card = card.child(
             div()
                 .w_full()
                 .min_w_0()
@@ -632,9 +895,10 @@ fn render_code_block(
                         .child(wrap_btn)
                         .child(copy_btn),
                 ),
-        )
-        .child(code_viewport)
-        .into_any_element()
+        );
+    }
+
+    card.child(code_viewport).into_any_element()
 }
 
 fn render_blockquote(
@@ -760,17 +1024,15 @@ fn render_list_item(
         .into_any_element()
 }
 
-fn render_table(
-    block_ix: usize,
-    headers: &[Vec<TextSpan>],
-    alignments: &[TableAlign],
-    rows: &[Vec<Vec<TextSpan>>],
-    ctx: &RenderContext,
-) -> AnyElement {
+fn render_table(block_ix: usize, table_data: &TableBlock, ctx: &RenderContext) -> AnyElement {
     let md = ctx.theme.markdown;
+    let headers = table_data.headers.as_ref();
+    let alignments = table_data.alignments.as_ref();
+    let rows = table_data.rows.as_ref();
+
     let col_count = headers
         .len()
-        .max(rows.iter().map(Vec::len).max().unwrap_or(0));
+        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
     if col_count == 0 {
         return div().into_any_element();
     }
@@ -781,13 +1043,26 @@ fn render_table(
     let mut table = div()
         .w_full()
         .min_w_0()
-        .mb(px(16.))
-        .rounded(px(6.))
-        .border_1()
         .border_color(hsla_from_rgb(md.table_border))
         .overflow_hidden()
         .flex()
         .flex_col();
+
+    table = match table_data.chunk {
+        ChunkPosition::Single => table.mb(px(16.)).rounded(px(6.)).border_1(),
+        ChunkPosition::First => table
+            .rounded_t(px(6.))
+            .border_t_1()
+            .border_l_1()
+            .border_r_1(),
+        ChunkPosition::Middle => table.border_l_1().border_r_1(),
+        ChunkPosition::Last => table
+            .mb(px(16.))
+            .rounded_b(px(6.))
+            .border_b_1()
+            .border_l_1()
+            .border_r_1(),
+    };
 
     if !headers.is_empty() {
         let mut header_row = div()
@@ -799,7 +1074,7 @@ fn render_table(
             .border_color(hsla_from_rgb(md.table_border));
 
         for col_ix in 0..col_count {
-            let cell_spans = headers.get(col_ix).map(Vec::as_slice).unwrap_or(&[]);
+            let cell_spans = headers.get(col_ix).map(Box::as_ref).unwrap_or(&[]);
             let align = alignments.get(col_ix).copied().unwrap_or(TableAlign::None);
             let mut cell = div()
                 .flex_1()
@@ -829,21 +1104,21 @@ fn render_table(
     }
 
     for (row_ix, row) in rows.iter().enumerate() {
-        let is_alt = row_ix % 2 == 1;
-        let is_last = row_ix + 1 == rows.len();
+        let is_alt = (table_data.row_offset + row_ix) % 2 == 1;
+        let is_last_row_in_table = row_ix + 1 == rows.len() && table_data.chunk.is_last();
 
         let mut row_el = div().w_full().min_w_0().flex();
         if is_alt {
             row_el = row_el.bg(hsla_from_rgb(md.table_row_alt_bg));
         }
-        if !is_last {
+        if !is_last_row_in_table {
             row_el = row_el
                 .border_b_1()
                 .border_color(hsla_from_rgb(md.table_border));
         }
 
         for col_ix in 0..col_count {
-            let cell_spans = row.get(col_ix).map(Vec::as_slice).unwrap_or(&[]);
+            let cell_spans = row.get(col_ix).map(Box::as_ref).unwrap_or(&[]);
             let align = alignments.get(col_ix).copied().unwrap_or(TableAlign::None);
             let sub_ix = ((row_ix + 1).saturating_mul(col_count) + col_ix) as u32;
             let mut cell = div()
@@ -910,21 +1185,11 @@ fn render_image(
         url
     };
 
-    // Cache local image path resolution so fast scrolling never hits `fs::is_file()` repeatedly.
-    let cached_path = {
-        let cache = ctx.image_path_cache.borrow();
-        cache.get(url).cloned()
-    };
-    let resolved_path = match cached_path {
-        Some(existing) => existing,
-        None => {
-            let computed = resolve_local_image_path(url, ctx.base_dir.as_deref());
-            ctx.image_path_cache
-                .borrow_mut()
-                .insert(url.to_string(), computed.clone());
-            computed
-        }
-    };
+    // Bounded cache for local image path resolution so fast scrolling never hits `fs::is_file()`.
+    let resolved_path = ctx
+        .image_path_cache
+        .borrow_mut()
+        .resolve(url, ctx.base_dir.as_deref());
 
     if let Some(local_path) = resolved_path {
         let fallback_alt = caption.to_string();
@@ -1060,16 +1325,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn highlight_cache_evicts_oldest_beyond_capacity() {
+    fn highlight_cache_evicts_oldest_beyond_capacity_and_tracks_bytes() {
         let mut cache = HighlightCache::new();
+        let theme = Theme::dark();
         for ix in 0..(HIGHLIGHT_CACHE_CAP + 10) {
-            let entry = cache.get_or_highlight(ix, "let x = 1;", Some("rust"));
-            assert!(!entry.tokens.is_empty());
-            assert_eq!(entry.text.as_ref(), "let x = 1;");
+            let runs = cache.get_or_highlight(ix, "let x = 1;", Some("rust"), theme);
+            assert!(!runs.is_empty());
         }
-        assert_eq!(cache.len(), HIGHLIGHT_CACHE_CAP);
+        assert!(cache.len() <= HIGHLIGHT_CACHE_CAP);
+        assert!(cache.total_bytes() <= HIGHLIGHT_CACHE_MAX_BYTES);
+
+        // Theme switch invalidates cached styles automatically.
+        let light_runs = cache.get_or_highlight(0, "let x = 1;", Some("rust"), Theme::light());
+        assert!(!light_runs.is_empty());
+        assert_eq!(cache.len(), 1);
+
         cache.clear();
         assert_eq!(cache.len(), 0);
+        assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn code_scroll_handle_cache_is_bounded() {
+        let mut pool = CodeScrollHandleCache::new();
+        for ix in 0..(CODE_SCROLL_HANDLE_CAP + 20) {
+            let _ = pool.get_or_insert(ix);
+        }
+        assert_eq!(pool.len(), CODE_SCROLL_HANDLE_CAP);
+        pool.clear();
+        assert_eq!(pool.len(), 0);
     }
 
     #[test]

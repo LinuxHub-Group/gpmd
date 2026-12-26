@@ -123,6 +123,25 @@ impl Language {
     }
 }
 
+/// Upper byte bound for syntax highlighting a single rendered code chunk.
+/// Chunks above this limit (or pathological single-line minified blobs) render as plain text
+/// so frame rendering stays responsive even on giant embedded payloads.
+pub const MAX_HIGHLIGHT_BYTES: usize = 256 * 1024;
+const MINIFIED_GUARD_MIN_BYTES: usize = 16 * 1024;
+const MINIFIED_MAX_LINE_BYTES: usize = 4 * 1024;
+
+fn looks_like_huge_minified_blob(code: &str) -> bool {
+    if code.len() > MAX_HIGHLIGHT_BYTES {
+        return true;
+    }
+    if code.len() < MINIFIED_GUARD_MIN_BYTES {
+        return false;
+    }
+    let newlines = code.bytes().filter(|&b| b == b'\n').count();
+    let avg_line_len = code.len() / (newlines + 1);
+    avg_line_len > MINIFIED_MAX_LINE_BYTES
+}
+
 /// Highlights `code` for the given [`Language`].
 ///
 /// The returned tokens are sorted, non-overlapping, aligned to valid UTF-8 boundaries,
@@ -131,6 +150,13 @@ impl Language {
 pub fn highlight(code: &str, lang: Language) -> Vec<HighlightToken> {
     if code.is_empty() {
         return Vec::new();
+    }
+    if lang == Language::Plain || looks_like_huge_minified_blob(code) {
+        return vec![HighlightToken {
+            start: 0,
+            end: code.len(),
+            kind: TokenKind::Plain,
+        }];
     }
     let mut out = TokenEmitter::new(code.len());
     match lang {
@@ -627,10 +653,10 @@ fn highlight_sql(code: &str, out: &mut TokenEmitter) {
             while i < len && is_ident_byte(bytes[i]) {
                 i += 1;
             }
-            let upper = code[s..i].to_ascii_uppercase();
-            let kind = if SQL_KEYWORDS.contains(&upper.as_str()) {
+            let word = &code[s..i];
+            let kind = if SQL_KEYWORDS.iter().any(|kw| kw.eq_ignore_ascii_case(word)) {
                 TokenKind::Keyword
-            } else if SQL_TYPES.contains(&upper.as_str()) {
+            } else if SQL_TYPES.iter().any(|ty| ty.eq_ignore_ascii_case(word)) {
                 TokenKind::Type
             } else if skip_inline_ws(bytes, i) < len && bytes[skip_inline_ws(bytes, i)] == b'(' {
                 TokenKind::Function
@@ -1463,5 +1489,14 @@ fn greet<'a>(name: &'a str) -> usize {
         let tricky = "let 🚀 = \"unterminated 🎉\n/* unclosed comment 🦀";
         let toks = highlight(tricky, Language::Rust);
         assert_valid_coverage(tricky, &toks);
+    }
+
+    #[test]
+    fn minified_blob_falls_back_to_plain_text_without_stalling() {
+        let minified = "const a=1;".repeat(2500); // 25 KB single line
+        let toks = highlight(&minified, Language::JavaScript);
+        assert_eq!(toks.len(), 1);
+        assert_eq!(toks[0].kind, TokenKind::Plain);
+        assert_eq!(toks[0].range(), 0..minified.len());
     }
 }

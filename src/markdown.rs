@@ -1,17 +1,50 @@
-//! Fast GFM Markdown parser producing a flat, virtualization-friendly [`Document`].
+//! Fast GFM Markdown parser producing a flat, memory-compact, virtualization-friendly [`Document`].
 //!
 //! Blocks are emitted in display order so GPUI's `ListState` / `list()` can render only the
-//! visible viewport even for multi-megabyte documents with 10,000+ blocks. Syntax highlighting
-//! is intentionally deferred to [`crate::highlight`] at render time.
+//! visible viewport even for multi-megabyte documents with 10,000+ blocks. Huge GFM tables and
+//! huge fenced code blocks are automatically split into seamless continuation chunks, and syntax
+//! highlighting is intentionally deferred to [`crate::highlight`] at render time.
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 
 use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
 
 /// Maximum number of body rows kept inside a single [`Block::Table`] before splitting into
 /// continuation chunks (with empty `headers`) so huge tables still virtualize smoothly.
-pub const MAX_TABLE_ROWS_PER_BLOCK: usize = 64;
+pub const MAX_TABLE_ROWS_PER_BLOCK: usize = 32;
+
+/// Maximum number of lines kept inside a single [`Block::CodeBlock`] before splitting into
+/// seamless continuation chunks so multi-thousand-line code blocks scroll at 60fps.
+pub const MAX_CODE_LINES_PER_BLOCK: usize = 128;
+
+/// Position of a virtualized chunk within a potentially split code block or table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ChunkPosition {
+    /// Standalone unsplit block.
+    Single,
+    /// First chunk of a multi-chunk block (renders header bar / table header and top corners).
+    First,
+    /// Interior chunk of a multi-chunk block (square corners, seamless side borders).
+    Middle,
+    /// Final chunk of a multi-chunk block (bottom rounded corners and trailing margin).
+    Last,
+}
+
+impl ChunkPosition {
+    /// Returns `true` for the first (or only) chunk of a block.
+    #[inline]
+    pub const fn is_first(self) -> bool {
+        matches!(self, Self::Single | Self::First)
+    }
+
+    /// Returns `true` for the last (or only) chunk of a block.
+    #[inline]
+    pub const fn is_last(self) -> bool {
+        matches!(self, Self::Single | Self::Last)
+    }
+}
 
 /// Summary metrics for a parsed Markdown document.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -30,6 +63,107 @@ pub struct Document {
     pub blocks: Vec<Block>,
     pub title: Option<String>,
     pub stats: DocStats,
+}
+
+impl Document {
+    /// Estimates the mean rendered pixel height per block for the current `font_size` and
+    /// `content_max_width`, used to seed GPUI's `ListState` height hints on frame 1 so the
+    /// scrollbar thumb and drag range match the true document length immediately.
+    pub fn estimate_mean_block_height(&self, font_size: f32, content_max_width: f32) -> f32 {
+        if self.blocks.is_empty() {
+            return 48.0;
+        }
+
+        // Usable text column width after horizontal padding (36px each side).
+        let text_col_w = (content_max_width - 72.0).max(200.0);
+        // Approximate average character advance for proportional body text.
+        let chars_per_line = (text_col_w / (font_size * 0.54)).max(24.0);
+        let body_lh = (font_size * 1.62).round();
+        let list_lh = (font_size * 1.58).round();
+        let code_size = (font_size * 0.88).clamp(11.0, 24.0);
+        let code_lh = (code_size * 1.52).round();
+        let cell_lh = ((font_size * 0.93).clamp(11.0, 24.0) * 1.48).round();
+
+        let mut total_h = 0.0f64;
+        for block in &self.blocks {
+            let h = match block {
+                Block::Heading { level, spans, .. } => {
+                    let (scale, mt, mb, border) = match level {
+                        1 => (1.95, 22.0, 14.0, 10.0),
+                        2 => (1.50, 22.0, 12.0, 8.0),
+                        3 => (1.25, 18.0, 8.0, 0.0),
+                        4 => (1.05, 14.0, 6.0, 0.0),
+                        5 => (0.92, 12.0, 6.0, 0.0),
+                        _ => (0.85, 12.0, 6.0, 0.0),
+                    };
+                    let size_px = (font_size * scale).round();
+                    let lh = (size_px * 1.3).round();
+                    let chars = spans_char_estimate(spans);
+                    let heading_cpl = (text_col_w / (size_px * 0.56)).max(12.0);
+                    let lines = ((chars as f32 / heading_cpl).ceil()).max(1.0);
+                    mt + mb + border + lines * lh
+                }
+                Block::Paragraph { spans } => {
+                    let lines = estimate_wrapped_lines(spans, chars_per_line);
+                    lines * body_lh + 14.0
+                }
+                Block::CodeBlock(code) => {
+                    let header = if code.chunk.is_first() { 27.0 } else { 0.0 };
+                    let pad = if code.chunk == ChunkPosition::Single {
+                        22.0
+                    } else if code.chunk.is_first() || code.chunk.is_last() {
+                        12.0
+                    } else {
+                        2.0
+                    };
+                    let margin = if code.chunk.is_last() { 16.0 } else { 0.0 };
+                    let lines = code.line_count.max(1) as f32;
+                    header + pad + margin + lines * code_lh
+                }
+                Block::BlockQuote { spans, .. } => {
+                    let lines = estimate_wrapped_lines(spans, (chars_per_line - 4.0).max(18.0));
+                    lines * list_lh + 18.0
+                }
+                Block::ListItem { spans, depth, .. } => {
+                    let indent_chars = f32::from(*depth) * 3.0 + 3.0;
+                    let lines =
+                        estimate_wrapped_lines(spans, (chars_per_line - indent_chars).max(18.0));
+                    lines * list_lh + 6.0
+                }
+                Block::Table(table) => {
+                    let header_h = if table.headers.is_empty() {
+                        0.0
+                    } else {
+                        cell_lh + 17.0
+                    };
+                    let row_h = cell_lh + 15.0;
+                    let margin = if table.chunk.is_last() { 16.0 } else { 0.0 };
+                    header_h + (table.rows.len() as f32) * row_h + margin
+                }
+                Block::ThematicBreak => 42.0,
+                Block::Image(_) => 220.0,
+            };
+            total_h += f64::from(h);
+        }
+
+        ((total_h / self.blocks.len() as f64) as f32).clamp(24.0, 2000.0)
+    }
+}
+
+fn spans_char_estimate(spans: &[TextSpan]) -> usize {
+    // Fast byte-based approximation that handles CJK (~3 bytes ≈ 1.8 Latin chars) smoothly.
+    spans.iter().map(|s| s.text.len()).sum()
+}
+
+fn estimate_wrapped_lines(spans: &[TextSpan], chars_per_line: f32) -> f32 {
+    let mut chars = 0usize;
+    let mut hard_breaks = 0usize;
+    for s in spans {
+        chars += s.text.len();
+        hard_breaks += s.text.bytes().filter(|&b| b == b'\n').count();
+    }
+    let wrapped = (chars as f32 / chars_per_line).ceil().max(1.0);
+    wrapped + hard_breaks as f32
 }
 
 /// Column alignment in a GitHub Flavored Markdown table.
@@ -52,37 +186,28 @@ impl From<Alignment> for TableAlign {
     }
 }
 
-/// Inline styled text fragment.
+/// Compact inline styled text fragment (40 bytes, zero spare String capacity).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TextSpan {
-    pub text: String,
+    pub text: Box<str>,
+    pub link: Option<Arc<str>>,
     pub bold: bool,
     pub italic: bool,
     pub strikethrough: bool,
     pub code: bool,
-    pub link: Option<String>,
 }
 
 impl TextSpan {
     /// Creates an unstyled plain text span.
-    pub fn plain(text: impl Into<String>) -> Self {
+    pub fn plain(text: impl Into<Box<str>>) -> Self {
         Self {
             text: text.into(),
+            link: None,
             bold: false,
             italic: false,
             strikethrough: false,
             code: false,
-            link: None,
         }
-    }
-
-    #[inline]
-    fn same_style(&self, other: &Self) -> bool {
-        self.bold == other.bold
-            && self.italic == other.italic
-            && self.strikethrough == other.strikethrough
-            && self.code == other.code
-            && self.link == other.link
     }
 }
 
@@ -95,7 +220,7 @@ pub struct InlineRun {
     pub italic: bool,
     pub strikethrough: bool,
     pub code: bool,
-    pub link: Option<String>,
+    pub link: Option<Arc<str>>,
 }
 
 impl InlineRun {
@@ -123,51 +248,92 @@ impl InlineRun {
             && self.italic == span.italic
             && self.strikethrough == span.strikethrough
             && self.code == span.code
-            && self.link == span.link
+            && self.link.as_deref() == span.link.as_deref()
     }
 }
 
-/// Flattened, virtualizable Markdown block.
+/// Boxed payload for [`Block::CodeBlock`] so small blocks do not pay for code metadata size.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CodeBlockData {
+    pub language: Option<Box<str>>,
+    /// Displayed text for this chunk (shared zero-copy into GPUI `SharedString`).
+    pub code: Arc<str>,
+    /// Full original code text for the `Copy` button when a giant block was split into chunks
+    /// (`None` when `chunk == ChunkPosition::Single`, where `code` already holds the full text).
+    pub full_code: Option<Arc<str>>,
+    /// Logical code block group index shared across chunks of the same fenced code block
+    /// so per-block `Wrap` and `Copy` feedback stay synchronized across chunks.
+    pub group_id: usize,
+    /// Line count of this displayed chunk.
+    pub line_count: usize,
+    /// Total line count of the entire fenced code block.
+    pub total_line_count: usize,
+    /// Chunk position for seamless border/corner/header rendering.
+    pub chunk: ChunkPosition,
+}
+
+impl CodeBlockData {
+    /// Returns the complete code text to copy when the user clicks the block's `Copy` button.
+    #[inline]
+    pub fn copy_text(&self) -> &Arc<str> {
+        self.full_code.as_ref().unwrap_or(&self.code)
+    }
+}
+
+/// Inline spans belonging to a single GFM table cell.
+pub type TableCell = Box<[TextSpan]>;
+
+/// Cells belonging to a single GFM table row.
+pub type TableRow = Box<[TableCell]>;
+
+/// Boxed payload for [`Block::Table`] so `size_of::<Block>()` stays compact.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TableBlock {
+    pub headers: Box<[TableCell]>,
+    pub alignments: Box<[TableAlign]>,
+    pub rows: Box<[TableRow]>,
+    pub chunk: ChunkPosition,
+    /// Zero-based index of the first body row in this chunk (preserves zebra striping across chunks).
+    pub row_offset: usize,
+}
+
+/// Boxed payload for [`Block::Image`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageBlock {
+    pub alt: Box<str>,
+    pub url: Box<str>,
+    pub title: Box<str>,
+}
+
+/// Flattened, memory-compact, virtualizable Markdown block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
     Heading {
         level: u8,
-        spans: Vec<TextSpan>,
-        id: String,
+        spans: Box<[TextSpan]>,
+        id: Box<str>,
     },
     Paragraph {
-        spans: Vec<TextSpan>,
+        spans: Box<[TextSpan]>,
     },
-    CodeBlock {
-        language: Option<String>,
-        code: String,
-        line_count: usize,
-    },
+    CodeBlock(Box<CodeBlockData>),
     BlockQuote {
         depth: u8,
-        spans: Vec<TextSpan>,
+        spans: Box<[TextSpan]>,
     },
     ListItem {
         depth: u8,
         ordered: Option<u64>,
         checked: Option<bool>,
-        spans: Vec<TextSpan>,
+        spans: Box<[TextSpan]>,
     },
-    Table {
-        headers: Vec<Vec<TextSpan>>,
-        alignments: Vec<TableAlign>,
-        rows: Vec<Vec<Vec<TextSpan>>>,
-    },
+    Table(Box<TableBlock>),
     ThematicBreak,
-    Image {
-        alt: String,
-        url: String,
-        title: String,
-    },
+    Image(Box<ImageBlock>),
 }
 
 /// Flattens a slice of [`TextSpan`]s into a single UTF-8 string and contiguous byte-range
-/// [`InlineRun`]s ready for GPUI `StyledText` / `TextRun` and `InteractiveText`.
+/// [`InlineRun`]s ready for GPUI `StyledText` / `TextRun`.
 ///
 /// Adjacent spans with identical styling and link target are coalesced automatically.
 pub fn flatten_spans(spans: &[TextSpan]) -> (String, Vec<InlineRun>) {
@@ -287,11 +453,52 @@ fn count_lines_and_words(input: &str, body_offset: usize) -> (usize, usize) {
     (line_count, words)
 }
 
+/// Mutable span buffer used while accumulating inline events before freezing into [`TextSpan`].
+struct SpanBuf {
+    text: String,
+    link: Option<Arc<str>>,
+    bold: bool,
+    italic: bool,
+    strikethrough: bool,
+    code: bool,
+}
+
+impl SpanBuf {
+    #[inline]
+    fn same_style(&self, other: &Self) -> bool {
+        self.bold == other.bold
+            && self.italic == other.italic
+            && self.strikethrough == other.strikethrough
+            && self.code == other.code
+            && self.link.as_deref() == other.link.as_deref()
+    }
+
+    #[inline]
+    fn freeze(self) -> TextSpan {
+        TextSpan {
+            text: self.text.into_boxed_str(),
+            link: self.link,
+            bold: self.bold,
+            italic: self.italic,
+            strikethrough: self.strikethrough,
+            code: self.code,
+        }
+    }
+}
+
+#[inline]
+fn freeze_spans(bufs: &mut Vec<SpanBuf>) -> Box<[TextSpan]> {
+    bufs.drain(..)
+        .map(SpanBuf::freeze)
+        .collect::<Vec<_>>()
+        .into_boxed_slice()
+}
+
 struct ActiveImage {
     url: String,
     title: String,
     alt: String,
-    link: Option<String>,
+    link: Option<Arc<str>>,
 }
 
 struct ItemState {
@@ -303,11 +510,11 @@ struct ItemState {
 
 struct TableState {
     alignments: Vec<TableAlign>,
-    headers: Vec<Vec<TextSpan>>,
-    rows: Vec<Vec<Vec<TextSpan>>>,
+    headers: Vec<TableCell>,
+    rows: Vec<TableRow>,
     in_head: bool,
-    current_row: Vec<Vec<TextSpan>>,
-    current_cell: Vec<TextSpan>,
+    current_row: Vec<TableCell>,
+    current_cell: Vec<SpanBuf>,
 }
 
 struct DocBuilder {
@@ -331,19 +538,19 @@ struct DocBuilder {
     pending_footnote_prefix: Option<String>,
 
     // Inline state
-    current_spans: Vec<TextSpan>,
+    current_spans: Vec<SpanBuf>,
     pending_images: Vec<ActiveImage>,
     active_image: Option<ActiveImage>,
     strong_depth: u8,
     emphasis_depth: u8,
     strike_depth: u8,
-    link_stack: Vec<String>,
+    link_stack: Vec<Arc<str>>,
 }
 
 impl DocBuilder {
     fn new(body_len: usize) -> Self {
         Self {
-            blocks: Vec::with_capacity((body_len / 96).clamp(8, 16_384)),
+            blocks: Vec::with_capacity((body_len / 96).clamp(8, 32_768)),
             title: None,
             fallback_title: None,
             heading_count: 0,
@@ -499,7 +706,7 @@ impl DocBuilder {
             Tag::Strong => self.strong_depth = self.strong_depth.saturating_add(1),
             Tag::Strikethrough => self.strike_depth = self.strike_depth.saturating_add(1),
             Tag::Link { dest_url, .. } => {
-                self.link_stack.push(dest_url.into_string());
+                self.link_stack.push(Arc::<str>::from(dest_url.as_ref()));
             }
             Tag::Image {
                 dest_url, title, ..
@@ -528,14 +735,15 @@ impl DocBuilder {
             TagEnd::Heading(_) => {
                 let level = self.active_heading.take().unwrap_or(1);
                 self.materialize_pending_images_inline();
-                let spans = std::mem::take(&mut self.current_spans);
+                let spans = freeze_spans(&mut self.current_spans);
                 let text = plain_text(&spans);
-                if level == 1 && self.title.is_none() && !text.trim().is_empty() {
-                    self.title = Some(text.trim().to_string());
-                } else if self.fallback_title.is_none() && !text.trim().is_empty() {
-                    self.fallback_title = Some(text.trim().to_string());
+                let trimmed = text.trim();
+                if level == 1 && self.title.is_none() && !trimmed.is_empty() {
+                    self.title = Some(trimmed.to_string());
+                } else if self.fallback_title.is_none() && !trimmed.is_empty() {
+                    self.fallback_title = Some(trimmed.to_string());
                 }
-                let id = self.unique_heading_id(&text);
+                let id = self.unique_heading_id(&text).into_boxed_str();
                 self.heading_count += 1;
                 self.blocks.push(Block::Heading { level, spans, id });
             }
@@ -551,17 +759,8 @@ impl DocBuilder {
                         code.pop();
                     }
                 }
-                let line_count = if code.is_empty() {
-                    0
-                } else {
-                    code.bytes().filter(|&b| b == b'\n').count() + 1
-                };
-                self.code_block_count += 1;
-                self.blocks.push(Block::CodeBlock {
-                    language: self.code_lang.take(),
-                    code,
-                    line_count,
-                });
+                let language = self.code_lang.take().map(String::into_boxed_str);
+                self.emit_code_block(language, code);
             }
             TagEnd::List(_) => {
                 self.list_stack.pop();
@@ -569,7 +768,7 @@ impl DocBuilder {
             TagEnd::Item => {
                 self.materialize_pending_images_inline();
                 if let Some(item) = self.item_stack.pop() {
-                    let spans = std::mem::take(&mut self.current_spans);
+                    let spans = freeze_spans(&mut self.current_spans);
                     if !spans.is_empty() || (!item.emitted && item.checked.is_some()) {
                         if !item.emitted {
                             self.blocks.push(Block::ListItem {
@@ -586,7 +785,7 @@ impl DocBuilder {
             }
             TagEnd::TableCell => {
                 if let Some(table) = self.active_table.as_mut() {
-                    let cell = std::mem::take(&mut table.current_cell);
+                    let cell = freeze_spans(&mut table.current_cell);
                     table.current_row.push(cell);
                 }
             }
@@ -598,7 +797,7 @@ impl DocBuilder {
             }
             TagEnd::TableRow => {
                 if let Some(table) = self.active_table.as_mut() {
-                    let row = std::mem::take(&mut table.current_row);
+                    let row = std::mem::take(&mut table.current_row).into_boxed_slice();
                     if !table.in_head {
                         table.rows.push(row);
                     }
@@ -622,7 +821,7 @@ impl DocBuilder {
                         && self.active_table.is_none()
                         && self.item_stack.is_empty()
                         && self.quote_depth == 0
-                        && spans_only_whitespace(&self.current_spans);
+                        && span_bufs_only_whitespace(&self.current_spans);
                     if can_be_standalone_block {
                         self.pending_images.push(img);
                     } else {
@@ -634,6 +833,87 @@ impl DocBuilder {
                 self.pending_footnote_prefix = None;
             }
             _ => {}
+        }
+    }
+
+    fn emit_code_block(&mut self, language: Option<Box<str>>, code: String) {
+        let group_id = self.code_block_count;
+        self.code_block_count += 1;
+
+        let total_line_count = if code.is_empty() {
+            0
+        } else {
+            code.bytes().filter(|&b| b == b'\n').count() + 1
+        };
+
+        if total_line_count <= MAX_CODE_LINES_PER_BLOCK {
+            self.blocks.push(Block::CodeBlock(Box::new(CodeBlockData {
+                language,
+                code: Arc::<str>::from(code),
+                full_code: None,
+                group_id,
+                line_count: total_line_count,
+                total_line_count,
+                chunk: ChunkPosition::Single,
+            })));
+            return;
+        }
+
+        // Split giant code blocks into `MAX_CODE_LINES_PER_BLOCK`-line chunks so GPUI only
+        // shapes and syntax-highlights the visible portion while `Copy` still copies all lines.
+        let full_code: Arc<str> = Arc::from(code);
+        let bytes = full_code.as_bytes();
+        let mut chunk_ranges: Vec<(usize, usize, usize)> = Vec::new();
+        let mut start = 0usize;
+        let mut lines_in_chunk = 0usize;
+
+        for (idx, &b) in bytes.iter().enumerate() {
+            if b == b'\n' {
+                lines_in_chunk += 1;
+                if lines_in_chunk >= MAX_CODE_LINES_PER_BLOCK {
+                    // Strip trailing `\r` if CRLF so chunks don't leave dangling carriage returns.
+                    let end = if idx > start && bytes[idx - 1] == b'\r' {
+                        idx - 1
+                    } else {
+                        idx
+                    };
+                    chunk_ranges.push((start, end, lines_in_chunk));
+                    start = idx + 1;
+                    lines_in_chunk = 0;
+                }
+            }
+        }
+        if start < bytes.len() {
+            chunk_ranges.push((start, bytes.len(), lines_in_chunk + 1));
+        } else if bytes.last() == Some(&b'\n') && start == bytes.len() && chunk_ranges.is_empty() {
+            chunk_ranges.push((0, 0, 0));
+        }
+
+        let num_chunks = chunk_ranges.len();
+        for (ix, (s, e, chunk_lines)) in chunk_ranges.into_iter().enumerate() {
+            let chunk = if num_chunks <= 1 {
+                ChunkPosition::Single
+            } else if ix == 0 {
+                ChunkPosition::First
+            } else if ix + 1 == num_chunks {
+                ChunkPosition::Last
+            } else {
+                ChunkPosition::Middle
+            };
+            let chunk_code = Arc::<str>::from(&full_code[s..e]);
+            self.blocks.push(Block::CodeBlock(Box::new(CodeBlockData {
+                language: language.clone(),
+                code: chunk_code,
+                full_code: if chunk.is_first() {
+                    Some(Arc::clone(&full_code))
+                } else {
+                    None
+                },
+                group_id,
+                line_count: chunk_lines,
+                total_line_count,
+                chunk,
+            })));
         }
     }
 
@@ -651,7 +931,7 @@ impl DocBuilder {
         if self.current_spans.is_empty() {
             return;
         }
-        let spans = std::mem::take(&mut self.current_spans);
+        let spans = freeze_spans(&mut self.current_spans);
         if let Some(item) = self.item_stack.last_mut() {
             if !item.emitted {
                 item.emitted = true;
@@ -668,20 +948,20 @@ impl DocBuilder {
     }
 
     fn flush_paragraph_like(&mut self) {
-        if !self.pending_images.is_empty() && spans_only_whitespace(&self.current_spans) {
+        if !self.pending_images.is_empty() && span_bufs_only_whitespace(&self.current_spans) {
             self.current_spans.clear();
             for img in self.pending_images.drain(..) {
-                self.blocks.push(Block::Image {
-                    alt: img.alt,
-                    url: img.url,
-                    title: img.title,
-                });
+                self.blocks.push(Block::Image(Box::new(ImageBlock {
+                    alt: img.alt.into_boxed_str(),
+                    url: img.url.into_boxed_str(),
+                    title: img.title.into_boxed_str(),
+                })));
             }
             return;
         }
 
         self.materialize_pending_images_inline();
-        let spans = std::mem::take(&mut self.current_spans);
+        let spans = freeze_spans(&mut self.current_spans);
         if spans.is_empty() {
             return;
         }
@@ -714,29 +994,51 @@ impl DocBuilder {
     }
 
     fn emit_table(&mut self, table: TableState) {
-        if table.rows.len() <= MAX_TABLE_ROWS_PER_BLOCK {
-            self.blocks.push(Block::Table {
-                headers: table.headers,
-                alignments: table.alignments,
-                rows: table.rows,
-            });
+        let total_rows = table.rows.len();
+        if total_rows <= MAX_TABLE_ROWS_PER_BLOCK {
+            self.blocks.push(Block::Table(Box::new(TableBlock {
+                headers: table.headers.into_boxed_slice(),
+                alignments: table.alignments.into_boxed_slice(),
+                rows: table.rows.into_boxed_slice(),
+                chunk: ChunkPosition::Single,
+                row_offset: 0,
+            })));
             return;
         }
 
-        let alignments = table.alignments;
-        let mut headers = table.headers;
+        let alignments: Box<[TableAlign]> = table.alignments.into_boxed_slice();
+        let mut headers: Box<[TableCell]> = table.headers.into_boxed_slice();
+        let num_chunks = total_rows.div_ceil(MAX_TABLE_ROWS_PER_BLOCK);
         let mut iter = table.rows.into_iter();
+        let mut chunk_ix = 0usize;
+        let mut row_offset = 0usize;
+
         loop {
-            let chunk: Vec<Vec<Vec<TextSpan>>> =
-                iter.by_ref().take(MAX_TABLE_ROWS_PER_BLOCK).collect();
-            if chunk.is_empty() {
+            let chunk_rows: Box<[TableRow]> = iter
+                .by_ref()
+                .take(MAX_TABLE_ROWS_PER_BLOCK)
+                .collect::<Vec<_>>()
+                .into_boxed_slice();
+            if chunk_rows.is_empty() {
                 break;
             }
-            self.blocks.push(Block::Table {
+            let chunk = if chunk_ix == 0 {
+                ChunkPosition::First
+            } else if chunk_ix + 1 >= num_chunks {
+                ChunkPosition::Last
+            } else {
+                ChunkPosition::Middle
+            };
+            let count = chunk_rows.len();
+            self.blocks.push(Block::Table(Box::new(TableBlock {
                 headers: std::mem::take(&mut headers),
                 alignments: alignments.clone(),
-                rows: chunk,
-            });
+                rows: chunk_rows,
+                chunk,
+                row_offset,
+            })));
+            row_offset += count;
+            chunk_ix += 1;
         }
     }
 
@@ -752,9 +1054,13 @@ impl DocBuilder {
                 if self.active_table.is_none()
                     && self.active_heading.is_none()
                     && self.item_stack.is_empty()
-                    && spans_only_whitespace(&self.current_spans)
+                    && span_bufs_only_whitespace(&self.current_spans)
                 {
-                    self.blocks.push(Block::Image { alt, url, title });
+                    self.blocks.push(Block::Image(Box::new(ImageBlock {
+                        alt: alt.into_boxed_str(),
+                        url: url.into_boxed_str(),
+                        title: title.into_boxed_str(),
+                    })));
                 } else {
                     self.push_image_as_inline(ActiveImage {
                         url,
@@ -784,13 +1090,13 @@ impl DocBuilder {
         } else {
             img.alt
         };
-        let span = TextSpan {
+        let span = SpanBuf {
             text: label,
+            link: img.link.or_else(|| Some(Arc::<str>::from(img.url))),
             bold: self.strong_depth > 0,
             italic: self.emphasis_depth > 0,
             strikethrough: self.strike_depth > 0,
             code: false,
-            link: img.link.or(Some(img.url)),
         };
         self.push_span(span);
     }
@@ -805,7 +1111,7 @@ impl DocBuilder {
         let bold = self.strong_depth > 0;
         let italic = self.emphasis_depth > 0;
         let strikethrough = self.strike_depth > 0;
-        let link = self.link_stack.last().map(String::as_str);
+        let link = self.link_stack.last();
 
         let target = if let Some(table) = self.active_table.as_mut() {
             &mut table.current_cell
@@ -817,23 +1123,23 @@ impl DocBuilder {
                 && last.italic == italic
                 && last.strikethrough == strikethrough
                 && last.code == code
-                && last.link.as_deref() == link
+                && last.link.as_deref() == link.map(Arc::as_ref)
             {
                 last.text.push_str(text);
                 return;
             }
         }
-        target.push(TextSpan {
+        target.push(SpanBuf {
             text: text.to_string(),
+            link: link.cloned(),
             bold,
             italic,
             strikethrough,
             code,
-            link: link.map(str::to_string),
         });
     }
 
-    fn push_span(&mut self, span: TextSpan) {
+    fn push_span(&mut self, span: SpanBuf) {
         let target = if let Some(table) = self.active_table.as_mut() {
             &mut table.current_cell
         } else {
@@ -850,17 +1156,18 @@ impl DocBuilder {
 
     fn unique_heading_id(&mut self, text: &str) -> String {
         let base = slugify_heading(text);
-        let entry = self.slug_counts.entry(base.clone()).or_insert(0);
-        let count = *entry;
-        *entry += 1;
-        if count == 0 {
-            base
+        if let Some(count) = self.slug_counts.get_mut(&base) {
+            let suffix = *count;
+            *count += 1;
+            format!("{base}-{suffix}")
         } else {
-            format!("{base}-{count}")
+            self.slug_counts.insert(base.clone(), 1);
+            base
         }
     }
 
-    fn finish(self, byte_len: usize, line_count: usize, word_count: usize) -> Document {
+    fn finish(mut self, byte_len: usize, line_count: usize, word_count: usize) -> Document {
+        self.blocks.shrink_to_fit();
         let block_count = self.blocks.len();
         Document {
             blocks: self.blocks,
@@ -901,7 +1208,7 @@ fn extract_fence_lang(info: &str) -> Option<String> {
     }
 }
 
-fn spans_only_whitespace(spans: &[TextSpan]) -> bool {
+fn span_bufs_only_whitespace(spans: &[SpanBuf]) -> bool {
     spans.iter().all(|s| s.text.trim().is_empty())
 }
 
@@ -961,12 +1268,26 @@ mod tests {
     use std::time::Instant;
 
     #[test]
+    fn block_and_span_sizes_stay_memory_compact() {
+        assert!(
+            std::mem::size_of::<Block>() <= 48,
+            "Block enum grew too large: {} bytes",
+            std::mem::size_of::<Block>()
+        );
+        assert!(
+            std::mem::size_of::<TextSpan>() <= 48,
+            "TextSpan grew too large: {} bytes",
+            std::mem::size_of::<TextSpan>()
+        );
+    }
+
+    #[test]
     fn strips_yaml_frontmatter_and_preserves_hr() {
         let with_fm = "---\ntitle: Demo\ntags: [rust, gpui]\n---\n# Hello\nBody\n";
         let doc = parse(with_fm);
         assert_eq!(doc.title.as_deref(), Some("Hello"));
         assert_eq!(doc.blocks.len(), 2);
-        assert!(matches!(&doc.blocks[0], Block::Heading { level: 1, id, .. } if id == "hello"));
+        assert!(matches!(&doc.blocks[0], Block::Heading { level: 1, id, .. } if id.as_ref() == "hello"));
 
         let hr_only = "---\n\nJust a horizontal rule.\n";
         let doc2 = parse(hr_only);
@@ -986,8 +1307,8 @@ Hello **bold**, *italic*, ~~strike~~, `code`, and [**bold link**](https://exampl
         assert_eq!(doc.stats.heading_count, 2);
 
         // Duplicate heading IDs get deduplicated.
-        assert!(matches!(&doc.blocks[0], Block::Heading { level: 1, id, .. } if id == "main-title"));
-        assert!(matches!(&doc.blocks[2], Block::Heading { level: 2, id, .. } if id == "main-title-1"));
+        assert!(matches!(&doc.blocks[0], Block::Heading { level: 1, id, .. } if id.as_ref() == "main-title"));
+        assert!(matches!(&doc.blocks[2], Block::Heading { level: 2, id, .. } if id.as_ref() == "main-title-1"));
 
         let Block::Paragraph { spans } = &doc.blocks[1] else {
             panic!("expected paragraph");
@@ -1069,70 +1390,110 @@ fn main() {
 "#;
         let doc = parse(md);
 
-        let Block::Table {
-            headers,
-            alignments,
-            rows,
-        } = &doc.blocks[0]
-        else {
+        let Block::Table(table) = &doc.blocks[0] else {
             panic!("expected table");
         };
-        assert_eq!(headers.len(), 3);
-        assert_eq!(plain_text(&headers[0]), "Col A");
+        assert_eq!(table.headers.len(), 3);
+        assert_eq!(plain_text(&table.headers[0]), "Col A");
         assert_eq!(
-            alignments,
+            table.alignments.as_ref(),
             &[TableAlign::Left, TableAlign::Center, TableAlign::Right]
         );
-        assert_eq!(rows.len(), 1);
-        assert_eq!(plain_text(&rows[0][2]), "right");
+        assert_eq!(table.rows.len(), 1);
+        assert_eq!(plain_text(&table.rows[0][2]), "right");
+        assert_eq!(table.chunk, ChunkPosition::Single);
 
-        let Block::CodeBlock {
-            language,
-            code,
-            line_count,
-        } = &doc.blocks[1]
-        else {
+        let Block::CodeBlock(code) = &doc.blocks[1] else {
             panic!("expected code block");
         };
-        assert_eq!(language.as_deref(), Some("rust"));
-        assert_eq!(*line_count, 3);
-        assert!(code.contains("println!"));
+        assert_eq!(code.language.as_deref(), Some("rust"));
+        assert_eq!(code.line_count, 3);
+        assert_eq!(code.total_line_count, 3);
+        assert_eq!(code.chunk, ChunkPosition::Single);
+        assert!(code.code.contains("println!"));
 
         assert!(matches!(&doc.blocks[2], Block::BlockQuote { depth: 1, .. }));
         assert!(matches!(&doc.blocks[3], Block::BlockQuote { depth: 2, .. }));
 
-        assert!(matches!(
-            &doc.blocks[4],
-            Block::Image { alt, url, title }
-            if alt == "Architecture" && url == "./arch.png" && title == "Diagram"
-        ));
+        let Block::Image(img) = &doc.blocks[4] else {
+            panic!("expected image");
+        };
+        assert_eq!(img.alt.as_ref(), "Architecture");
+        assert_eq!(img.url.as_ref(), "./arch.png");
+        assert_eq!(img.title.as_ref(), "Diagram");
     }
 
     #[test]
     fn splits_huge_table_into_virtualizable_chunks() {
         let mut md = String::from("| K | V |\n| - | - |\n");
-        for i in 0..150 {
+        let total = MAX_TABLE_ROWS_PER_BLOCK * 2 + 17;
+        for i in 0..total {
             md.push_str(&format!("| k{i} | v{i} |\n"));
         }
         let doc = parse(&md);
-        assert_eq!(doc.blocks.len(), 3); // 64 + 64 + 22
-        let Block::Table { headers, rows, .. } = &doc.blocks[0] else {
+        assert_eq!(doc.blocks.len(), 3);
+
+        let Block::Table(t0) = &doc.blocks[0] else {
             panic!("expected first table chunk");
         };
-        assert_eq!(headers.len(), 2);
-        assert_eq!(rows.len(), MAX_TABLE_ROWS_PER_BLOCK);
+        assert_eq!(t0.headers.len(), 2);
+        assert_eq!(t0.rows.len(), MAX_TABLE_ROWS_PER_BLOCK);
+        assert_eq!(t0.chunk, ChunkPosition::First);
+        assert_eq!(t0.row_offset, 0);
 
-        let Block::Table { headers, rows, .. } = &doc.blocks[1] else {
+        let Block::Table(t1) = &doc.blocks[1] else {
             panic!("expected second table chunk");
         };
-        assert!(headers.is_empty());
-        assert_eq!(rows.len(), MAX_TABLE_ROWS_PER_BLOCK);
+        assert!(t1.headers.is_empty());
+        assert_eq!(t1.rows.len(), MAX_TABLE_ROWS_PER_BLOCK);
+        assert_eq!(t1.chunk, ChunkPosition::Middle);
+        assert_eq!(t1.row_offset, MAX_TABLE_ROWS_PER_BLOCK);
 
-        let Block::Table { headers, rows, .. } = &doc.blocks[2] else {
+        let Block::Table(t2) = &doc.blocks[2] else {
             panic!("expected third table chunk");
         };
-        assert!(headers.is_empty());
-        assert_eq!(rows.len(), 150 - 2 * MAX_TABLE_ROWS_PER_BLOCK);
+        assert!(t2.headers.is_empty());
+        assert_eq!(t2.rows.len(), 17);
+        assert_eq!(t2.chunk, ChunkPosition::Last);
+        assert_eq!(t2.row_offset, MAX_TABLE_ROWS_PER_BLOCK * 2);
+    }
+
+    #[test]
+    fn splits_huge_code_block_into_seamless_chunks_with_full_copy() {
+        let total_lines = MAX_CODE_LINES_PER_BLOCK * 2 + 15;
+        let mut md = String::from("```rust\n");
+        for i in 1..=total_lines {
+            md.push_str(&format!("let v_{i} = {i};\n"));
+        }
+        md.push_str("```\n");
+
+        let doc = parse(&md);
+        assert_eq!(doc.stats.code_block_count, 1);
+        assert_eq!(doc.blocks.len(), 3);
+
+        let Block::CodeBlock(c0) = &doc.blocks[0] else {
+            panic!("expected first code chunk");
+        };
+        assert_eq!(c0.chunk, ChunkPosition::First);
+        assert_eq!(c0.line_count, MAX_CODE_LINES_PER_BLOCK);
+        assert_eq!(c0.total_line_count, total_lines);
+        assert!(c0.full_code.is_some());
+        assert!(c0.copy_text().contains(&format!("let v_{total_lines}")));
+
+        let Block::CodeBlock(c1) = &doc.blocks[1] else {
+            panic!("expected middle code chunk");
+        };
+        assert_eq!(c1.chunk, ChunkPosition::Middle);
+        assert_eq!(c1.group_id, c0.group_id);
+        assert_eq!(c1.line_count, MAX_CODE_LINES_PER_BLOCK);
+        assert!(c1.full_code.is_none());
+
+        let Block::CodeBlock(c2) = &doc.blocks[2] else {
+            panic!("expected last code chunk");
+        };
+        assert_eq!(c2.chunk, ChunkPosition::Last);
+        assert_eq!(c2.group_id, c0.group_id);
+        assert_eq!(c2.line_count, 15);
     }
 
     #[test]
@@ -1174,12 +1535,14 @@ pub fn compute(x: usize) -> usize {
         let start = Instant::now();
         let doc = parse(&big_md);
         let elapsed = start.elapsed();
+        let mean_h = doc.estimate_mean_block_height(15.0, 880.0);
         println!(
-            "parsed {:.2} MB ({} blocks, {} headings, {} code blocks) in {:?}",
+            "parsed {:.2} MB ({} blocks, {} headings, {} code blocks, est mean height {:.1}px) in {:?}",
             big_md.len() as f64 / (1024.0 * 1024.0),
             doc.blocks.len(),
             doc.stats.heading_count,
             doc.stats.code_block_count,
+            mean_h,
             elapsed
         );
 
@@ -1187,6 +1550,7 @@ pub fn compute(x: usize) -> usize {
         assert!(doc.blocks.len() > 10_000, "expected 10,000+ blocks, got {}", doc.blocks.len());
         assert_eq!(doc.stats.byte_len, big_md.len());
         assert_eq!(doc.stats.block_count, doc.blocks.len());
+        assert!(mean_h > 30.0 && mean_h < 300.0);
         assert!(
             elapsed.as_millis() < 1000,
             "expected ~2MB Markdown to parse in <1000ms, took {elapsed:?} ({} blocks)",

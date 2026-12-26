@@ -102,6 +102,18 @@ pub fn shortcut_groups(is_macos: bool) -> Vec<ShortcutGroup> {
                     label: "Scroll to top",
                     keys: vec!["Home".to_string(), "g".to_string()],
                 },
+                ShortcutRow {
+                    label: "Scroll to bottom",
+                    keys: vec!["End".to_string(), "Shift+G".to_string()],
+                },
+                ShortcutRow {
+                    label: "Page down / up",
+                    keys: vec!["PageDown".to_string(), "PageUp".to_string()],
+                },
+                ShortcutRow {
+                    label: "Scroll down / up",
+                    keys: vec!["j / ↓".to_string(), "k / ↑".to_string()],
+                },
             ],
         },
         ShortcutGroup {
@@ -647,7 +659,7 @@ mod tests {
             .iter()
             .flat_map(|g| g.rows.iter().map(|r| r.label))
             .collect();
-        assert_eq!(labels.len(), 13);
+        assert_eq!(labels.len(), 16);
         for expected in [
             "Open Markdown file",
             "Reload current file",
@@ -660,6 +672,9 @@ mod tests {
             "Zoom out",
             "Reset zoom",
             "Scroll to top",
+            "Scroll to bottom",
+            "Page down / up",
+            "Scroll down / up",
             "Copy selected text",
             "Close menu, modal, or selection",
         ] {

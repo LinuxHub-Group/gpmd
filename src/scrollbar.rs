@@ -12,8 +12,9 @@ use std::rc::Rc;
 use gpui::{
     fill, point, px, quad, rgb, rgba, size, transparent_black, AbsoluteLength, App, BorderStyle,
     Bounds, Corners, CursorStyle, DefiniteLength, DispatchPhase, Edges, Element, ElementId,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, Length, ListState,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, ScrollHandle, Style, Window,
+    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, Length, List,
+    ListPrepaintState, ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    Pixels, ScrollHandle, Style, Window,
 };
 use mdview::theme::ChromePalette;
 
@@ -762,6 +763,142 @@ impl Element for VerticalScrollbar {
     }
 }
 
+// ---------------------------------------------------------------------------
+// 4. HintedList (keeps ListState uniform height hints intact across frame 1 & resize)
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct ListHintInner {
+    seeded_generation: u64,
+    seeded_width: Option<Pixels>,
+}
+
+/// Tracks whether GPUI's [`ListState`] has been seeded with estimated off-screen item heights
+/// for the current `(layout_generation, viewport_width)`.
+///
+/// GPUI 0.3.0's `List::prepaint` resets all unmeasured items' `size_hint` back to `None` (`0px`)
+/// on the very first frame (`last_layout_bounds == None`) and whenever the viewport width changes.
+/// Pairing [`List`] with [`HintedList`] re-seeds estimated heights immediately after `List::prepaint`
+/// (before [`ListScrollbar`] paints in the same frame), keeping the scrollbar thumb accurate,
+/// fast wheel flings unclamped, and drag-to-bottom smooth across 10,000+ blocks.
+#[derive(Clone, Default)]
+pub struct ListHintTracker(Rc<RefCell<ListHintInner>>);
+
+impl ListHintTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Forces a re-seed on the next prepaint pass (call after document switch or layout reset).
+    pub fn invalidate(&self) {
+        let mut inner = self.0.borrow_mut();
+        inner.seeded_width = None;
+    }
+
+    fn needs_seed(&self, generation: u64, width: Pixels) -> bool {
+        let inner = self.0.borrow();
+        inner.seeded_generation != generation || inner.seeded_width != Some(width)
+    }
+
+    fn mark_seeded(&self, generation: u64, width: Pixels) {
+        let mut inner = self.0.borrow_mut();
+        inner.seeded_generation = generation;
+        inner.seeded_width = Some(width);
+    }
+}
+
+/// Thin wrapper around GPUI's [`List`] that re-applies uniform height hints to unmeasured
+/// off-screen items whenever the document layout generation or viewport width changes.
+pub struct HintedList {
+    inner: List,
+    list_state: ListState,
+    tracker: ListHintTracker,
+    generation: u64,
+    estimated_item_height: Pixels,
+}
+
+impl HintedList {
+    pub fn new(
+        inner: List,
+        list_state: ListState,
+        tracker: ListHintTracker,
+        generation: u64,
+        estimated_item_height: Pixels,
+    ) -> Self {
+        Self {
+            inner,
+            list_state,
+            tracker,
+            generation,
+            estimated_item_height,
+        }
+    }
+}
+
+impl Element for HintedList {
+    type RequestLayoutState = ();
+    type PrepaintState = ListPrepaintState;
+
+    fn id(&self) -> Option<ElementId> {
+        self.inner.id()
+    }
+
+    fn source_location(&self) -> Option<&'static core::panic::Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        self.inner.request_layout(id, inspector_id, window, cx)
+    }
+
+    fn prepaint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> Self::PrepaintState {
+        let prepaint = self
+            .inner
+            .prepaint(id, inspector_id, bounds, request_layout, window, cx);
+
+        if self.list_state.item_count() > 0
+            && self.estimated_item_height > Pixels::ZERO
+            && self.tracker.needs_seed(self.generation, bounds.size.width)
+        {
+            let _ = self
+                .list_state
+                .clone()
+                .with_uniform_item_height(self.estimated_item_height);
+            self.tracker.mark_seeded(self.generation, bounds.size.width);
+        }
+
+        prepaint
+    }
+
+    fn paint(
+        &mut self,
+        id: Option<&GlobalElementId>,
+        inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        request_layout: &mut Self::RequestLayoutState,
+        prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        self.inner
+            .paint(id, inspector_id, bounds, request_layout, prepaint, window, cx);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -823,5 +960,20 @@ mod tests {
             scroll_pos_for_thumb_offset(999.0, 50.0, 300.0, 1000.0),
             1000.0
         );
+    }
+
+    #[test]
+    fn list_hint_tracker_tracks_generation_and_width_changes() {
+        let tracker = ListHintTracker::new();
+        assert!(tracker.needs_seed(1, px(1060.0)));
+        tracker.mark_seeded(1, px(1060.0));
+        assert!(!tracker.needs_seed(1, px(1060.0)));
+        // Resizing width triggers re-seeding
+        assert!(tracker.needs_seed(1, px(900.0)));
+        // Bumping layout generation triggers re-seeding
+        assert!(tracker.needs_seed(2, px(1060.0)));
+        // Explicit invalidation triggers re-seeding
+        tracker.invalidate();
+        assert!(tracker.needs_seed(1, px(1060.0)));
     }
 }
