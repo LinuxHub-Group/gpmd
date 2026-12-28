@@ -7,14 +7,14 @@
 //! stays flat while scrolling indefinitely through large files.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    div, img, prelude::*, px, relative, rgb, rgba, AnyElement, ClipboardItem, FontStyle,
+    div, img, prelude::*, px, relative, rgb, rgba, AnyElement, App, ClipboardItem, FontStyle,
     FontWeight, HighlightStyle, Hsla, ObjectFit, ScrollHandle, SharedString, StrikethroughStyle,
     StyledText, UnderlineStyle, WeakEntity,
 };
@@ -25,7 +25,9 @@ use mdview::markdown::{
 use mdview::theme::{Rgb, Theme, ThemeMode};
 
 use crate::app::MdViewApp;
+use crate::diagram::{RichKind, RichRenderCache, RichRenderEntry, RichRenderKey};
 use crate::icons::{icon_svg, Icon};
+use crate::inline_math::InlineMathFlow;
 use crate::scrollbar::{HorizontalScrollbar, ScrollbarPalette};
 use crate::selectable_text::{SelectableText, SelectionChangeHandler, TextSelection};
 
@@ -35,12 +37,12 @@ const HIGHLIGHT_CACHE_CAP: usize = 128;
 const HIGHLIGHT_CACHE_MAX_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum number of flattened inline-span entries retained across scroll frames.
 const INLINE_CACHE_CAP: usize = 512;
-/// Maximum number of code-block horizontal [`ScrollHandle`]s retained simultaneously.
+/// Maximum number of horizontal [`ScrollHandle`]s retained simultaneously (code, diagrams, tables).
 const CODE_SCROLL_HANDLE_CAP: usize = 64;
 /// Maximum number of resolved local image paths retained per open document.
 const IMAGE_PATH_CACHE_CAP: usize = 512;
-/// Compact height of the code block header bar (slimmer than the 36px window titlebar).
-const CODE_HEADER_HEIGHT: f32 = 26.;
+/// High-bit namespace offset so shared table `ScrollHandle` keys never collide with block indices.
+const TABLE_SCROLL_KEY_BASE: usize = 1usize << (usize::BITS - 2);
 
 /// Converts a core [`Rgb`] color into a GPUI [`Hsla`] value.
 #[inline]
@@ -306,6 +308,10 @@ impl InlineRenderCache {
                 style.color = Some(hsla_from_rgb(md.inline_code_text));
                 font_overrides.push((range.clone(), mono_font.clone()));
                 has_style = true;
+            } else if run.math {
+                style.font_style = Some(FontStyle::Italic);
+                style.color = Some(hsla_from_rgb(md.text));
+                has_style = true;
             }
 
             if let Some(url) = run.link {
@@ -437,8 +443,11 @@ pub struct RenderContext {
     pub font_size: f32,
     pub content_max_width: f32,
     pub code_wrap: bool,
+    pub render_math: bool,
+    pub render_mermaid: bool,
     pub base_dir: Option<PathBuf>,
     pub copied_code_group: Option<usize>,
+    pub copied_rich_block: Option<usize>,
     pub total_blocks: usize,
     pub highlight_cache: Rc<RefCell<HighlightCache>>,
     pub inline_cache: Rc<RefCell<InlineRenderCache>>,
@@ -446,26 +455,48 @@ pub struct RenderContext {
     pub on_selection_change: SelectionChangeHandler,
     pub code_scroll_handles: Rc<RefCell<CodeScrollHandleCache>>,
     pub code_wrap_overrides: Rc<RefCell<HashMap<usize, bool>>>,
+    pub rich_render_cache: Rc<RefCell<RichRenderCache>>,
+    pub rich_source_overrides: Rc<RefCell<HashSet<usize>>>,
     pub image_path_cache: Rc<RefCell<ImagePathCache>>,
     pub app: WeakEntity<MdViewApp>,
 }
 
 /// Renders a single virtualized Markdown block inside the centered GitHub README column.
-pub fn render_block(block_ix: usize, block: &Block, ctx: &RenderContext) -> AnyElement {
+pub fn render_block(
+    block_ix: usize,
+    block: &Block,
+    ctx: &RenderContext,
+    gpui_cx: &mut App,
+) -> AnyElement {
     let inner = match block {
-        Block::Heading { level, spans, .. } => render_heading(block_ix, *level, spans, ctx),
-        Block::Paragraph { spans } => render_paragraph(block_ix, spans, ctx),
+        Block::Heading { level, spans, .. } => {
+            render_heading(block_ix, *level, spans, ctx, gpui_cx)
+        }
+        Block::Paragraph { spans } => render_paragraph(block_ix, spans, ctx, gpui_cx),
         Block::CodeBlock(data) => render_code_block(block_ix, data, ctx),
-        Block::BlockQuote { depth, spans } => render_blockquote(block_ix, *depth, spans, ctx),
+        Block::BlockQuote { depth, spans } => {
+            render_blockquote(block_ix, *depth, spans, ctx, gpui_cx)
+        }
         Block::ListItem {
             depth,
             ordered,
             checked,
             spans,
-        } => render_list_item(block_ix, *depth, *ordered, *checked, spans, ctx),
-        Block::Table(table) => render_table(block_ix, table, ctx),
+        } => render_list_item(block_ix, *depth, *ordered, *checked, spans, ctx, gpui_cx),
+        Block::Table(table) => render_table(block_ix, table, ctx, gpui_cx),
         Block::ThematicBreak => render_thematic_break(ctx),
         Block::Image(image) => render_image(block_ix, &image.alt, &image.url, &image.title, ctx),
+        Block::Math { source } => {
+            render_rich_card(block_ix, RichKind::Math, source, ctx.render_math, ctx, gpui_cx)
+        }
+        Block::Mermaid { source } => render_rich_card(
+            block_ix,
+            RichKind::Mermaid,
+            source,
+            ctx.render_mermaid,
+            ctx,
+            gpui_cx,
+        ),
     };
 
     let top_pad = if block_ix == 0 { px(28.) } else { px(0.) };
@@ -495,15 +526,37 @@ pub fn render_block(block_ix: usize, block: &Block, ctx: &RenderContext) -> AnyE
         .into_any_element()
 }
 
-/// Builds a [`SelectableText`] element (with inline highlights, monospace overrides, and
-/// clickable links preserved) from parsed Markdown [`TextSpan`]s using [`InlineRenderCache`].
+/// Builds either an [`InlineMathFlow`] (when `render_math` is enabled and `spans` contains inline
+/// LaTeX math) or a fast [`SelectableText`] element (with inline highlights, monospace overrides,
+/// and clickable links preserved) from parsed Markdown [`TextSpan`]s.
+#[allow(clippy::too_many_arguments)]
 pub fn render_spans(
+    block_ix: usize,
     text_id: u64,
     spans: &[TextSpan],
+    font_size: f32,
+    line_height: f32,
     ctx: &RenderContext,
     base_weight: Option<FontWeight>,
     muted: bool,
+    gpui_cx: &mut App,
 ) -> AnyElement {
+    if ctx.render_math && spans.iter().any(|s| s.math) {
+        return InlineMathFlow::from_spans(
+            SharedString::from(format!("inline-math-{text_id}")).into(),
+            block_ix,
+            text_id,
+            spans,
+            font_size,
+            line_height,
+            base_weight,
+            muted,
+            ctx,
+            gpui_cx,
+        )
+        .into_any_element();
+    }
+
     let cached = ctx.inline_cache.borrow_mut().get_or_build(
         text_id,
         spans,
@@ -556,6 +609,7 @@ fn render_heading(
     level: u8,
     spans: &[TextSpan],
     ctx: &RenderContext,
+    gpui_cx: &mut App,
 ) -> AnyElement {
     let base = ctx.font_size;
     let (scale, weight, top_margin, bottom_margin, bottom_border, muted) = match level {
@@ -593,30 +647,76 @@ fn render_heading(
     }
 
     el.child(render_spans(
+        block_ix,
         selectable_text_id(block_ix, 0),
         spans,
+        size_px,
+        line_height_px,
         ctx,
         Some(weight),
         muted,
+        gpui_cx,
     ))
     .into_any_element()
 }
 
-fn render_paragraph(block_ix: usize, spans: &[TextSpan], ctx: &RenderContext) -> AnyElement {
+fn render_paragraph(
+    block_ix: usize,
+    spans: &[TextSpan],
+    ctx: &RenderContext,
+    gpui_cx: &mut App,
+) -> AnyElement {
+    let line_height = (ctx.font_size * 1.62).round();
     div()
         .w_full()
         .min_w_0()
         .mb(px(14.))
         .text_size(px(ctx.font_size))
-        .line_height(px((ctx.font_size * 1.62).round()))
+        .line_height(px(line_height))
         .child(render_spans(
+            block_ix,
             selectable_text_id(block_ix, 0),
             spans,
+            ctx.font_size,
+            line_height,
             ctx,
             None,
             false,
+            gpui_cx,
         ))
         .into_any_element()
+}
+
+/// Builds a compact `24x24` borderless, background-free icon button that blends directly into
+/// code blocks, display math, and Mermaid diagrams.
+fn floating_icon_btn(
+    id: impl Into<SharedString>,
+    icon: Icon,
+    active: bool,
+    chrome: mdview::theme::ChromePalette,
+    on_click: impl Fn(&gpui::ClickEvent, &mut gpui::Window, &mut App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let btn_id: SharedString = id.into();
+    let icon_color = hsla_from_rgb(if active {
+        chrome.accent
+    } else {
+        chrome.text_muted
+    });
+    let hover_color = hsla_from_rgb(if active { chrome.accent } else { chrome.text });
+    div()
+        .id(btn_id.clone())
+        .group(btn_id.clone())
+        .size(px(24.))
+        .rounded(px(5.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(move |s| s.bg(hsla_from_rgba(chrome.hover_bg, 0x66)))
+        .on_click(on_click)
+        .child(
+            icon_svg(icon, 14., icon_color).group_hover(btn_id, move |s| s.text_color(hover_color)),
+        )
 }
 
 fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext) -> AnyElement {
@@ -661,11 +761,11 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
     };
 
     let code_size = (ctx.font_size * 0.88).clamp(11., 24.);
-    let code_line_height = (code_size * 1.52).round();
+    let code_line_height = (code_size * 1.54).round();
 
-    let pt_px = if data.chunk.is_first() { 10. } else { 0. };
-    let pb_wrap_px = if data.chunk.is_last() { 10. } else { 0. };
-    let pb_scroll_px = if data.chunk.is_last() { 2. } else { 0. };
+    let pt_px = if data.chunk.is_first() { 14. } else { 0. };
+    let pb_wrap_px = if data.chunk.is_last() { 14. } else { 0. };
+    let pb_scroll_px = if data.chunk.is_last() { 4. } else { 0. };
 
     let code_viewport: AnyElement = if effective_wrap {
         div()
@@ -673,7 +773,7 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
             .w_full()
             .min_w_0()
             .whitespace_normal()
-            .px(px(14.))
+            .px(px(16.))
             .pt(px(pt_px))
             .pb(px(pb_wrap_px))
             .font_family(ctx.mono_font.clone())
@@ -716,7 +816,7 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
                         div()
                             .flex_none()
                             .min_w(relative(1.0))
-                            .px(px(14.))
+                            .px(px(16.))
                             .pt(px(pt_px))
                             .pb(px(pb_scroll_px))
                             .child(code_body),
@@ -726,8 +826,8 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
                 div()
                     .w_full()
                     .min_w_0()
-                    .px(px(4.))
-                    .pb(px(if data.chunk.is_last() { 2. } else { 0. }))
+                    .px(px(6.))
+                    .pb(px(if data.chunk.is_last() { 4. } else { 0. }))
                     .child(HorizontalScrollbar::new(
                         SharedString::from(format!("code-hscroll-{block_ix}")),
                         scroll_handle,
@@ -737,168 +837,98 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
             .into_any_element()
     };
 
+    let group_name = SharedString::from(format!("code-grp-{block_ix}"));
+    // Borderless, soft GitHub-style rounded code surface.
     let mut card = div()
+        .relative()
+        .group(group_name.clone())
         .w_full()
         .min_w_0()
-        .border_color(hsla_from_rgb(md.code_block_border))
         .bg(hsla_from_rgb(md.code_block_bg))
         .overflow_hidden()
         .flex()
         .flex_col();
 
     card = match data.chunk {
-        ChunkPosition::Single => card.mb(px(16.)).rounded(px(6.)).border_1(),
-        ChunkPosition::First => card
-            .rounded_t(px(6.))
-            .border_t_1()
-            .border_l_1()
-            .border_r_1(),
-        ChunkPosition::Middle => card.border_l_1().border_r_1(),
-        ChunkPosition::Last => card
-            .mb(px(16.))
-            .rounded_b(px(6.))
-            .border_b_1()
-            .border_l_1()
-            .border_r_1(),
+        ChunkPosition::Single => card.mb(px(16.)).rounded(px(8.)),
+        ChunkPosition::First => card.rounded_t(px(8.)),
+        ChunkPosition::Middle => card,
+        ChunkPosition::Last => card.mb(px(16.)).rounded_b(px(8.)),
     };
+
+    card = card.child(code_viewport);
 
     if data.chunk.is_first() {
         let lang_label = code_language_label(data.language.as_deref());
         let is_copied = ctx.copied_code_group == Some(group_id);
         let code_for_copy: SharedString = Arc::clone(data.copy_text()).into();
 
+        // Subtle muted language badge at top-right that gently yields to hover controls.
+        if lang_label != "Text" && !is_copied {
+            card = card.child(
+                div()
+                    .absolute()
+                    .top(px(8.))
+                    .right(px(12.))
+                    .text_size(px(11.))
+                    .line_height(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla_from_rgba(md.code_lang_text, 0xB8))
+                    .opacity(0.85)
+                    .group_hover(group_name.clone(), |s| s.opacity(0.0))
+                    .child(lang_label),
+            );
+        }
+
         let app_for_wrap = ctx.app.clone();
-        let wrap_btn = div()
-            .id(SharedString::from(format!("wrap-code-{block_ix}")))
-            .h(px(19.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(7.))
-            .rounded(px(4.))
-            .text_size(px(11.))
-            .line_height(px(11.))
-            .cursor_pointer()
-            .border_1()
-            .border_color(hsla_from_rgb(if effective_wrap {
-                chrome.accent
-            } else {
-                chrome.border_subtle
-            }))
-            .bg(hsla_from_rgb(if effective_wrap {
-                chrome.active_bg
-            } else {
-                chrome.panel_bg
-            }))
-            .text_color(hsla_from_rgb(if effective_wrap {
-                chrome.accent
-            } else {
-                chrome.text_muted
-            }))
-            .hover(move |s| {
-                s.bg(hsla_from_rgb(chrome.hover_bg))
-                    .text_color(hsla_from_rgb(chrome.text))
-            })
-            .on_click(move |_, _, cx| {
+        let wrap_btn = floating_icon_btn(
+            format!("wrap-code-{block_ix}"),
+            Icon::WrapText,
+            effective_wrap,
+            chrome,
+            move |_, _, cx| {
                 let _ = app_for_wrap.update(cx, |view, cx| {
                     view.toggle_block_code_wrap(group_id, cx);
                 });
-            })
-            .child("Wrap");
+            },
+        );
 
         let app_for_copy = ctx.app.clone();
-        let copy_btn = div()
-            .id(SharedString::from(format!("copy-code-{block_ix}")))
-            .h(px(19.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .px(px(7.))
-            .rounded(px(4.))
-            .text_size(px(11.))
-            .line_height(px(11.))
-            .cursor_pointer()
-            .border_1()
-            .border_color(hsla_from_rgb(if is_copied {
-                chrome.accent
-            } else {
-                chrome.border_subtle
-            }))
-            .bg(hsla_from_rgb(if is_copied {
-                chrome.active_bg
-            } else {
-                chrome.panel_bg
-            }))
-            .text_color(hsla_from_rgb(if is_copied {
-                chrome.accent
-            } else {
-                chrome.text_muted
-            }))
-            .hover(move |s| {
-                s.bg(hsla_from_rgb(chrome.hover_bg))
-                    .text_color(hsla_from_rgb(chrome.text))
-            })
-            .on_click(move |_, _, cx| {
+        let copy_btn = floating_icon_btn(
+            format!("copy-code-{block_ix}"),
+            if is_copied { Icon::Check } else { Icon::Copy },
+            is_copied,
+            chrome,
+            move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(code_for_copy.to_string()));
                 let _ = app_for_copy.update(cx, |view, cx| {
                     view.mark_code_copied(group_id, cx);
                 });
-            })
-            .child(if is_copied { "Copied" } else { "Copy" });
+            },
+        );
 
-        let line_meta = if data.total_line_count > 1 {
-            format!("{} lines", data.total_line_count)
+        let mut toolbar = div()
+            .absolute()
+            .top(px(8.))
+            .right(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(4.))
+            .child(wrap_btn)
+            .child(copy_btn);
+
+        toolbar = if is_copied {
+            toolbar.opacity(1.0)
         } else {
-            "1 line".to_string()
+            toolbar
+                .opacity(0.0)
+                .group_hover(group_name, |s| s.opacity(1.0))
         };
 
-        card = card.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .h(px(CODE_HEADER_HEIGHT))
-                .flex()
-                .items_center()
-                .justify_between()
-                .px(px(10.))
-                .border_b_1()
-                .border_color(hsla_from_rgb(chrome.border_subtle))
-                .bg(hsla_from_rgb(chrome.titlebar_bg))
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .line_height(px(14.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(hsla_from_rgb(md.code_lang_text))
-                                .child(lang_label),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .line_height(px(14.))
-                                .text_color(hsla_from_rgba(md.code_lang_text, 0xB0))
-                                .child(line_meta),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        .child(wrap_btn)
-                        .child(copy_btn),
-                ),
-        );
+        card = card.child(toolbar);
     }
 
-    card.child(code_viewport).into_any_element()
+    card.into_any_element()
 }
 
 fn render_blockquote(
@@ -906,9 +936,11 @@ fn render_blockquote(
     depth: u8,
     spans: &[TextSpan],
     ctx: &RenderContext,
+    gpui_cx: &mut App,
 ) -> AnyElement {
     let md = ctx.theme.markdown;
     let indent = f32::from(depth.saturating_sub(1)) * 16.;
+    let line_height = (ctx.font_size * 1.58).round();
 
     div()
         .w_full()
@@ -924,14 +956,18 @@ fn render_blockquote(
                 .border_l_4()
                 .border_color(hsla_from_rgb(md.blockquote_border))
                 .text_size(px(ctx.font_size))
-                .line_height(px((ctx.font_size * 1.58).round()))
+                .line_height(px(line_height))
                 .text_color(hsla_from_rgb(md.blockquote_text))
                 .child(render_spans(
+                    block_ix,
                     selectable_text_id(block_ix, 0),
                     spans,
+                    ctx.font_size,
+                    line_height,
                     ctx,
                     None,
                     true,
+                    gpui_cx,
                 )),
         )
         .into_any_element()
@@ -944,6 +980,7 @@ fn render_list_item(
     checked: Option<bool>,
     spans: &[TextSpan],
     ctx: &RenderContext,
+    gpui_cx: &mut App,
 ) -> AnyElement {
     let md = ctx.theme.markdown;
     let indent = f32::from(depth) * 22.;
@@ -1015,17 +1052,27 @@ fn render_list_item(
         .line_height(px(line_height))
         .child(marker_el)
         .child(div().flex_1().min_w_0().child(render_spans(
+            block_ix,
             selectable_text_id(block_ix, 0),
             spans,
+            ctx.font_size,
+            line_height,
             ctx,
             None,
             false,
+            gpui_cx,
         )))
         .into_any_element()
 }
 
-fn render_table(block_ix: usize, table_data: &TableBlock, ctx: &RenderContext) -> AnyElement {
+fn render_table(
+    block_ix: usize,
+    table_data: &TableBlock,
+    ctx: &RenderContext,
+    gpui_cx: &mut App,
+) -> AnyElement {
     let md = ctx.theme.markdown;
+    let chrome = ctx.theme.chrome;
     let headers = table_data.headers.as_ref();
     let alignments = table_data.alignments.as_ref();
     let rows = table_data.rows.as_ref();
@@ -1040,28 +1087,40 @@ fn render_table(block_ix: usize, table_data: &TableBlock, ctx: &RenderContext) -
     let cell_font_size = (ctx.font_size * 0.93).clamp(11., 24.);
     let cell_line_height = (cell_font_size * 1.48).round();
 
-    let mut table = div()
-        .w_full()
-        .min_w_0()
-        .border_color(hsla_from_rgb(md.table_border))
-        .overflow_hidden()
+    // Proportional column sizing with a safe minimum width so long data or many columns
+    // gracefully activate horizontal scrolling instead of squeezing or clipping cells.
+    let avail_w = (ctx.content_max_width - 72.0 - 2.0).max(260.0);
+    let raw_widths: Vec<f32> = (0..col_count)
+        .map(|ix| {
+            let units = table_data.col_char_widths.get(ix).copied().unwrap_or(10);
+            (f32::from(units) * cell_font_size * 0.60 + 26.0).clamp(96.0, 340.0)
+        })
+        .collect();
+    let natural_total: f32 = raw_widths.iter().sum();
+    let needs_fixed_scroll = natural_total > avail_w + 1.0;
+
+    let scroll_handle = ctx
+        .code_scroll_handles
+        .borrow_mut()
+        .get_or_insert(TABLE_SCROLL_KEY_BASE | table_data.group_id);
+
+    let mut table_inner = div()
+        .flex_none()
+        .min_w(relative(1.0))
         .flex()
         .flex_col();
+    if needs_fixed_scroll {
+        table_inner = table_inner.w(px(natural_total));
+    }
 
-    table = match table_data.chunk {
-        ChunkPosition::Single => table.mb(px(16.)).rounded(px(6.)).border_1(),
-        ChunkPosition::First => table
-            .rounded_t(px(6.))
-            .border_t_1()
-            .border_l_1()
-            .border_r_1(),
-        ChunkPosition::Middle => table.border_l_1().border_r_1(),
-        ChunkPosition::Last => table
-            .mb(px(16.))
-            .rounded_b(px(6.))
-            .border_b_1()
-            .border_l_1()
-            .border_r_1(),
+    let style_cell = |col_ix: usize, mut cell: gpui::Div| -> gpui::Div {
+        let col_w = raw_widths[col_ix];
+        if needs_fixed_scroll {
+            cell = cell.w(px(col_w)).flex_shrink_0();
+        } else {
+            cell = cell.flex_1().min_w(px(col_w.min(220.0)));
+        }
+        cell
     };
 
     if !headers.is_empty() {
@@ -1076,22 +1135,27 @@ fn render_table(block_ix: usize, table_data: &TableBlock, ctx: &RenderContext) -
         for col_ix in 0..col_count {
             let cell_spans = headers.get(col_ix).map(Box::as_ref).unwrap_or(&[]);
             let align = alignments.get(col_ix).copied().unwrap_or(TableAlign::None);
-            let mut cell = div()
-                .flex_1()
-                .min_w_0()
-                .px(px(12.))
-                .py(px(8.))
-                .flex()
-                .text_size(px(cell_font_size))
-                .line_height(px(cell_line_height))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child(render_spans(
-                    selectable_text_id(block_ix, col_ix as u32),
-                    cell_spans,
-                    ctx,
-                    Some(FontWeight::SEMIBOLD),
-                    false,
-                ));
+            let mut cell = style_cell(
+                col_ix,
+                div()
+                    .px(px(12.))
+                    .py(px(8.))
+                    .flex()
+                    .text_size(px(cell_font_size))
+                    .line_height(px(cell_line_height))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(div().w_full().min_w_0().child(render_spans(
+                        block_ix,
+                        selectable_text_id(block_ix, col_ix as u32),
+                        cell_spans,
+                        cell_font_size,
+                        cell_line_height,
+                        ctx,
+                        Some(FontWeight::SEMIBOLD),
+                        false,
+                        gpui_cx,
+                    ))),
+            );
             cell = apply_table_align(cell, align);
             if col_ix + 1 < col_count {
                 cell = cell
@@ -1100,7 +1164,7 @@ fn render_table(block_ix: usize, table_data: &TableBlock, ctx: &RenderContext) -
             }
             header_row = header_row.child(cell);
         }
-        table = table.child(header_row);
+        table_inner = table_inner.child(header_row);
     }
 
     for (row_ix, row) in rows.iter().enumerate() {
@@ -1121,21 +1185,26 @@ fn render_table(block_ix: usize, table_data: &TableBlock, ctx: &RenderContext) -
             let cell_spans = row.get(col_ix).map(Box::as_ref).unwrap_or(&[]);
             let align = alignments.get(col_ix).copied().unwrap_or(TableAlign::None);
             let sub_ix = ((row_ix + 1).saturating_mul(col_count) + col_ix) as u32;
-            let mut cell = div()
-                .flex_1()
-                .min_w_0()
-                .px(px(12.))
-                .py(px(7.))
-                .flex()
-                .text_size(px(cell_font_size))
-                .line_height(px(cell_line_height))
-                .child(render_spans(
-                    selectable_text_id(block_ix, sub_ix),
-                    cell_spans,
-                    ctx,
-                    None,
-                    false,
-                ));
+            let mut cell = style_cell(
+                col_ix,
+                div()
+                    .px(px(12.))
+                    .py(px(7.))
+                    .flex()
+                    .text_size(px(cell_font_size))
+                    .line_height(px(cell_line_height))
+                    .child(div().w_full().min_w_0().child(render_spans(
+                        block_ix,
+                        selectable_text_id(block_ix, sub_ix),
+                        cell_spans,
+                        cell_font_size,
+                        cell_line_height,
+                        ctx,
+                        None,
+                        false,
+                        gpui_cx,
+                    ))),
+            );
             cell = apply_table_align(cell, align);
             if col_ix + 1 < col_count {
                 cell = cell
@@ -1145,10 +1214,63 @@ fn render_table(block_ix: usize, table_data: &TableBlock, ctx: &RenderContext) -
             row_el = row_el.child(cell);
         }
 
-        table = table.child(row_el);
+        table_inner = table_inner.child(row_el);
     }
 
-    table.into_any_element()
+    let mut frame = div()
+        .w_full()
+        .min_w_0()
+        .border_color(hsla_from_rgb(md.table_border))
+        .overflow_hidden()
+        .flex()
+        .flex_col();
+
+    frame = match table_data.chunk {
+        ChunkPosition::Single => frame.rounded(px(6.)).border_1(),
+        ChunkPosition::First => frame
+            .rounded_t(px(6.))
+            .border_t_1()
+            .border_l_1()
+            .border_r_1(),
+        ChunkPosition::Middle => frame.border_l_1().border_r_1(),
+        ChunkPosition::Last => frame
+            .rounded_b(px(6.))
+            .border_b_1()
+            .border_l_1()
+            .border_r_1(),
+    };
+
+    frame = frame.child(
+        div()
+            .id(SharedString::from(format!("table-scroll-{block_ix}")))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .overflow_x_scroll()
+            .track_scroll(&scroll_handle)
+            .restrict_scroll_to_axis()
+            .child(table_inner),
+    );
+
+    let mut wrapper = div().w_full().min_w_0().flex().flex_col().child(frame);
+    if table_data.chunk.is_last() {
+        wrapper = wrapper
+            .child(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .pt(px(2.))
+                    .px(px(2.))
+                    .child(HorizontalScrollbar::new(
+                        SharedString::from(format!("table-hscroll-{block_ix}")),
+                        scroll_handle,
+                        ScrollbarPalette::from_chrome(&chrome),
+                    )),
+            )
+            .mb(px(16.));
+    }
+
+    wrapper.into_any_element()
 }
 
 fn apply_table_align(el: gpui::Div, align: TableAlign) -> gpui::Div {
@@ -1275,6 +1397,298 @@ fn render_image_placeholder(
     }
 
     card.into_any_element()
+}
+
+fn render_rich_card(
+    block_ix: usize,
+    kind: RichKind,
+    source: &Arc<str>,
+    rendering_enabled: bool,
+    ctx: &RenderContext,
+    gpui_cx: &mut App,
+) -> AnyElement {
+    let md = ctx.theme.markdown;
+    let chrome = ctx.theme.chrome;
+
+    let pending_label = match kind {
+        RichKind::Math | RichKind::InlineMath => "Rendering equation…",
+        RichKind::Mermaid => "Rendering diagram…",
+    };
+
+    let force_source = ctx.rich_source_overrides.borrow().contains(&block_ix);
+    let show_preview = rendering_enabled && !force_source;
+    let is_copied = ctx.copied_rich_block == Some(block_ix);
+
+    let mut showing_source_box = !show_preview;
+    let body: AnyElement = if !show_preview {
+        render_rich_source_body(block_ix, source, None, ctx)
+    } else {
+        let key = RichRenderKey::new(kind, source, ctx.theme.mode, ctx.font_size);
+        let entry = {
+            let mut cache = ctx.rich_render_cache.borrow_mut();
+            match cache.get(&key) {
+                Some(existing) => existing,
+                None => {
+                    if cache.mark_pending(key.clone()) {
+                        let app = ctx.app.clone();
+                        let src = Arc::clone(source);
+                        let key_for_task = key.clone();
+                        gpui_cx.defer(move |cx| {
+                            let _ = app.update(cx, |view, cx| {
+                                view.request_rich_render(block_ix, key_for_task, src, cx);
+                            });
+                        });
+                    }
+                    RichRenderEntry::Pending
+                }
+            }
+        };
+
+        match entry {
+            RichRenderEntry::Pending => div()
+                .w_full()
+                .px(px(16.))
+                .py(px(if kind == RichKind::Math { 16. } else { 26. }))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .text_color(hsla_from_rgb(md.text_muted))
+                .child(pending_label)
+                .into_any_element(),
+            RichRenderEntry::Ready {
+                image,
+                logical_w,
+                logical_h,
+                ..
+            } => {
+                let scroll_handle = ctx
+                    .code_scroll_handles
+                    .borrow_mut()
+                    .get_or_insert(block_ix);
+
+                // Smart auto-fit for Mermaid diagrams so typical charts fit the reading column
+                // without right-edge clipping, while truly wide diagrams remain scrollable.
+                let avail_w = (ctx.content_max_width - 72.0 - 32.0).max(240.0);
+                let scale = if kind == RichKind::Mermaid && logical_w > avail_w {
+                    (avail_w / logical_w).clamp(0.70, 1.0)
+                } else {
+                    1.0
+                };
+                let display_w = logical_w * scale;
+                let display_h = logical_h * scale;
+                let pad_y = if kind == RichKind::Math { 10. } else { 16. };
+
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .child(
+                        div()
+                            .id(SharedString::from(format!("rich-scroll-{block_ix}")))
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .overflow_x_scroll()
+                            .track_scroll(&scroll_handle)
+                            .restrict_scroll_to_axis()
+                            .child(
+                                div()
+                                    .flex_none()
+                                    .min_w(relative(1.0))
+                                    .px(px(if kind == RichKind::Math { 8. } else { 16. }))
+                                    .pt(px(pad_y))
+                                    .pb(px((pad_y - 2.).max(4.)))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(image)
+                                            .id(SharedString::from(format!("rich-img-{block_ix}")))
+                                            .w(px(display_w))
+                                            .h(px(display_h))
+                                            .flex_shrink_0(),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(4.))
+                            .pb(px(2.))
+                            .child(HorizontalScrollbar::new(
+                                SharedString::from(format!("rich-hscroll-{block_ix}")),
+                                scroll_handle,
+                                ScrollbarPalette::from_chrome(&chrome),
+                            )),
+                    )
+                    .into_any_element()
+            }
+            RichRenderEntry::Error(err_msg) => {
+                showing_source_box = true;
+                render_rich_source_body(block_ix, source, Some(&err_msg), ctx)
+            }
+        }
+    };
+
+    let group_name = SharedString::from(format!("rich-grp-{block_ix}"));
+
+    let source_for_copy: SharedString = Arc::clone(source).into();
+    let app_for_copy = ctx.app.clone();
+    let copy_btn = floating_icon_btn(
+        format!("copy-rich-{block_ix}"),
+        if is_copied { Icon::Check } else { Icon::Copy },
+        is_copied,
+        chrome,
+        move |_, _, cx| {
+            cx.write_to_clipboard(ClipboardItem::new_string(source_for_copy.to_string()));
+            let _ = app_for_copy.update(cx, |view, cx| {
+                view.mark_rich_copied(block_ix, cx);
+            });
+        },
+    );
+
+    let mut toolbar = div()
+        .absolute()
+        .top(px(8.))
+        .right(px(8.))
+        .flex()
+        .items_center()
+        .gap(px(4.));
+
+    if rendering_enabled {
+        let app_for_toggle = ctx.app.clone();
+        let toggle_icon = if show_preview { Icon::Code } else { Icon::Eye };
+        let toggle_btn = floating_icon_btn(
+            format!("toggle-rich-{block_ix}"),
+            toggle_icon,
+            force_source,
+            chrome,
+            move |_, _, cx| {
+                let _ = app_for_toggle.update(cx, |view, cx| {
+                    view.toggle_rich_source_view(block_ix, cx);
+                });
+            },
+        );
+        toolbar = toolbar.child(toggle_btn);
+    }
+    toolbar = toolbar.child(copy_btn);
+
+    toolbar = if is_copied {
+        toolbar.opacity(1.0)
+    } else {
+        toolbar
+            .opacity(0.0)
+            .group_hover(group_name.clone(), |s| s.opacity(1.0))
+    };
+
+    // Display LaTeX floats cleanly on the canvas with NO background color and NO border.
+    // Mermaid and source/error fallbacks sit on a borderless soft rounded surface.
+    let mut container = div()
+        .relative()
+        .group(group_name)
+        .w_full()
+        .min_w_0()
+        .mb(px(16.))
+        .flex()
+        .flex_col();
+
+    if showing_source_box {
+        container = container
+            .rounded(px(8.))
+            .bg(hsla_from_rgb(md.code_block_bg))
+            .overflow_hidden();
+    } else if kind == RichKind::Mermaid {
+        container = container
+            .rounded(px(8.))
+            .bg(hsla_from_rgba(md.code_block_bg, 0x99))
+            .overflow_hidden();
+    }
+
+    container.child(body).child(toolbar).into_any_element()
+}
+
+fn render_rich_source_body(
+    block_ix: usize,
+    source: &Arc<str>,
+    error_message: Option<&str>,
+    ctx: &RenderContext,
+) -> AnyElement {
+    let chrome = ctx.theme.chrome;
+    let syntax = ctx.theme.syntax;
+    let code_size = (ctx.font_size * 0.88).clamp(11., 24.);
+    let code_line_height = (code_size * 1.54).round();
+    let scroll_handle = ctx
+        .code_scroll_handles
+        .borrow_mut()
+        .get_or_insert(block_ix);
+
+    let shared_src: SharedString = Arc::clone(source).into();
+    let selectable = SelectableText::new(
+        selectable_text_id(block_ix, 0),
+        StyledText::new(shared_src),
+        ctx.text_selection.clone(),
+        hsla_from_rgb(chrome.selection_bg),
+    )
+    .on_selection_change_shared(Rc::clone(&ctx.on_selection_change));
+
+    let mut container = div().w_full().min_w_0().flex().flex_col();
+
+    if let Some(err) = error_message {
+        container = container.child(
+            div()
+                .w_full()
+                .px(px(16.))
+                .py(px(8.))
+                .border_b_1()
+                .border_color(hsla_from_rgb(chrome.border_subtle))
+                .bg(hsla_from_rgba(chrome.close_hover_bg, 0x1A))
+                .text_size(px(11.5))
+                .text_color(hsla_from_rgb(chrome.text))
+                .child(err.to_string()),
+        );
+    }
+
+    container
+        .child(
+            div()
+                .id(SharedString::from(format!("rich-src-scroll-{block_ix}")))
+                .w_full()
+                .min_w_0()
+                .flex()
+                .overflow_x_scroll()
+                .track_scroll(&scroll_handle)
+                .restrict_scroll_to_axis()
+                .whitespace_nowrap()
+                .font_family(ctx.mono_font.clone())
+                .text_size(px(code_size))
+                .line_height(px(code_line_height))
+                .text_color(hsla_from_rgb(syntax.plain))
+                .child(
+                    div()
+                        .flex_none()
+                        .min_w(relative(1.0))
+                        .px(px(16.))
+                        .pt(px(14.))
+                        .pb(px(6.))
+                        .child(selectable),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .px(px(6.))
+                .pb(px(4.))
+                .child(HorizontalScrollbar::new(
+                    SharedString::from(format!("rich-src-hscroll-{block_ix}")),
+                    scroll_handle,
+                    ScrollbarPalette::from_chrome(&chrome),
+                )),
+        )
+        .into_any_element()
 }
 
 /// Resolves a Markdown image `url` against `base_dir` if it points to an existing local file.

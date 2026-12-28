@@ -6,6 +6,7 @@ use gpui::{
     div, img, point, prelude::*, px, relative, rgba, AnyElement, App, BoxShadow, FontWeight,
     MouseButton, SharedString, Window,
 };
+use mdview::keybindings::{KeyAction, Keybindings};
 use mdview::theme::Theme;
 
 use crate::icons::{icon_svg, Icon, APP_ICON_PATH};
@@ -44,30 +45,45 @@ pub struct ShortcutGroup {
     pub rows: Vec<ShortcutRow>,
 }
 
-/// Returns every keyboard shortcut bound in `app::bind_keys`, formatted for the target OS.
-pub fn shortcut_groups(is_macos: bool) -> Vec<ShortcutGroup> {
+/// Returns every keyboard shortcut active in `mdview`, reflecting user customizations in
+/// `keybindings` and formatted for the target OS.
+pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<ShortcutGroup> {
     let mod_key = if is_macos { "Cmd" } else { "Ctrl" };
-    let key = |suffix: &str| format!("{mod_key}+{suffix}");
+    let action_keys = |action: KeyAction, extra_when_default: Option<&str>| {
+        let mut keys = vec![keybindings.display_for_os(action, is_macos)];
+        if !keybindings.is_overridden(action) {
+            if let Some(extra) = extra_when_default {
+                keys.push(extra.to_string());
+            }
+        }
+        keys
+    };
+
+    let zoom_plus_alias = format!("{mod_key}++");
 
     vec![
         ShortcutGroup {
             title: "FILE & APP",
             rows: vec![
                 ShortcutRow {
-                    label: "Open Markdown file",
-                    keys: vec![key("O")],
+                    label: KeyAction::OpenFile.label(),
+                    keys: action_keys(KeyAction::OpenFile, None),
                 },
                 ShortcutRow {
-                    label: "Reload current file",
-                    keys: vec![key("R")],
+                    label: KeyAction::EditFile.label(),
+                    keys: action_keys(KeyAction::EditFile, None),
                 },
                 ShortcutRow {
-                    label: "Open Settings",
-                    keys: vec![key(",")],
+                    label: KeyAction::ReloadFile.label(),
+                    keys: action_keys(KeyAction::ReloadFile, None),
                 },
                 ShortcutRow {
-                    label: "Quit mdview",
-                    keys: vec![key("Q")],
+                    label: KeyAction::ToggleSettings.label(),
+                    keys: action_keys(KeyAction::ToggleSettings, None),
+                },
+                ShortcutRow {
+                    label: KeyAction::Quit.label(),
+                    keys: action_keys(KeyAction::Quit, None),
                 },
             ],
         },
@@ -75,36 +91,36 @@ pub fn shortcut_groups(is_macos: bool) -> Vec<ShortcutGroup> {
             title: "VIEW & NAVIGATION",
             rows: vec![
                 ShortcutRow {
-                    label: "Toggle Outline sidebar",
-                    keys: vec![key("Shift+O")],
+                    label: KeyAction::ToggleOutline.label(),
+                    keys: action_keys(KeyAction::ToggleOutline, None),
                 },
                 ShortcutRow {
-                    label: "Toggle Light / Dark theme",
-                    keys: vec![key("Shift+T")],
+                    label: KeyAction::ToggleTheme.label(),
+                    keys: action_keys(KeyAction::ToggleTheme, None),
                 },
                 ShortcutRow {
-                    label: "Toggle code line wrap",
-                    keys: vec!["Alt+Z".to_string()],
+                    label: KeyAction::ToggleCodeWrap.label(),
+                    keys: action_keys(KeyAction::ToggleCodeWrap, None),
                 },
                 ShortcutRow {
-                    label: "Zoom in",
-                    keys: vec![key("="), key("+")],
+                    label: KeyAction::ZoomIn.label(),
+                    keys: action_keys(KeyAction::ZoomIn, Some(&zoom_plus_alias)),
                 },
                 ShortcutRow {
-                    label: "Zoom out",
-                    keys: vec![key("-")],
+                    label: KeyAction::ZoomOut.label(),
+                    keys: action_keys(KeyAction::ZoomOut, None),
                 },
                 ShortcutRow {
-                    label: "Reset zoom",
-                    keys: vec![key("0")],
+                    label: KeyAction::ResetZoom.label(),
+                    keys: action_keys(KeyAction::ResetZoom, None),
                 },
                 ShortcutRow {
-                    label: "Scroll to top",
-                    keys: vec!["Home".to_string(), "g".to_string()],
+                    label: KeyAction::ScrollToTop.label(),
+                    keys: action_keys(KeyAction::ScrollToTop, Some("g")),
                 },
                 ShortcutRow {
-                    label: "Scroll to bottom",
-                    keys: vec!["End".to_string(), "Shift+G".to_string()],
+                    label: KeyAction::ScrollToBottom.label(),
+                    keys: action_keys(KeyAction::ScrollToBottom, Some("Shift+G")),
                 },
                 ShortcutRow {
                     label: "Page down / up",
@@ -121,7 +137,7 @@ pub fn shortcut_groups(is_macos: bool) -> Vec<ShortcutGroup> {
             rows: vec![
                 ShortcutRow {
                     label: "Copy selected text",
-                    keys: vec![key("C")],
+                    keys: vec![format!("{mod_key}+C")],
                 },
                 ShortcutRow {
                     label: "Close menu, modal, or selection",
@@ -317,11 +333,15 @@ pub fn render_about_modal(
     )
 }
 
-/// Renders the centered Keyboard Shortcuts reference modal listing all `bind_keys` bindings.
-pub fn render_shortcuts_modal(theme: Theme, on_close: ModalCloseCallback) -> AnyElement {
+/// Renders the centered Keyboard Shortcuts reference modal listing all active bindings.
+pub fn render_shortcuts_modal(
+    theme: Theme,
+    keybindings: &Keybindings,
+    on_close: ModalCloseCallback,
+) -> AnyElement {
     let chrome = theme.chrome;
     let on_close_footer = Rc::clone(&on_close);
-    let groups = shortcut_groups(cfg!(target_os = "macos"));
+    let groups = shortcut_groups(keybindings, cfg!(target_os = "macos"));
 
     let mut body = div()
         .id("shortcuts-modal-body")
@@ -654,14 +674,16 @@ mod tests {
 
     #[test]
     fn shortcut_groups_cover_all_bound_actions() {
-        let groups = shortcut_groups(false);
+        let kb = Keybindings::default();
+        let groups = shortcut_groups(&kb, false);
         let labels: Vec<&str> = groups
             .iter()
             .flat_map(|g| g.rows.iter().map(|r| r.label))
             .collect();
-        assert_eq!(labels.len(), 16);
+        assert_eq!(labels.len(), 17);
         for expected in [
             "Open Markdown file",
+            "Edit in external editor",
             "Reload current file",
             "Open Settings",
             "Quit mdview",
@@ -683,22 +705,34 @@ mod tests {
     }
 
     #[test]
-    fn shortcut_groups_use_platform_modifier_labels() {
-        let linux_keys: Vec<String> = shortcut_groups(false)
+    fn shortcut_groups_use_platform_modifier_labels_and_reflect_custom_overrides() {
+        let mut kb = Keybindings::default();
+        let linux_keys: Vec<String> = shortcut_groups(&kb, false)
             .into_iter()
             .flat_map(|g| g.rows)
             .flat_map(|r| r.keys)
             .collect();
         assert!(linux_keys.iter().any(|k| k == "Ctrl+O"));
+        assert!(linux_keys.iter().any(|k| k == "Ctrl+E"));
         assert!(!linux_keys.iter().any(|k| k.contains("Cmd")));
 
-        let mac_keys: Vec<String> = shortcut_groups(true)
+        let mac_keys: Vec<String> = shortcut_groups(&kb, true)
             .into_iter()
             .flat_map(|g| g.rows)
             .flat_map(|r| r.keys)
             .collect();
         assert!(mac_keys.iter().any(|k| k == "Cmd+O"));
+        assert!(mac_keys.iter().any(|k| k == "Cmd+E"));
         assert!(!mac_keys.iter().any(|k| k.contains("Ctrl")));
+
+        kb.set(KeyAction::EditFile, "ctrl-shift-e", false).unwrap();
+        let custom_keys: Vec<String> = shortcut_groups(&kb, false)
+            .into_iter()
+            .flat_map(|g| g.rows)
+            .flat_map(|r| r.keys)
+            .collect();
+        assert!(custom_keys.iter().any(|k| k == "Ctrl+Shift+E"));
+        assert!(!custom_keys.iter().any(|k| k == "Ctrl+E"));
     }
 
     #[test]

@@ -37,12 +37,12 @@ SetCompressor /SOLID lzma
 !endif
 
 !ifndef VERSION
-  !define VERSION "0.3.1"
+  !define VERSION "0.4.0"
 !endif
 
 ; Windows PE version info requires strictly numeric X.X.X.X format.
 !ifndef VI_VERSION
-  !define VI_VERSION "0.3.1.0"
+  !define VI_VERSION "0.4.0.0"
 !endif
 
 ; Relative to packaging/windows/ when not overridden with absolute paths.

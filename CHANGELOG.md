@@ -7,6 +7,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.0] - 2026-12-28
+
+### Added
+- **Pure-Rust offline LaTeX math rendering (`src/markdown.rs`, `src/diagram.rs`, `src/inline_math.rs`, `src/render.rs`)**:
+  - Enabled `Options::ENABLE_MATH` and added `Block::Math` for `$$...$$` display equations and fenced ```` ```math ```` blocks (keeping ```` ```latex ```` as syntax-highlighted code).
+  - Rendered both display math (`MathStyle::Display`, floating cleanly borderless and background-free on the canvas) and inline math (`$...$`, `MathStyle::Text`) via `RaTeX` (`ratex-parser`, `ratex-layout`, `ratex-render` with `embed-fonts`, `ratex-types`) at `2.0` DPR with alpha-premultiplied BGRA conversion.
+  - Added single-element [`InlineMathFlow`](src/inline_math.rs) GPUI renderer for blocks containing inline math, aligning `RaTeX` formulas to the exact typographic baseline using `DisplayList.{height, depth}` while supporting full drag/double-click/triple-click/Shift+click text selection, `Ctrl+C` copy (preserving `$...$` LaTeX), and clickable links.
+- **Pure-Rust offline Mermaid diagram rendering (`src/markdown.rs`, `src/diagram.rs`, `src/render.rs`)**:
+  - Added `Block::Mermaid` for fenced ```` ```mermaid ```` blocks rendered via `mermaid-rs-renderer` with CRLF/BOM normalization, lenient `parse_mermaid` fallback, CJK-aware font stacks, vibrant GitHub Light/Dark `pie_colors`, and smart auto-fit scaling (`0.70`–`1.0`) with horizontal scroll for panoramic diagrams.
+  - Rasterized SVGs via `usvg 0.49` + `resvg 0.49` + `tiny-skia 0.12` (clamped to `2400×2400` max) using a lazy `OnceLock<Arc<usvg::fontdb::Database>>` with fast targeted Windows core font loading (`msyh.ttc`, `segoeui.ttf`, `arial.ttf`, `consola.ttf`) and explicit generic family registration.
+- **Lazy async rich renderer & bounded LRU cache (`src/diagram.rs`)**:
+  - Added `RichRenderCache` (max `256` entries / `24 MB` budget) tracking `Pending | Ready | Error` with exact `baseline_px` metrics, deduplicated viewport-lazy async dispatch, and per-block `block_ix..block_ix+1` remeasurement on completion.
+  - Added hover-only borderless, background-free floating top-right SVG icon buttons (`copy.svg`, `wrap-text.svg`, `code.svg`, `eye.svg`, `check.svg`) for code blocks, display LaTeX, and Mermaid diagrams, with 1.5s automatic copy-checkmark reset.
+- **Overflow-safe proportional GFM tables (`src/markdown.rs`, `src/render.rs`)**:
+  - Computed content-proportional column widths across all rows of each table (`TableBlock::col_char_widths`, `group_id`) with safe minimum widths (`>= 96px`) and synchronized `HorizontalScrollbar` across split table chunks so long data never clips or disappears.
+- **External editor integration (`src/editor.rs`, `src/config.rs`, `assets/icons/edit.svg`, `src/icons.rs`)**:
+  - Added top-right `titlebar-edit-btn` (`Icon::Edit`, muted on the Welcome guide), `File → Edit in External Editor`, right-click context menu entry, and `Ctrl+E` / `Cmd+E` shortcut.
+  - Implemented lazy `OnceLock` installed-editor detection, quoted command splitting with `{file}` substitution, non-blocking `Command::spawn()` with Windows `CREATE_NO_WINDOW` (eliminating console flashes when launching GUI editor CLI wrappers like `zed.exe` / `code.cmd`), and loop-safe **Auto** mode (never invoking plain `xdg-open` / `open` on `.md` files).
+- **Customizable keyboard shortcuts (`src/keybindings.rs`, `src/settings.rs`, `src/app.rs`, `src/about.rs`)**:
+  - Added 13 customizable actions with OS defaults, canonical validation, conflict detection, runtime GPUI re-binding (`cx.clear_key_bindings()` + `KeyBinding::load`), dynamic shortcut hints across menus and `Help → Keyboard Shortcuts`, and `[keybindings]` persistence in `config.toml`.
+- **Resizable Outline sidebar (`src/app.rs`, `src/config.rs`)**:
+  - Added 5px `SidebarResizeHandle` with `CursorStyle::ResizeLeftRight`, window-level drag listeners clamped to `160px`–`420px` (default `230px`), double-click reset, and single `config.toml` save on mouse-up.
+- **New `config.toml` keys**: added `editor_command`, `sidebar_width`, `render_math`, `render_mermaid`, and `[keybindings]` while preserving backwards compatibility with v0.1 configs.
+- Added a **Math & Diagrams** showcase section to `WELCOME_MARKDOWN` (`src/app.rs`).
+- Added `AGENT.md` documenting mandatory documentation sync rules, performance/architecture invariants, AI-era vibe coding UI craft lessons, and the verification checklist.
+
+### Changed
+- **Borderless code blocks & hover-only icon controls (`src/render.rs`)**: replaced harsh code block outer borders and the permanent 26px top bar with a soft borderless `8px`-rounded surface, a subtle top-right language label, and hover-only floating SVG icon buttons (`Wrap` + `Copy`).
+- **Streamlined titlebar, menus & CJK UI typography (`src/app.rs`, `src/settings.rs`)**: replaced the top-right theme toggle with the **Edit** button, consolidated dropdown menus into **File | Options | Help** (`Settings…` nested under **Options**), replaced Unicode `"✓"` menu/settings checkmarks with crisp vector `Icon::Check`, and applied CJK-aware default UI font fallback (`Microsoft YaHei UI` on Windows) across the root window and Outline sidebar.
+- **Interactive status bar (`src/app.rs`)**: made **Wrap / Scroll**, reading column width (`720→880→1080→1280→720`), font size (anchored popover with `−` / `px` / `+` / `Reset` / `Fonts…`), and theme label clickable with hover states.
+- **Overhauled 4-tab Settings modal (`src/settings.rs`)**: established a clear 3-tier hierarchy (`18px Bold` page titles with dividers, `10.5px` uppercase section eyebrows, and grouped rounded cards), compacted Theme Mode selectors into sleek `56px` horizontal swatch cards, and fixed Shortcuts row hover alignment with full-row subtle hover, flush-right tightly wrapped keycaps, and a compact `Icon::RotateCcw` reset button shown only when overridden.
+
 ## [0.3.1] - 2026-12-23
 
 ### Fixed
@@ -65,7 +97,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Heading Outline sidebar, `#anchor` jumps, relative `.md` links, drag-and-drop file loading, local image rendering with `[alt]` fallback, and TOML config persistence.
 - Cross-platform release builds for Windows, macOS, and Linux.
 
-[Unreleased]: https://github.com/Xakura/mdview/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/Xakura/mdview/compare/v0.4.0...HEAD
+[0.4.0]: https://github.com/Xakura/mdview/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Xakura/mdview/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Xakura/mdview/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Xakura/mdview/compare/v0.1.0...v0.2.0

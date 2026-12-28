@@ -17,15 +17,19 @@ Prebuilt binaries for **Windows (x86_64)**, **macOS (Apple Silicon & Intel)**, a
 
 ## Features
 
-- **GitHub README aesthetic & frameless titlebar** — crisp Light and Dark themes paired with a custom 36px Zed-style titlebar featuring categorized **File** and **View** dropdown menus, a quick theme toggle, platform-appropriate window controls (Windows/Linux Min/Max/Close with Windows Snap Layouts support; macOS traffic-light inset), and a clean drag region.
-- **Virtualized rendering & custom scrollbars** — GPUI `ListState` / `list()` lays out only visible blocks (huge GFM tables are split into 64-row chunks), paired with minimal Zed-styled custom scrollbars for the document viewport, Outline sidebar, and overflowing code blocks.
+- **GitHub README aesthetic & frameless titlebar** — crisp Light and Dark themes paired with a custom 36px Zed-style titlebar featuring streamlined **File | Options | Help** dropdown menus (`Settings…` nested under **Options**), a top-right **Edit** button to open the active file in your external editor, platform-appropriate window controls (Windows/Linux Min/Max/Close with Windows Snap Layouts support; macOS traffic-light inset), and a clean drag region.
+- **Interactive status bar** — click the bottom-right controls directly to toggle **Wrap / Scroll**, cycle reading column width (`720px → 880px → 1080px → 1280px → 720px`), open the anchored **font size** popover (`−` / `px` / `+` / `Reset` / `Fonts…`), or switch **Light / Dark** theme.
+- **Pure-Rust offline LaTeX math & Mermaid diagrams** — both inline math (`$...$`, with exact typographic baseline alignment via custom `InlineMathFlow`) and display math (`$$...$$` / ```` ```math ```` floating borderless and background-free on the canvas) are typeset via **RaTeX**, while ```` ```mermaid ```` diagrams render via **mermaid-rs-renderer** + **resvg** with CJK font support, smart auto-fit scaling, vibrant Light/Dark pie palettes, and CRLF/BOM normalization. All math and diagram assets render viewport-lazily on a background thread into a bounded LRU cache (`256` entries / `24 MB`), with hover-only floating SVG icon controls (**Source / Preview**, **Copy**), horizontal scrolling, and graceful error fallback.
+- **External editor integration** — open the active file from the titlebar **Edit** button, `File → Edit in External Editor`, the right-click context menu, or `Ctrl+E` / `Cmd+E`. Includes lazy installed-editor detection, a custom command template with `{file}` substitution, and loop-safe **Auto** mode (never invokes plain `xdg-open` / `open` on `.md` files).
+- **Virtualized rendering, overflow-safe tables & custom scrollbars** — GPUI `ListState` / `list()` lays out only visible blocks (huge GFM tables are split into 64-row chunks with content-proportional columns and synced horizontal scrollbars), paired with minimal Zed-styled custom scrollbars for the document viewport, Outline sidebar, and overflowing code/table/math/diagram blocks.
+- **Resizable Outline sidebar** — drag the divider between `160px` and `420px` (default `230px`); double-click to reset to default, with width persisted once on mouse-up to `config.toml` and CJK-aware UI typography.
 - **Real text selection & copy** — drag to select, double-click words (UTF-8/CJK aware), triple-click paragraphs or code blocks, Shift+click to extend, and copy with `Ctrl+C` / `Cmd+C` while preserving clickable Markdown links.
-- **Lazy syntax highlighting with horizontal scroll & wrap** — zero-dependency highlighter covering Rust, JavaScript, TypeScript, Python, Go, C, C++, Java, Shell, JSON, YAML, TOML, SQL, HTML, CSS, and Diff, computed on demand per visible code block with a 256-entry FIFO cache, horizontal scrolling (zero truncation), per-block **Wrap** pill, global soft-wrap toggle (`Alt+Z`), and one-click **Copy**.
-- **Centered Settings modal & persistence** — a clean `740×540` modal with **Appearance**, **Typography**, and **Reading** tabs for switching themes, adjusting reading column width (`640px`–`1280px`) and font size (`10px`–`28px`), toggling default code wrap, and choosing installed Display/Monospace fonts with live search and preview. Preferences persist automatically to:
+- **Lazy syntax highlighting with hover-only icon toolbar** — zero-dependency highlighter covering 16 languages on a soft borderless GitHub-style surface, computed on demand per visible code block with a bounded LRU cache (`128` entries / `2 MB`), horizontal scrolling (zero truncation), and a hover-only floating top-right icon pill for per-block **Wrap** and one-click **Copy** (plus global `Alt+Z`).
+- **4-tab Settings modal & persistence** — a structured `740×560` modal with clear visual hierarchy (**Appearance** with compact theme swatch cards & reading column width, **Typography** with live preview & searchable font pickers, **General** with grouped editor & rendering cards, and **Shortcuts** with live key recording & conflict detection). Preferences persist atomically to:
   - Linux: `$XDG_CONFIG_HOME/mdview/config.toml` (or `~/.config/mdview/config.toml`)
   - macOS: `~/Library/Application Support/mdview/config.toml`
   - Windows: `%APPDATA%\mdview\config.toml`
-- **Async background loading** — file reads and Markdown parsing run on GPUI's background executor so the UI never freezes on large files.
+- **Async background loading** — file reads, Markdown parsing, editor detection, and math/diagram rasterization run lazily on GPUI's background executor so the UI never freezes on large files.
 - **Navigation & drag-and-drop** — heading Outline sidebar, `#anchor` jumps, relative `.md` links, external URLs, drag-and-drop `.md` files, and offline-safe local image rendering with graceful `[alt]` fallback.
 - **0% idle CPU/GPU** — strictly event-driven rendering with no polling loops, timers, or continuous animations.
 
@@ -45,21 +49,25 @@ mdview --version
 
 ## Keyboard Shortcuts
 
-| Action | Linux / Windows | macOS |
-| :--- | :---: | ---: |
-| Open Markdown file | `Ctrl+O` | `Cmd+O` |
-| Reload current file | `Ctrl+R` | `Cmd+R` |
-| Copy selected text | `Ctrl+C` | `Cmd+C` |
-| Toggle code line wrap | `Alt+Z` | `Alt+Z` |
-| Toggle Outline sidebar | `Ctrl+Shift+O` | `Cmd+Shift+O` |
-| Toggle Light / Dark theme | `Ctrl+Shift+T` | `Cmd+Shift+T` |
-| Open Settings modal | `Ctrl+,` | `Cmd+,` |
-| Zoom In | `Ctrl+=` / `Ctrl++` | `Cmd+=` / `Cmd++` |
-| Zoom Out | `Ctrl+-` | `Cmd+-` |
-| Reset Zoom (`15px`) | `Ctrl+0` | `Cmd+0` |
-| Scroll to Top | `Home` / `g` | `Home` / `g` |
-| Close menu / modal / selection | `Esc` | `Esc` |
-| Quit | `Ctrl+Q` | `Cmd+Q` |
+Core shortcuts listed below can be customized interactively in **Options → Settings… → Shortcuts** and are persisted under `[keybindings]` in `config.toml`.
+
+| Action | Linux / Windows | macOS | Customizable |
+| :--- | :---: | :---: | :---: |
+| Open Markdown file | `Ctrl+O` | `Cmd+O` | Yes |
+| Edit in external editor | `Ctrl+E` | `Cmd+E` | Yes |
+| Reload current file | `Ctrl+R` | `Cmd+R` | Yes |
+| Copy selected text | `Ctrl+C` | `Cmd+C` | No |
+| Toggle code line wrap | `Alt+Z` | `Alt+Z` | Yes |
+| Toggle Outline sidebar | `Ctrl+Shift+O` | `Cmd+Shift+O` | Yes |
+| Toggle Light / Dark theme | `Ctrl+Shift+T` | `Cmd+Shift+T` | Yes |
+| Open Settings | `Ctrl+,` | `Cmd+,` | Yes |
+| Zoom In | `Ctrl+=` | `Cmd+=` | Yes |
+| Zoom Out | `Ctrl+-` | `Cmd+-` | Yes |
+| Reset Zoom (`15px`) | `Ctrl+0` | `Cmd+0` | Yes |
+| Scroll to Top | `Home` | `Home` | Yes |
+| Scroll to Bottom | `End` | `End` | Yes |
+| Close menu / modal / selection | `Esc` | `Esc` | No |
+| Quit mdview | `Ctrl+Q` | `Cmd+Q` | Yes |
 
 ## Building from Source
 
@@ -87,15 +95,16 @@ cargo clippy --all-targets -- -D warnings
 ## Roadmap & Non-Goals
 
 ### Non-Goals
-- **Read-only by design**: `mdview` intentionally does not aim to become a Markdown editor or note-taking suite. Keeping it strictly read-only keeps startup instant, memory low, and the UI focused.
+- **Read-only by design**: `mdview` intentionally does not aim to become a Markdown editor or note-taking suite. Keeping it strictly read-only keeps startup instant, memory low, and the UI focused (use `Ctrl+E` / `Cmd+E` to jump to your preferred external editor).
 - **No Electron / bundled browser runtime**: everything renders natively via GPUI with event-driven updates (0% idle CPU/GPU).
 
 ### Planned
+- [x] Optional LaTeX math and Mermaid diagram rendering (offline, pure-Rust)
+- [x] Windows installer with `.md` file association & macOS `.app` bundle packaging
+- [ ] Sidebar directory file browser for opening a folder and switching between `.md` files
 - [ ] In-document search (`Ctrl+F` / `Cmd+F`) with match highlighting and next/prev navigation
 - [ ] Automatic live reload via native OS filesystem watcher (`inotify` / `FSEvents` / `ReadDirectoryChangesW`)
 - [ ] Follow system Light/Dark appearance automatically
-- [ ] Optional LaTeX math and Mermaid diagram rendering (offline, zero-bloat)
-- [ ] Windows installer with `.md` file association & macOS `.app` bundle packaging
 
 ## Changelog
 

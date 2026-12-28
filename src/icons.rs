@@ -13,6 +13,7 @@ use gpui::{px, svg, AssetSource, Hsla, Result, SharedString, Styled, Svg};
 pub enum Icon {
     PanelLeft,
     PanelLeftOpen,
+    Edit,
     Sun,
     Moon,
     WindowMinimize,
@@ -20,6 +21,11 @@ pub enum Icon {
     WindowRestore,
     WindowClose,
     Check,
+    Copy,
+    WrapText,
+    Code,
+    Eye,
+    RotateCcw,
 }
 
 impl Icon {
@@ -27,6 +33,7 @@ impl Icon {
     pub const ALL: &'static [Icon] = &[
         Self::PanelLeft,
         Self::PanelLeftOpen,
+        Self::Edit,
         Self::Sun,
         Self::Moon,
         Self::WindowMinimize,
@@ -34,6 +41,11 @@ impl Icon {
         Self::WindowRestore,
         Self::WindowClose,
         Self::Check,
+        Self::Copy,
+        Self::WrapText,
+        Self::Code,
+        Self::Eye,
+        Self::RotateCcw,
     ];
 
     /// Asset path used by [`gpui::Svg::path`] and [`AssetSource::load`].
@@ -42,6 +54,7 @@ impl Icon {
         match self {
             Self::PanelLeft => "icons/panel-left.svg",
             Self::PanelLeftOpen => "icons/panel-left-open.svg",
+            Self::Edit => "icons/edit.svg",
             Self::Sun => "icons/sun.svg",
             Self::Moon => "icons/moon.svg",
             Self::WindowMinimize => "icons/window-minimize.svg",
@@ -49,6 +62,11 @@ impl Icon {
             Self::WindowRestore => "icons/window-restore.svg",
             Self::WindowClose => "icons/window-close.svg",
             Self::Check => "icons/check.svg",
+            Self::Copy => "icons/copy.svg",
+            Self::WrapText => "icons/wrap-text.svg",
+            Self::Code => "icons/code.svg",
+            Self::Eye => "icons/eye.svg",
+            Self::RotateCcw => "icons/rotate-ccw.svg",
         }
     }
 
@@ -57,6 +75,7 @@ impl Icon {
         match self {
             Self::PanelLeft => include_bytes!("../assets/icons/panel-left.svg"),
             Self::PanelLeftOpen => include_bytes!("../assets/icons/panel-left-open.svg"),
+            Self::Edit => include_bytes!("../assets/icons/edit.svg"),
             Self::Sun => include_bytes!("../assets/icons/sun.svg"),
             Self::Moon => include_bytes!("../assets/icons/moon.svg"),
             Self::WindowMinimize => include_bytes!("../assets/icons/window-minimize.svg"),
@@ -64,6 +83,11 @@ impl Icon {
             Self::WindowRestore => include_bytes!("../assets/icons/window-restore.svg"),
             Self::WindowClose => include_bytes!("../assets/icons/window-close.svg"),
             Self::Check => include_bytes!("../assets/icons/check.svg"),
+            Self::Copy => include_bytes!("../assets/icons/copy.svg"),
+            Self::WrapText => include_bytes!("../assets/icons/wrap-text.svg"),
+            Self::Code => include_bytes!("../assets/icons/code.svg"),
+            Self::Eye => include_bytes!("../assets/icons/eye.svg"),
+            Self::RotateCcw => include_bytes!("../assets/icons/rotate-ccw.svg"),
         }
     }
 

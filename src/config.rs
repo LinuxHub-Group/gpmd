@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::keybindings::{KeyAction, Keybindings};
 use crate::theme::ThemeMode;
 
 /// Default body font size in logical pixels.
@@ -24,6 +25,13 @@ pub const MIN_CONTENT_WIDTH: f32 = 640.0;
 /// Maximum supported document content column width in logical pixels.
 pub const MAX_CONTENT_WIDTH: f32 = 1280.0;
 
+/// Default outline sidebar width in logical pixels.
+pub const DEFAULT_SIDEBAR_WIDTH: f32 = 230.0;
+/// Minimum supported outline sidebar width in logical pixels.
+pub const MIN_SIDEBAR_WIDTH: f32 = 160.0;
+/// Maximum supported outline sidebar width in logical pixels.
+pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
+
 /// Persistent viewer preferences.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
@@ -39,6 +47,16 @@ pub struct AppConfig {
     pub code_wrap: bool,
     /// Maximum document reading column width in logical pixels (clamped to `640.0..=1280.0`).
     pub content_max_width: f32,
+    /// External editor command template; empty string means Auto / System Text Editor.
+    pub editor_command: String,
+    /// Outline sidebar width in logical pixels (clamped to `160.0..=420.0`).
+    pub sidebar_width: f32,
+    /// Whether LaTeX math expressions are rendered when Phase 2 support is active.
+    pub render_math: bool,
+    /// Whether Mermaid diagrams are rendered when Phase 2 support is active.
+    pub render_mermaid: bool,
+    /// User-customized keyboard shortcut overrides persisted under `[keybindings]`.
+    pub keybindings: Keybindings,
 }
 
 impl Default for AppConfig {
@@ -50,6 +68,11 @@ impl Default for AppConfig {
             font_size: DEFAULT_FONT_SIZE,
             code_wrap: false,
             content_max_width: DEFAULT_CONTENT_WIDTH,
+            editor_command: String::new(),
+            sidebar_width: DEFAULT_SIDEBAR_WIDTH,
+            render_math: true,
+            render_mermaid: true,
+            keybindings: Keybindings::default(),
         }
     }
 }
@@ -77,6 +100,17 @@ impl AppConfig {
         }
     }
 
+    /// Clamps an outline sidebar width into `[MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH]`,
+    /// falling back to [`DEFAULT_SIDEBAR_WIDTH`] if `width` is NaN or infinite.
+    #[inline]
+    pub fn clamp_sidebar_width(width: f32) -> f32 {
+        if width.is_finite() {
+            width.clamp(MIN_SIDEBAR_WIDTH, MAX_SIDEBAR_WIDTH)
+        } else {
+            DEFAULT_SIDEBAR_WIDTH
+        }
+    }
+
     /// Updates `font_size`, clamping it into the valid range.
     #[inline]
     pub fn set_font_size(&mut self, size: f32) {
@@ -87,6 +121,12 @@ impl AppConfig {
     #[inline]
     pub fn set_content_max_width(&mut self, width: f32) {
         self.content_max_width = Self::clamp_content_width(width);
+    }
+
+    /// Updates `sidebar_width`, clamping it into the valid range.
+    #[inline]
+    pub fn set_sidebar_width(&mut self, width: f32) {
+        self.sidebar_width = Self::clamp_sidebar_width(width);
     }
 
     /// Increases `font_size` by 1px (clamped to [`MAX_FONT_SIZE`]).
@@ -195,7 +235,8 @@ impl AppConfig {
     pub fn to_toml(&self) -> String {
         let size = Self::clamp_font_size(self.font_size);
         let content_width = Self::clamp_content_width(self.content_max_width);
-        let mut out = String::with_capacity(224);
+        let sidebar_width = Self::clamp_sidebar_width(self.sidebar_width);
+        let mut out = String::with_capacity(384);
         out.push_str("# mdview configuration\n");
         out.push_str("theme_mode = \"");
         out.push_str(self.theme_mode.as_str());
@@ -206,32 +247,54 @@ impl AppConfig {
         out.push_str("mono_font = \"");
         push_escaped(&mut out, &self.mono_font);
         out.push_str("\"\n");
-        // Emit clean integer-like or one-decimal float representation.
-        if (size.fract()).abs() < 1e-4 {
-            out.push_str(&format!("font_size = {:.1}\n", size));
-        } else {
-            out.push_str(&format!("font_size = {size}\n"));
-        }
-        out.push_str(if self.code_wrap {
-            "code_wrap = true\n"
-        } else {
-            "code_wrap = false\n"
-        });
-        if (content_width.fract()).abs() < 1e-4 {
-            out.push_str(&format!("content_max_width = {:.1}\n", content_width));
-        } else {
-            out.push_str(&format!("content_max_width = {content_width}\n"));
+        push_float_key(&mut out, "font_size", size);
+        push_bool_key(&mut out, "code_wrap", self.code_wrap);
+        push_float_key(&mut out, "content_max_width", content_width);
+        out.push_str("editor_command = \"");
+        push_escaped(&mut out, &self.editor_command);
+        out.push_str("\"\n");
+        push_float_key(&mut out, "sidebar_width", sidebar_width);
+        push_bool_key(&mut out, "render_math", self.render_math);
+        push_bool_key(&mut out, "render_mermaid", self.render_mermaid);
+
+        if !self.keybindings.overrides().is_empty() {
+            out.push_str("\n[keybindings]\n");
+            for (&action, keystroke) in self.keybindings.overrides() {
+                out.push_str(action.config_key());
+                out.push_str(" = \"");
+                push_escaped(&mut out, keystroke);
+                out.push_str("\"\n");
+            }
         }
         out
     }
 
-    /// Parses a minimal `key = value` TOML document, falling back to defaults for missing or
-    /// malformed keys.
+    /// Parses a minimal `key = value` TOML document (including `[keybindings]`), falling back
+    /// to defaults for missing or malformed keys.
     pub fn from_toml(input: &str) -> Self {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum Section {
+            Root,
+            Keybindings,
+            Other,
+        }
+
         let mut cfg = Self::default();
+        let mut section = Section::Root;
+        let is_macos = cfg!(target_os = "macos");
+
         for raw_line in input.lines() {
             let line = raw_line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if line.starts_with('[') {
+                let header = strip_inline_comment(line).trim();
+                if header.eq_ignore_ascii_case("[keybindings]") {
+                    section = Section::Keybindings;
+                } else {
+                    section = Section::Other;
+                }
                 continue;
             }
             let Some((key, raw_val)) = line.split_once('=') else {
@@ -239,46 +302,92 @@ impl AppConfig {
             };
             let key = key.trim();
             let val = strip_inline_comment(raw_val).trim();
-            match key {
-                "theme_mode" => {
-                    if let Some(s) = parse_toml_string(val) {
-                        if let Some(mode) = ThemeMode::parse(&s) {
-                            cfg.theme_mode = mode;
+
+            match section {
+                Section::Root => match key {
+                    "theme_mode" => {
+                        if let Some(s) = parse_toml_string(val) {
+                            if let Some(mode) = ThemeMode::parse(&s) {
+                                cfg.theme_mode = mode;
+                            }
                         }
                     }
-                }
-                "body_font" => {
-                    if let Some(s) = parse_toml_string(val) {
-                        cfg.body_font = s;
+                    "body_font" => {
+                        if let Some(s) = parse_toml_string(val) {
+                            cfg.body_font = s;
+                        }
+                    }
+                    "mono_font" => {
+                        if let Some(s) = parse_toml_string(val) {
+                            cfg.mono_font = s;
+                        }
+                    }
+                    "font_size" => {
+                        let numeric = val.trim_matches('"').trim_matches('\'');
+                        if let Ok(parsed) = numeric.parse::<f32>() {
+                            cfg.font_size = Self::clamp_font_size(parsed);
+                        }
+                    }
+                    "code_wrap" => {
+                        if let Some(parsed) = parse_toml_bool(val) {
+                            cfg.code_wrap = parsed;
+                        }
+                    }
+                    "content_max_width" => {
+                        let numeric = val.trim_matches('"').trim_matches('\'');
+                        if let Ok(parsed) = numeric.parse::<f32>() {
+                            cfg.content_max_width = Self::clamp_content_width(parsed);
+                        }
+                    }
+                    "editor_command" => {
+                        if let Some(s) = parse_toml_string(val) {
+                            cfg.editor_command = s;
+                        }
+                    }
+                    "sidebar_width" => {
+                        let numeric = val.trim_matches('"').trim_matches('\'');
+                        if let Ok(parsed) = numeric.parse::<f32>() {
+                            cfg.sidebar_width = Self::clamp_sidebar_width(parsed);
+                        }
+                    }
+                    "render_math" => {
+                        if let Some(parsed) = parse_toml_bool(val) {
+                            cfg.render_math = parsed;
+                        }
+                    }
+                    "render_mermaid" => {
+                        if let Some(parsed) = parse_toml_bool(val) {
+                            cfg.render_mermaid = parsed;
+                        }
+                    }
+                    _ => {}
+                },
+                Section::Keybindings => {
+                    if let (Some(action), Some(raw_keystroke)) =
+                        (KeyAction::from_config_key(key), parse_toml_string(val))
+                    {
+                        cfg.keybindings
+                            .insert_from_config(action, &raw_keystroke, is_macos);
                     }
                 }
-                "mono_font" => {
-                    if let Some(s) = parse_toml_string(val) {
-                        cfg.mono_font = s;
-                    }
-                }
-                "font_size" => {
-                    let numeric = val.trim_matches('"').trim_matches('\'');
-                    if let Ok(parsed) = numeric.parse::<f32>() {
-                        cfg.font_size = Self::clamp_font_size(parsed);
-                    }
-                }
-                "code_wrap" => {
-                    if let Some(parsed) = parse_toml_bool(val) {
-                        cfg.code_wrap = parsed;
-                    }
-                }
-                "content_max_width" => {
-                    let numeric = val.trim_matches('"').trim_matches('\'');
-                    if let Ok(parsed) = numeric.parse::<f32>() {
-                        cfg.content_max_width = Self::clamp_content_width(parsed);
-                    }
-                }
-                _ => {}
+                Section::Other => {}
             }
         }
         cfg
     }
+}
+
+fn push_float_key(out: &mut String, key: &str, value: f32) {
+    if (value.fract()).abs() < 1e-4 {
+        out.push_str(&format!("{key} = {value:.1}\n"));
+    } else {
+        out.push_str(&format!("{key} = {value}\n"));
+    }
+}
+
+fn push_bool_key(out: &mut String, key: &str, value: bool) {
+    out.push_str(key);
+    out.push_str(if value { " = true\n" } else { " = false\n" });
 }
 
 fn push_escaped(out: &mut String, value: &str) {
@@ -363,6 +472,18 @@ mod tests {
 
     #[test]
     fn toml_roundtrip_preserves_fields() {
+        let mut keybindings = Keybindings::default();
+        keybindings
+            .set(KeyAction::EditFile, "ctrl-shift-e", cfg!(target_os = "macos"))
+            .unwrap();
+        keybindings
+            .set(
+                KeyAction::ToggleCodeWrap,
+                "ctrl-alt-w",
+                cfg!(target_os = "macos"),
+            )
+            .unwrap();
+
         let cfg = AppConfig {
             theme_mode: ThemeMode::Light,
             body_font: "Inter \"Display\"".to_string(),
@@ -370,8 +491,14 @@ mod tests {
             font_size: 17.5,
             code_wrap: true,
             content_max_width: 1024.0,
+            editor_command: r#"code --reuse-window "{file}""#.to_string(),
+            sidebar_width: 280.0,
+            render_math: false,
+            render_mermaid: false,
+            keybindings,
         };
         let serialized = cfg.to_toml();
+        assert!(serialized.contains("[keybindings]"));
         let parsed = AppConfig::from_toml(&serialized);
         assert_eq!(parsed, cfg);
     }
@@ -392,6 +519,11 @@ mod tests {
         assert_eq!(parsed.font_size, 16.0);
         assert!(!parsed.code_wrap);
         assert_eq!(parsed.content_max_width, DEFAULT_CONTENT_WIDTH);
+        assert_eq!(parsed.editor_command, "");
+        assert_eq!(parsed.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
+        assert!(parsed.render_math);
+        assert!(parsed.render_mermaid);
+        assert!(!parsed.keybindings.has_any_overrides());
     }
 
     #[test]
@@ -404,7 +536,19 @@ mod tests {
             font_size = 99.0
             code_wrap = true # soft wrap enabled
             content_max_width = 9999.0 # clamped to max
+            editor_command = "zed {file}" # custom editor
+            sidebar_width = 999.0 # clamped to max
+            render_math = false
+            render_mermaid = true
             unknown_key = "ignored"
+
+            [keybindings]
+            edit_file = "alt-e" # override edit
+            invalid_action = "ctrl-x"
+            open_file = "not-a-valid-keystroke-!!!"
+
+            [future_section]
+            theme_mode = "dark"
         "#;
         let parsed = AppConfig::from_toml(raw);
         assert_eq!(parsed.theme_mode, ThemeMode::Light);
@@ -413,13 +557,23 @@ mod tests {
         assert_eq!(parsed.font_size, MAX_FONT_SIZE);
         assert!(parsed.code_wrap);
         assert_eq!(parsed.content_max_width, MAX_CONTENT_WIDTH);
+        assert_eq!(parsed.editor_command, "zed {file}");
+        assert_eq!(parsed.sidebar_width, MAX_SIDEBAR_WIDTH);
+        assert!(!parsed.render_math);
+        assert!(parsed.render_mermaid);
+        assert_eq!(parsed.keybindings.active(KeyAction::EditFile), "alt-e");
+        assert!(!parsed.keybindings.is_overridden(KeyAction::OpenFile));
 
-        let too_small = AppConfig::from_toml("font_size = 2.0\ncontent_max_width = 200.0\n");
+        let too_small = AppConfig::from_toml(
+            "font_size = 2.0\ncontent_max_width = 200.0\nsidebar_width = 40.0\n",
+        );
         assert_eq!(too_small.font_size, MIN_FONT_SIZE);
         assert_eq!(too_small.content_max_width, MIN_CONTENT_WIDTH);
+        assert_eq!(too_small.sidebar_width, MIN_SIDEBAR_WIDTH);
 
-        let malformed_bool = AppConfig::from_toml("code_wrap = maybe\n");
+        let malformed_bool = AppConfig::from_toml("code_wrap = maybe\nrender_math = nope\n");
         assert!(!malformed_bool.code_wrap);
+        assert!(malformed_bool.render_math);
 
         assert_eq!(AppConfig::clamp_font_size(f32::NAN), DEFAULT_FONT_SIZE);
         assert_eq!(
@@ -429,6 +583,14 @@ mod tests {
         assert_eq!(
             AppConfig::clamp_content_width(f32::INFINITY),
             DEFAULT_CONTENT_WIDTH
+        );
+        assert_eq!(
+            AppConfig::clamp_sidebar_width(f32::NAN),
+            DEFAULT_SIDEBAR_WIDTH
+        );
+        assert_eq!(
+            AppConfig::clamp_sidebar_width(f32::INFINITY),
+            DEFAULT_SIDEBAR_WIDTH
         );
     }
 
@@ -445,6 +607,11 @@ mod tests {
         let dir = env::temp_dir().join(unique);
         let path = dir.join("nested").join("config.toml");
 
+        let mut keybindings = Keybindings::default();
+        keybindings
+            .set(KeyAction::ReloadFile, "f5", cfg!(target_os = "macos"))
+            .unwrap();
+
         let cfg = AppConfig {
             theme_mode: ThemeMode::Light,
             body_font: "SF Pro Text".to_string(),
@@ -452,6 +619,11 @@ mod tests {
             font_size: 16.0,
             code_wrap: true,
             content_max_width: 960.0,
+            editor_command: "subl".to_string(),
+            sidebar_width: 310.0,
+            render_math: true,
+            render_mermaid: false,
+            keybindings,
         };
         cfg.save_to(&path).expect("save_to should succeed");
         let loaded = AppConfig::load_from(&path).expect("load_from should succeed");
@@ -465,6 +637,7 @@ mod tests {
         let mut cfg = AppConfig::default();
         assert_eq!(cfg.font_size, DEFAULT_FONT_SIZE);
         assert_eq!(cfg.content_max_width, DEFAULT_CONTENT_WIDTH);
+        assert_eq!(cfg.sidebar_width, DEFAULT_SIDEBAR_WIDTH);
         assert!(!cfg.code_wrap);
 
         cfg.zoom_in();
@@ -483,5 +656,12 @@ mod tests {
         assert_eq!(cfg.content_max_width, MAX_CONTENT_WIDTH);
         cfg.set_content_max_width(920.0);
         assert_eq!(cfg.content_max_width, 920.0);
+
+        cfg.set_sidebar_width(50.0);
+        assert_eq!(cfg.sidebar_width, MIN_SIDEBAR_WIDTH);
+        cfg.set_sidebar_width(800.0);
+        assert_eq!(cfg.sidebar_width, MAX_SIDEBAR_WIDTH);
+        cfg.set_sidebar_width(275.0);
+        assert_eq!(cfg.sidebar_width, 275.0);
     }
 }

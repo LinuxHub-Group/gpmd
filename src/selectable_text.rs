@@ -150,7 +150,7 @@ impl TextSelection {
 
     /// Extends an existing selection on `id` (e.g. via Shift+click), preserving the
     /// original anchor and entering drag mode so Shift+drag also works smoothly.
-    fn extend_from_anchor(&self, id: u64, head: usize) -> bool {
+    pub fn extend_from_anchor(&self, id: u64, head: usize) -> bool {
         let mut inner = self.0.borrow_mut();
         if inner.active_id != Some(id) {
             return false;

@@ -4,7 +4,9 @@
 
 mod about;
 mod app;
+mod diagram;
 mod icons;
+mod inline_math;
 mod render;
 mod scrollbar;
 mod selectable_text;
@@ -17,6 +19,8 @@ use gpui::{
     WindowDecorations, WindowOptions,
 };
 use gpui_platform::application;
+
+use mdview::config::AppConfig;
 
 use crate::app::{bind_keys, MdViewApp, Quit};
 use crate::icons::Icons;
@@ -48,7 +52,8 @@ fn main() {
     let initial_path = parse_cli_arg();
 
     application().with_assets(Icons).run(move |cx: &mut App| {
-        bind_keys(cx);
+        let initial_config = AppConfig::load();
+        bind_keys(cx, &initial_config.keybindings);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         let bounds = Bounds::centered(None, size(px(1060.), px(760.)), cx);
