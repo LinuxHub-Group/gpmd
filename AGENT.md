@@ -11,6 +11,31 @@ Whenever code, features, UI chrome, configuration keys, or keyboard shortcuts ch
 3. `WELCOME_MARKDOWN` in `src/app.rs` — built-in showcase document and shortcuts summary.
 4. `src/about.rs` — `Help → Keyboard Shortcuts` modal and `About mdview` metadata.
 
+## Architecture Map
+
+Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.rs`, `render.rs`), prefer `rg -n` plus line-range reads instead of loading entire files.
+
+- **Core library (`src/lib.rs`, no GPUI dependency)**:
+  - `src/markdown.rs` — GFM parser producing flat, virtualizable `Document` / `Block` / `TextSpan` (inline images degrade to links).
+  - `src/highlight.rs` — zero-dependency syntax tokenizer for code blocks.
+  - `src/theme.rs` — Light/Dark GitHub + Zed chrome pure RGB palettes.
+  - `src/config.rs` — zero-dependency atomic `config.toml` persistence.
+  - `src/keybindings.rs` — shortcut definitions, OS defaults, validation, and conflict detection.
+  - `src/editor.rs` — lazy `OnceLock` external editor detection and non-blocking launch.
+- **GPUI desktop app**:
+  - `src/main.rs` — CLI args, window creation, app lifecycle hooks, and OS file-open dispatch.
+  - `src/app.rs` — `MdViewApp`, titlebar & menus, outline sidebar, status bar, async file loader, `WELCOME_MARKDOWN`.
+  - `src/render.rs` — virtualized block renderers, bounded caches (`HighlightCache`, `InlineRenderCache`, `ImagePathCache`), and `resolve_local_image_path`.
+  - `src/diagram.rs` — lazy `RaTeX` math and `mermaid-rs-renderer` SVG rasterizer + `RichRenderCache`.
+  - `src/inline_math.rs` — baseline-aligned inline `$...$` LaTeX flow renderer.
+  - `src/selectable_text.rs` — drag/word/triple-click selection and link hit-testing element.
+  - `src/scrollbar.rs` — `ListScrollbar`, `VerticalScrollbar`, `HorizontalScrollbar`.
+  - `src/settings.rs` — 4-tab Settings modal (`Appearance`, `Typography`, `General`, `Shortcuts`).
+  - `src/about.rs` — `About mdview` and `Keyboard Shortcuts` modals.
+  - `src/icons.rs` — embedded monochrome SVG `AssetSource` (`assets/icons/`).
+- **Packaging & CI**: `packaging/{macos,windows,linux}/`, `.github/workflows/{ci,release}.yml`.
+- **Platform & GPUI known pitfalls**: see `docs/platform-notes.md` (read only when working on OS integration, window chrome, packaging, or remote media).
+
 ## Performance & Architecture Invariants
 
 - **Strict 0% idle CPU/GPU**: rendering is strictly event-driven. Never introduce background polling loops, idle timers, or continuous animations.

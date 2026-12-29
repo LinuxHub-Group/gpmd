@@ -478,6 +478,12 @@ impl MdViewApp {
         app
     }
 
+    /// Returns `true` when this window is still displaying the built-in Welcome showcase
+    /// (no file loaded and no load currently in progress).
+    pub fn is_showing_welcome(&self) -> bool {
+        self.current_path.is_none() && !self.loading
+    }
+
     /// Opens, parses, and builds the heading outline of a Markdown file entirely on the
     /// background executor without blocking the UI thread.
     pub fn open_path(

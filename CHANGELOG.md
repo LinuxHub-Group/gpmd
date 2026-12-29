@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+- **macOS titlebar traffic lights alignment (`src/main.rs`)**: adjusted `traffic_light_position` on macOS from `(12, 12)` to `(12, 9.5)` so the standard window buttons center vertically with the 35pt inner row of the 36pt titlebar (leaving Windows and Linux untouched).
+- **macOS Dock reopen after closing last window (`src/main.rs`)**: registered `Application::on_reopen` so clicking the Dock icon when all windows are closed opens a new viewer window and activates the app.
+- **macOS Finder "Open With" file loading (`src/main.rs`, `src/app.rs`)**: registered `Application::on_open_urls` with percent-decoded `file://` URL parsing and cold/warm launch buffering so opening a Markdown file from Finder opens the file directly instead of the Welcome showcase.
+
 ## [0.4.0] - 2026-12-28
 
 ### Added

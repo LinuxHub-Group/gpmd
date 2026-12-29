@@ -12,10 +12,12 @@ mod scrollbar;
 mod selectable_text;
 mod settings;
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 
 use gpui::{
-    point, px, size, App, AppContext, Bounds, TaskExt, TitlebarOptions, WindowBounds,
+    point, px, size, App, AppContext, AsyncApp, Bounds, TaskExt, TitlebarOptions, WindowBounds,
     WindowDecorations, WindowOptions,
 };
 use gpui_platform::application;
@@ -24,6 +26,13 @@ use mdview::config::AppConfig;
 
 use crate::app::{bind_keys, MdViewApp, Quit};
 use crate::icons::Icons;
+
+/// Coordinates macOS `application:openURLs:` events across cold launch (before `run` fires)
+/// and warm/late delivery (after `on_finish_launching` has created the `App`).
+enum OpenUrlState {
+    Launching(Vec<PathBuf>),
+    Launched(AsyncApp),
+}
 
 fn parse_cli_arg() -> Option<PathBuf> {
     let arg = std::env::args_os().nth(1)?;
@@ -48,33 +57,211 @@ fn parse_cli_arg() -> Option<PathBuf> {
     Some(PathBuf::from(arg))
 }
 
+fn hex_val(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode(input: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(input.len());
+    let mut i = 0;
+    while i < input.len() {
+        if input[i] == b'%' && i + 2 < input.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(input[i + 1]), hex_val(input[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(input[i]);
+        i += 1;
+    }
+    out
+}
+
+/// Converts a `file://` URL (as delivered by macOS `application:openURLs:`) into a local
+/// [`PathBuf`], decoding percent-encoded UTF-8 sequences such as spaces and CJK characters.
+fn file_url_to_path(url: &str) -> Option<PathBuf> {
+    let rest = url
+        .strip_prefix("file://localhost")
+        .or_else(|| url.strip_prefix("file://"))?;
+    if !rest.starts_with('/') {
+        return None;
+    }
+    let encoded_path = rest.split(['?', '#']).next().unwrap_or(rest);
+    let bytes = percent_decode(encoded_path.as_bytes());
+    if bytes.is_empty() {
+        return None;
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        Some(PathBuf::from(OsString::from_vec(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        String::from_utf8(bytes).ok().map(PathBuf::from)
+    }
+}
+
+fn open_viewer_window(initial_path: Option<PathBuf>, cx: &mut App) {
+    let bounds = Bounds::centered(None, size(px(1060.), px(760.)), cx);
+    let options = WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        titlebar: Some(TitlebarOptions {
+            title: Some("mdview".into()),
+            appears_transparent: true,
+            // On macOS, GPUI sizes `NSTitlebarContainerView` to `button_height + 2 * y`
+            // (~16pt standard button frame). `y = 9.5pt` centers the traffic lights at
+            // 17.5pt, matching the 35pt inner row above the 1px border of our 36pt titlebar.
+            // Kept `None` on Windows/Linux so their window chrome is untouched.
+            traffic_light_position: if cfg!(target_os = "macos") {
+                Some(point(px(12.), px(9.5)))
+            } else {
+                None
+            },
+        }),
+        window_decorations: Some(WindowDecorations::Client),
+        focus: true,
+        ..Default::default()
+    };
+
+    cx.open_window(options, move |window, cx| {
+        cx.new(|cx| MdViewApp::new(initial_path, window, cx))
+    })
+    .detach_and_log_err(cx);
+}
+
+fn open_paths_in_app(async_app: &AsyncApp, paths: Vec<PathBuf>) {
+    let app = async_app.clone();
+    async_app
+        .foreground_executor()
+        .spawn(async move {
+            app.update(|cx| {
+                let mut iter = paths.into_iter();
+                if let Some(first) = iter.next() {
+                    // Reuse an existing Welcome window (for example when macOS delivers
+                    // `application:openURLs:` immediately after `applicationDidFinishLaunching:`).
+                    let welcome_window = cx
+                        .windows()
+                        .into_iter()
+                        .filter_map(|handle| handle.downcast::<MdViewApp>())
+                        .find(|handle| {
+                            handle
+                                .read_with(cx, |view, _| view.is_showing_welcome())
+                                .unwrap_or(false)
+                        });
+
+                    if let Some(handle) = welcome_window {
+                        let _ = handle.update(cx, |view, window, cx| {
+                            view.open_path(first, None, window, cx);
+                            window.activate_window();
+                        });
+                    } else {
+                        open_viewer_window(Some(first), cx);
+                    }
+                }
+                for path in iter {
+                    open_viewer_window(Some(path), cx);
+                }
+                cx.activate(true);
+            });
+        })
+        .detach();
+}
+
 fn main() {
     let initial_path = parse_cli_arg();
+    let app = application().with_assets(Icons);
 
-    application().with_assets(Icons).run(move |cx: &mut App| {
+    // Clicking the Dock icon on macOS after closing the last window fires `on_reopen`.
+    app.on_reopen(|cx| {
+        if cx.windows().is_empty() {
+            open_viewer_window(None, cx);
+        }
+        cx.activate(true);
+    });
+
+    // Finder "Open With" / double-click / dropping files onto the Dock icon delivers
+    // `file://` URLs via `application:openURLs:` instead of CLI `argv`.
+    let open_url_state = Rc::new(RefCell::new(OpenUrlState::Launching(Vec::new())));
+    let open_url_state_cb = Rc::clone(&open_url_state);
+    app.on_open_urls(move |urls| {
+        let paths: Vec<PathBuf> = urls
+            .iter()
+            .filter_map(|url| file_url_to_path(url))
+            .filter(|path| path.is_file())
+            .collect();
+        if paths.is_empty() {
+            return;
+        }
+
+        let async_app = {
+            let mut state = open_url_state_cb.borrow_mut();
+            match &mut *state {
+                OpenUrlState::Launching(pending) => {
+                    pending.extend(paths);
+                    return;
+                }
+                OpenUrlState::Launched(async_app) => async_app.clone(),
+            }
+        };
+
+        open_paths_in_app(&async_app, paths);
+    });
+
+    app.run(move |cx: &mut App| {
         let initial_config = AppConfig::load();
         bind_keys(cx, &initial_config.keybindings);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
-        let bounds = Bounds::centered(None, size(px(1060.), px(760.)), cx);
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            titlebar: Some(TitlebarOptions {
-                title: Some("mdview".into()),
-                appears_transparent: true,
-                traffic_light_position: Some(point(px(12.), px(12.))),
-            }),
-            window_decorations: Some(WindowDecorations::Client),
-            focus: true,
-            ..Default::default()
-        };
+        let mut startup_paths: Vec<PathBuf> = initial_path.into_iter().collect();
+        {
+            let mut state = open_url_state.borrow_mut();
+            if let OpenUrlState::Launching(pending) = &mut *state {
+                startup_paths.append(pending);
+            }
+            *state = OpenUrlState::Launched(cx.to_async());
+        }
 
-        let path = initial_path.clone();
-        cx.open_window(options, move |window, cx| {
-            cx.new(|cx| MdViewApp::new(path, window, cx))
-        })
-        .detach_and_log_err(cx);
+        if startup_paths.is_empty() {
+            open_viewer_window(None, cx);
+        } else {
+            for path in startup_paths {
+                open_viewer_window(Some(path), cx);
+            }
+        }
 
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::file_url_to_path;
+    use std::path::PathBuf;
+
+    #[test]
+    fn file_url_to_path_decodes_spaces_and_cjk() {
+        assert_eq!(
+            file_url_to_path("file:///Users/alice/notes.md"),
+            Some(PathBuf::from("/Users/alice/notes.md"))
+        );
+        assert_eq!(
+            file_url_to_path("file://localhost/Users/alice/My%20Docs/%E4%B8%AD%E6%96%87.md"),
+            Some(PathBuf::from("/Users/alice/My Docs/中文.md"))
+        );
+    }
+
+    #[test]
+    fn file_url_to_path_rejects_non_file_urls() {
+        assert_eq!(file_url_to_path("https://example.com/a.md"), None);
+        assert_eq!(file_url_to_path("file://"), None);
+        assert_eq!(file_url_to_path("file://relative/path.md"), None);
+    }
 }
