@@ -851,6 +851,35 @@ fn pick_default_ui_font(all_fonts: &[String]) -> SharedString {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    {
+        // On Linux, `.SystemUIFont` frequently resolves to a Latin-only font (e.g. DejaVu Sans),
+        // whose Fontconfig fallback chain often hits single-weight WenQuanYi Zen Hei Regular —
+        // losing bold weights on headings and producing thin/fuzzy CJK strokes. Prefer crisp
+        // CJK-capable sans-serif families with full Regular+Bold weights when installed.
+        const PREFERRED_LINUX: &[&str] = &[
+            "Noto Sans CJK SC",
+            "Source Han Sans SC",
+            "Source Han Sans CN",
+            "Sarasa UI SC",
+            "IBM Plex Sans SC",
+            "PingFang SC",
+            "HarmonyOS Sans SC",
+            "MiSans",
+            "Noto Sans CJK TC",
+            "Noto Sans CJK JP",
+            "Noto Sans CJK KR",
+            "WenQuanYi Micro Hei",
+        ];
+        for preferred in PREFERRED_LINUX {
+            if let Some(found) = all_fonts
+                .iter()
+                .find(|name| name.eq_ignore_ascii_case(preferred))
+            {
+                return SharedString::from(found.clone());
+            }
+        }
+    }
     let _ = all_fonts;
     SharedString::from(".SystemUIFont")
 }
@@ -859,11 +888,13 @@ fn pick_default_mono_font(mono_fonts: &[String]) -> SharedString {
     const PREFERRED: &[&str] = &[
         "JetBrains Mono",
         "Fira Code",
+        "Sarasa Mono SC",
         "SF Mono",
         "Menlo",
         "Cascadia Mono",
         "Consolas",
         "Ubuntu Mono",
+        "Noto Sans Mono CJK SC",
         "DejaVu Sans Mono",
         "Liberation Mono",
         "Noto Sans Mono",
@@ -3408,6 +3439,24 @@ mod tests {
         cfg.mono_font = "DejaVu Sans Mono".into();
         assert_eq!(state.effective_body_font(&cfg).as_ref(), "Inter");
         assert_eq!(state.effective_mono_font(&cfg).as_ref(), "DejaVu Sans Mono");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_default_fonts_prefer_cjk_capable_families() {
+        let state = SettingsState::new(vec![
+            "DejaVu Sans".into(),
+            "DejaVu Sans Mono".into(),
+            "WenQuanYi Zen Hei".into(),
+            "Noto Sans CJK SC".into(),
+            "Noto Sans Mono CJK SC".into(),
+        ]);
+        let cfg = AppConfig::default();
+        assert_eq!(state.effective_body_font(&cfg).as_ref(), "Noto Sans CJK SC");
+        assert_eq!(
+            state.effective_mono_font(&cfg).as_ref(),
+            "Noto Sans Mono CJK SC"
+        );
     }
 
     #[test]

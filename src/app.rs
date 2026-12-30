@@ -10,14 +10,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::{
-    actions, div, fill, list, point, prelude::*, px, rgba, size, uniform_list, AbsoluteLength,
-    Action, AnyElement, App, Bounds, BoxShadow, ClipboardItem, Context, CursorStyle, DefiniteLength,
-    DispatchPhase, Element, ElementId, ExternalPaths, FocusHandle, Focusable, FontWeight,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, KeyBinding,
-    KeyBindingContextPredicate, KeyDownEvent, LayoutId, Length, ListAlignment, ListOffset,
-    ListState, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathPromptOptions,
-    Pixels, Point, SharedString, Style, Task, UniformListScrollHandle, WeakEntity, Window,
-    WindowControlArea,
+    actions, canvas, div, fill, list, point, prelude::*, px, rgba, size, transparent_black,
+    uniform_list, AbsoluteLength, Action, AnyElement, App, Bounds, BoxShadow, ClipboardItem,
+    Context, Corners, CursorStyle, Decorations, DefiniteLength, DispatchPhase, Element, ElementId,
+    ExternalPaths, FocusHandle, Focusable, FontWeight, GlobalElementId, Hitbox, HitboxBehavior,
+    Hsla, InspectorElementId, KeyBinding, KeyBindingContextPredicate, KeyDownEvent, LayoutId,
+    Length, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PathPromptOptions, Pixels, Point, ResizeEdge, SharedString, Size, Style, Task,
+    Tiling, UniformListScrollHandle, WeakEntity, Window, WindowControlArea,
 };
 use mdview::config::{
     AppConfig, DEFAULT_FONT_SIZE, DEFAULT_SIDEBAR_WIDTH, MAX_FONT_SIZE, MIN_FONT_SIZE,
@@ -311,6 +311,273 @@ const CONTEXT_MENU_HEIGHT: f32 = 294.;
 const POPUP_VIEWPORT_MARGIN: f32 = 8.;
 const SIDEBAR_RESIZE_HANDLE_WIDTH: f32 = 5.;
 const STATUS_WIDTH_PRESETS: [f32; 4] = [720.0, 880.0, 1080.0, 1280.0];
+
+/// Corner radius applied to untiled floating window corners under Linux CSD.
+const CLIENT_SIDE_DECORATION_ROUNDING: Pixels = px(10.0);
+/// Outer transparent inset reserved for Linux CSD drop shadow and edge-resize grab zones.
+const CLIENT_SIDE_DECORATION_SHADOW: Pixels = px(10.0);
+/// Crisp 1px outer frame border painted around untiled edges under Linux CSD.
+const CLIENT_SIDE_DECORATION_BORDER: Pixels = px(1.0);
+
+/// Computes outer corner radii for client-side decorated windows, keeping tiled/maximized corners square.
+#[inline]
+fn client_corner_radii(decorations: Decorations) -> Corners<Pixels> {
+    match decorations {
+        Decorations::Server => Corners::default(),
+        Decorations::Client { tiling } => {
+            let corner = |untiled: bool| {
+                if untiled {
+                    CLIENT_SIDE_DECORATION_ROUNDING
+                } else {
+                    px(0.0)
+                }
+            };
+            Corners {
+                top_left: corner(!tiling.top && !tiling.left),
+                top_right: corner(!tiling.top && !tiling.right),
+                bottom_left: corner(!tiling.bottom && !tiling.left),
+                bottom_right: corner(!tiling.bottom && !tiling.right),
+            }
+        }
+    }
+}
+
+/// Computes inner content corner radii inset by the 1px CSD border so titlebar/status bar corners fit flush.
+#[inline]
+fn inner_corner_radii(outer: Corners<Pixels>) -> Corners<Pixels> {
+    let inset = |r: Pixels| {
+        if r > CLIENT_SIDE_DECORATION_BORDER {
+            r - CLIENT_SIDE_DECORATION_BORDER
+        } else {
+            px(0.0)
+        }
+    };
+    Corners {
+        top_left: inset(outer.top_left),
+        top_right: inset(outer.top_right),
+        bottom_left: inset(outer.bottom_left),
+        bottom_right: inset(outer.bottom_right),
+    }
+}
+
+/// Returns `(top, right, bottom, left)` logical pixel offsets from the window surface origin to `mdview-root`.
+#[inline]
+fn client_content_insets(decorations: Decorations) -> (f32, f32, f32, f32) {
+    match decorations {
+        Decorations::Server => (0.0, 0.0, 0.0, 0.0),
+        Decorations::Client { tiling } => {
+            let edge = f32::from(CLIENT_SIDE_DECORATION_SHADOW + CLIENT_SIDE_DECORATION_BORDER);
+            (
+                if tiling.top { 0.0 } else { edge },
+                if tiling.right { 0.0 } else { edge },
+                if tiling.bottom { 0.0 } else { edge },
+                if tiling.left { 0.0 } else { edge },
+            )
+        }
+    }
+}
+
+#[inline]
+fn with_corner_radii<E: Styled>(element: E, radii: Corners<Pixels>) -> E {
+    element
+        .rounded_tl(radii.top_left)
+        .rounded_tr(radii.top_right)
+        .rounded_bl(radii.bottom_left)
+        .rounded_br(radii.bottom_right)
+}
+
+fn window_csd_shadows() -> Vec<BoxShadow> {
+    vec![BoxShadow {
+        color: Hsla {
+            h: 0.0,
+            s: 0.0,
+            l: 0.0,
+            a: 0.42,
+        },
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: CLIENT_SIDE_DECORATION_SHADOW / 2.0,
+        spread_radius: px(0.0),
+        inset: false,
+    }]
+}
+
+fn resize_edge_cursor(edge: ResizeEdge) -> CursorStyle {
+    match edge {
+        ResizeEdge::Top | ResizeEdge::Bottom => CursorStyle::ResizeUpDown,
+        ResizeEdge::Left | ResizeEdge::Right => CursorStyle::ResizeLeftRight,
+        ResizeEdge::TopLeft | ResizeEdge::BottomRight => CursorStyle::ResizeUpLeftDownRight,
+        ResizeEdge::TopRight | ResizeEdge::BottomLeft => CursorStyle::ResizeUpRightDownLeft,
+    }
+}
+
+fn resize_edge_bounds(
+    edge: ResizeEdge,
+    window_size: Size<Pixels>,
+    shadow_size: Pixels,
+) -> Bounds<Pixels> {
+    // Extend corners 2px past the transparent shadow margin to kiss the outer arc of the 10px
+    // rounded corner without overlapping the titlebar Close button interior.
+    let corner_extent = shadow_size + px(2.0);
+    let corner_size = size(corner_extent, corner_extent);
+    match edge {
+        ResizeEdge::Top => Bounds::new(Point::default(), size(window_size.width, shadow_size)),
+        ResizeEdge::Bottom => Bounds::new(
+            point(px(0.0), window_size.height - shadow_size),
+            size(window_size.width, shadow_size),
+        ),
+        ResizeEdge::Left => Bounds::new(Point::default(), size(shadow_size, window_size.height)),
+        ResizeEdge::Right => Bounds::new(
+            point(window_size.width - shadow_size, px(0.0)),
+            size(shadow_size, window_size.height),
+        ),
+        ResizeEdge::TopLeft => Bounds::new(Point::default(), corner_size),
+        ResizeEdge::TopRight => Bounds::new(
+            point(window_size.width - corner_size.width, px(0.0)),
+            corner_size,
+        ),
+        ResizeEdge::BottomLeft => Bounds::new(
+            point(px(0.0), window_size.height - corner_size.height),
+            corner_size,
+        ),
+        ResizeEdge::BottomRight => Bounds::new(
+            point(
+                window_size.width - corner_size.width,
+                window_size.height - corner_size.height,
+            ),
+            corner_size,
+        ),
+    }
+}
+
+/// Regions are yielded in hitbox registration order (edges first, corners last so corners win).
+fn resize_edge_regions(
+    window_size: Size<Pixels>,
+    shadow_size: Pixels,
+    tiling: Tiling,
+) -> impl DoubleEndedIterator<Item = (Bounds<Pixels>, ResizeEdge)> {
+    [
+        (ResizeEdge::Top, !tiling.top),
+        (ResizeEdge::Bottom, !tiling.bottom),
+        (ResizeEdge::Left, !tiling.left),
+        (ResizeEdge::Right, !tiling.right),
+        (ResizeEdge::TopLeft, !tiling.top && !tiling.left),
+        (ResizeEdge::TopRight, !tiling.top && !tiling.right),
+        (ResizeEdge::BottomLeft, !tiling.bottom && !tiling.left),
+        (ResizeEdge::BottomRight, !tiling.bottom && !tiling.right),
+    ]
+    .into_iter()
+    .filter(|(_, enabled)| *enabled)
+    .map(move |(edge, _)| (resize_edge_bounds(edge, window_size, shadow_size), edge))
+}
+
+fn resize_edge(
+    pos: Point<Pixels>,
+    shadow_size: Pixels,
+    window_size: Size<Pixels>,
+    tiling: Tiling,
+) -> Option<ResizeEdge> {
+    resize_edge_regions(window_size, shadow_size, tiling)
+        .rfind(|(bounds, _)| bounds.contains(&pos))
+        .map(|(_, edge)| edge)
+}
+
+/// Wraps the root application view with Linux client-side decorations (outer 1px border,
+/// drop shadow, rounded corners, and edge/corner resize handles). On macOS, Windows, and
+/// server-decorated Linux windows this is a transparent pass-through.
+fn client_side_decorations(
+    element: impl IntoElement,
+    border_color: Hsla,
+    window: &mut Window,
+) -> gpui::Stateful<gpui::Div> {
+    let decorations = window.window_decorations();
+    let corner_radii = client_corner_radii(decorations);
+    let is_resizable = !window.is_fullscreen();
+
+    match decorations {
+        Decorations::Client { .. } => {
+            window.set_client_inset(CLIENT_SIDE_DECORATION_SHADOW);
+            window.set_client_corner_radii(corner_radii);
+        }
+        Decorations::Server => {
+            window.set_client_inset(px(0.0));
+            window.set_client_corner_radii(Corners::default());
+        }
+    }
+
+    div()
+        .id("window-backdrop")
+        .bg(transparent_black())
+        .size_full()
+        .map(|div| match decorations {
+            Decorations::Server => div,
+            Decorations::Client { tiling } => with_corner_radii(div, corner_radii)
+                .when(!tiling.top, |div| div.pt(CLIENT_SIDE_DECORATION_SHADOW))
+                .when(!tiling.bottom, |div| div.pb(CLIENT_SIDE_DECORATION_SHADOW))
+                .when(!tiling.left, |div| div.pl(CLIENT_SIDE_DECORATION_SHADOW))
+                .when(!tiling.right, |div| div.pr(CLIENT_SIDE_DECORATION_SHADOW))
+                .when(is_resizable, |div| {
+                    div.on_mouse_down(MouseButton::Left, move |ev, window, _| {
+                        let size = window.viewport_size();
+                        if let Some(edge) =
+                            resize_edge(ev.position, CLIENT_SIDE_DECORATION_SHADOW, size, tiling)
+                        {
+                            window.start_window_resize(edge);
+                        }
+                    })
+                }),
+        })
+        .child(
+            div()
+                .cursor(CursorStyle::Arrow)
+                .size_full()
+                .map(|div| match decorations {
+                    Decorations::Server => div,
+                    Decorations::Client { tiling } => with_corner_radii(div, corner_radii)
+                        .border_color(border_color)
+                        .when(!tiling.top, |div| {
+                            div.border_t(CLIENT_SIDE_DECORATION_BORDER)
+                        })
+                        .when(!tiling.bottom, |div| {
+                            div.border_b(CLIENT_SIDE_DECORATION_BORDER)
+                        })
+                        .when(!tiling.left, |div| {
+                            div.border_l(CLIENT_SIDE_DECORATION_BORDER)
+                        })
+                        .when(!tiling.right, |div| {
+                            div.border_r(CLIENT_SIDE_DECORATION_BORDER)
+                        })
+                        .when(!tiling.is_tiled(), |div| div.shadow(window_csd_shadows())),
+                })
+                .on_mouse_move(|_ev, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(element),
+        )
+        .map(|div| match decorations {
+            Decorations::Server => div,
+            Decorations::Client { tiling } if is_resizable => div.child(
+                canvas(
+                    move |_bounds, window, _| {
+                        let size = window.viewport_size();
+                        resize_edge_regions(size, CLIENT_SIDE_DECORATION_SHADOW, tiling)
+                            .map(|(bounds, edge)| {
+                                let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
+                                (hitbox, resize_edge_cursor(edge))
+                            })
+                            .collect::<Vec<_>>()
+                    },
+                    |_bounds, resize_hitboxes, window, _| {
+                        for (hitbox, cursor) in resize_hitboxes {
+                            window.set_cursor_style(cursor, &hitbox);
+                        }
+                    },
+                )
+                .size_full()
+                .absolute(),
+            ),
+            Decorations::Client { .. } => div,
+        })
+}
 
 /// Returns the next reading column width preset cycling through `720 → 880 → 1080 → 1280 → 720`.
 #[inline]
@@ -1760,12 +2027,17 @@ impl MdViewApp {
             });
         }
 
+        let decorations = window.window_decorations();
+        let inner_radii = inner_corner_radii(client_corner_radii(decorations));
+        let show_window_controls =
+            cfg!(target_os = "windows") || matches!(decorations, Decorations::Client { .. });
+
         let mut edit_btn = div()
             .id("titlebar-edit-btn")
             .group("titlebar-edit-btn")
             .w(px(28.))
             .h(px(24.))
-            .mr(px(if is_macos { 10. } else { 6. }))
+            .mr(px(if show_window_controls { 6. } else { 10. }))
             .rounded(px(4.))
             .flex()
             .items_center()
@@ -1788,7 +2060,7 @@ impl MdViewApp {
             .items_center()
             .child(edit_btn);
 
-        if !is_macos {
+        if show_window_controls {
             right_controls = right_controls
                 .child(window_control_button(
                     "win-ctrl-min",
@@ -1808,15 +2080,18 @@ impl MdViewApp {
                     chrome.text,
                     |_, window, _| window.zoom_window(),
                 ))
-                .child(window_control_button(
-                    "win-ctrl-close",
-                    Icon::WindowClose,
-                    WindowControlArea::Close,
-                    chrome.text_muted,
-                    chrome.close_hover_bg,
-                    chrome.close_hover_fg,
-                    |_, window, _| window.remove_window(),
-                ));
+                .child(
+                    window_control_button(
+                        "win-ctrl-close",
+                        Icon::WindowClose,
+                        WindowControlArea::Close,
+                        chrome.text_muted,
+                        chrome.close_hover_bg,
+                        chrome.close_hover_fg,
+                        |_, window, _| window.remove_window(),
+                    )
+                    .rounded_tr(inner_radii.top_right),
+                );
         }
 
         div()
@@ -1825,6 +2100,8 @@ impl MdViewApp {
             .flex_shrink_0()
             .flex()
             .items_center()
+            .rounded_tl(inner_radii.top_left)
+            .rounded_tr(inner_radii.top_right)
             .bg(hsla_from_rgb(chrome.titlebar_bg))
             .border_b_1()
             .border_color(hsla_from_rgb(chrome.border))
@@ -1843,6 +2120,10 @@ impl MdViewApp {
         let chrome = self.theme.chrome;
         let kb = &self.config.keybindings;
         let viewport = window.viewport_size();
+        let (inset_t, inset_r, inset_b, inset_l) =
+            client_content_insets(window.window_decorations());
+        let content_w = (f32::from(viewport.width) - inset_l - inset_r).max(0.);
+        let content_h = (f32::from(viewport.height) - inset_t - inset_b).max(0.);
         let raw_anchor_x = menu_anchor_x(menu, cfg!(target_os = "macos"));
         let (anchor_x, _) = clamp_popup_position(
             (raw_anchor_x, TITLEBAR_HEIGHT + 1.),
@@ -1850,8 +2131,8 @@ impl MdViewApp {
             (
                 POPUP_VIEWPORT_MARGIN,
                 TITLEBAR_HEIGHT + 1.,
-                f32::from(viewport.width),
-                f32::from(viewport.height),
+                content_w,
+                content_h,
             ),
             POPUP_VIEWPORT_MARGIN,
         );
@@ -2131,14 +2412,18 @@ impl MdViewApp {
         let mod_key = mod_key_label();
         let kb = &self.config.keybindings;
         let viewport = window.viewport_size();
+        let (inset_t, inset_r, inset_b, inset_l) =
+            client_content_insets(window.window_decorations());
+        let content_w = (f32::from(viewport.width) - inset_l - inset_r).max(0.);
+        let content_h = (f32::from(viewport.height) - inset_t - inset_b).max(0.);
         let (x, y) = clamp_popup_position(
-            (f32::from(pos.x), f32::from(pos.y)),
+            (f32::from(pos.x) - inset_l, f32::from(pos.y) - inset_t),
             (CONTEXT_MENU_WIDTH, CONTEXT_MENU_HEIGHT),
             (
                 POPUP_VIEWPORT_MARGIN,
                 TITLEBAR_HEIGHT + 4.,
-                f32::from(viewport.width),
-                f32::from(viewport.height) - STATUS_BAR_HEIGHT,
+                content_w,
+                content_h - STATUS_BAR_HEIGHT,
             ),
             POPUP_VIEWPORT_MARGIN,
         );
@@ -2512,8 +2797,9 @@ impl MdViewApp {
             .into_any_element()
     }
 
-    fn render_status_bar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
+        let inner_radii = inner_corner_radii(client_corner_radii(window.window_decorations()));
         let stats = &self.document.stats;
         let size_label = format_byte_size(stats.byte_len);
         let stats_text = format!(
@@ -2582,6 +2868,8 @@ impl MdViewApp {
             .items_center()
             .justify_between()
             .gap(px(12.))
+            .rounded_bl(inner_radii.bottom_left)
+            .rounded_br(inner_radii.bottom_right)
             .bg(hsla_from_rgb(chrome.titlebar_bg))
             .border_t_1()
             .border_color(hsla_from_rgb(chrome.border))
@@ -2967,161 +3255,167 @@ impl Render for MdViewApp {
         };
 
         let ui_font = self.settings.effective_body_font(&self.config);
+        let inner_radii = inner_corner_radii(client_corner_radii(window.window_decorations()));
 
-        div()
-            .id("mdview-root")
-            .relative()
-            .key_context(key_ctx)
-            .track_focus(&self.focus_handle)
-            .size_full()
-            .flex()
-            .flex_col()
-            .font_family(ui_font)
-            .bg(hsla_from_rgb(chrome.window_bg))
-            .text_color(hsla_from_rgb(chrome.text))
-            .on_drop(cx.listener(Self::handle_drop))
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                if !this.show_settings || !this.settings.captures_keyboard() {
-                    return;
+        let root = with_corner_radii(
+            div()
+                .id("mdview-root")
+                .relative()
+                .key_context(key_ctx)
+                .track_focus(&self.focus_handle)
+                .size_full()
+                .flex()
+                .flex_col()
+                .font_family(ui_font)
+                .bg(hsla_from_rgb(chrome.window_bg))
+                .text_color(hsla_from_rgb(chrome.text)),
+            inner_radii,
+        )
+        .on_drop(cx.listener(Self::handle_drop))
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+            if !this.show_settings || !this.settings.captures_keyboard() {
+                return;
+            }
+            let wants_paste = this.settings.keyboard_mode()
+                == SettingsKeyboardMode::EditorInput
+                && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
+                && !event.keystroke.modifiers.alt
+                && event.keystroke.key.eq_ignore_ascii_case("v");
+            let clipboard = if wants_paste {
+                cx.read_from_clipboard().and_then(|item| item.text())
+            } else {
+                None
+            };
+            match this
+                .settings
+                .handle_key_down_with_clipboard(event, clipboard.as_deref())
+            {
+                SettingsKeyOutcome::Ignored => {}
+                SettingsKeyOutcome::Consumed => {
+                    cx.stop_propagation();
+                    cx.notify();
                 }
-                let wants_paste = this.settings.keyboard_mode()
-                    == SettingsKeyboardMode::EditorInput
-                    && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
-                    && !event.keystroke.modifiers.alt
-                    && event.keystroke.key.eq_ignore_ascii_case("v");
-                let clipboard = if wants_paste {
-                    cx.read_from_clipboard().and_then(|item| item.text())
-                } else {
-                    None
-                };
-                match this
-                    .settings
-                    .handle_key_down_with_clipboard(event, clipboard.as_deref())
-                {
-                    SettingsKeyOutcome::Ignored => {}
-                    SettingsKeyOutcome::Consumed => {
-                        cx.stop_propagation();
-                        cx.notify();
-                    }
-                    SettingsKeyOutcome::CommitEditorCommand(cmd) => {
-                        cx.stop_propagation();
-                        this.set_editor_command(cmd, cx);
-                    }
-                    SettingsKeyOutcome::AssignShortcut { action, keystroke } => {
-                        cx.stop_propagation();
-                        this.assign_shortcut(action, &keystroke, cx);
-                    }
-                    SettingsKeyOutcome::ResetShortcut(action) => {
-                        cx.stop_propagation();
-                        this.reset_shortcut(action, cx);
-                    }
+                SettingsKeyOutcome::CommitEditorCommand(cmd) => {
+                    cx.stop_propagation();
+                    this.set_editor_command(cmd, cx);
                 }
-            }))
-            .on_action(cx.listener(|this, _: &OpenFile, window, cx| {
-                this.prompt_open_file(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &EditFile, _, cx| {
-                this.edit_current_file(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ReloadFile, window, cx| {
-                this.reload_current_file(window, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
-                this.copy_selection(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleCodeWrap, _, cx| {
-                this.toggle_code_wrap(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
-                this.toggle_theme(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSettings, _, cx| {
-                this.toggle_settings(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleOutline, _, cx| {
-                this.toggle_outline(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-                this.zoom_in(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-                this.zoom_out(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ResetZoom, _, cx| {
-                this.reset_zoom(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ScrollToTop, _, cx| {
-                this.scroll_to_top(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ScrollToBottom, _, cx| {
-                this.scroll_to_bottom(cx);
-            }))
-            .on_action(cx.listener(|this, _: &PageDown, _, cx| {
-                this.scroll_by_page(1.0, cx);
-            }))
-            .on_action(cx.listener(|this, _: &PageUp, _, cx| {
-                this.scroll_by_page(-1.0, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ScrollLineDown, _, cx| {
-                this.scroll_by_px(72.0, cx);
-            }))
-            .on_action(cx.listener(|this, _: &ScrollLineUp, _, cx| {
-                this.scroll_by_px(-72.0, cx);
-            }))
-            .on_action(cx.listener(|this, _: &CloseDrawer, _, cx| {
-                this.close_drawers(cx);
-            }))
-            .child(self.render_titlebar(window, cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .when(self.show_outline && !self.outline.is_empty(), |el| {
-                        el.child(self.render_outline_sidebar(cx))
-                    })
-                    .child(self.render_document_canvas(cx)),
-            )
-            .child(self.render_status_bar(cx))
-            .when_some(self.open_menu, |el, menu| {
-                el.child(self.render_menu_dropdown(menu, window, cx))
-            })
-            .when_some(self.context_menu, |el, pos| {
-                el.child(self.render_context_menu(pos, window, cx))
-            })
-            .when(self.show_font_popover, |el| {
-                el.child(self.render_font_popover(cx))
-            })
-            .when_some(self.active_help_modal, |el, modal| {
-                let close_entity = cx.entity().downgrade();
-                let on_close = Rc::new(move |_window: &mut Window, cx: &mut App| {
-                    let _ = close_entity.update(cx, |view, cx| view.close_help_modal(cx));
-                });
-                match modal {
-                    HelpModal::About => {
-                        let on_open_url =
-                            Rc::new(|url: &'static str, _window: &mut Window, cx: &mut App| {
-                                cx.open_url(url);
-                            });
-                        el.child(render_about_modal(self.theme, on_close, on_open_url))
-                    }
-                    HelpModal::Shortcuts => el.child(render_shortcuts_modal(
-                        self.theme,
-                        &self.config.keybindings,
-                        on_close,
-                    )),
+                SettingsKeyOutcome::AssignShortcut { action, keystroke } => {
+                    cx.stop_propagation();
+                    this.assign_shortcut(action, &keystroke, cx);
                 }
-            })
-            .when(self.show_settings, |el| {
-                let callbacks = self.build_settings_callbacks(cx);
-                el.child(render_settings_modal(
-                    &self.settings,
-                    &self.config,
+                SettingsKeyOutcome::ResetShortcut(action) => {
+                    cx.stop_propagation();
+                    this.reset_shortcut(action, cx);
+                }
+            }
+        }))
+        .on_action(cx.listener(|this, _: &OpenFile, window, cx| {
+            this.prompt_open_file(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &EditFile, _, cx| {
+            this.edit_current_file(cx);
+        }))
+        .on_action(cx.listener(|this, _: &ReloadFile, window, cx| {
+            this.reload_current_file(window, cx);
+        }))
+        .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
+            this.copy_selection(cx);
+        }))
+        .on_action(cx.listener(|this, _: &ToggleCodeWrap, _, cx| {
+            this.toggle_code_wrap(cx);
+        }))
+        .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
+            this.toggle_theme(cx);
+        }))
+        .on_action(cx.listener(|this, _: &ToggleSettings, _, cx| {
+            this.toggle_settings(cx);
+        }))
+        .on_action(cx.listener(|this, _: &ToggleOutline, _, cx| {
+            this.toggle_outline(cx);
+        }))
+        .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
+            this.zoom_in(cx);
+        }))
+        .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
+            this.zoom_out(cx);
+        }))
+        .on_action(cx.listener(|this, _: &ResetZoom, _, cx| {
+            this.reset_zoom(cx);
+        }))
+        .on_action(cx.listener(|this, _: &ScrollToTop, _, cx| {
+            this.scroll_to_top(cx);
+        }))
+        .on_action(cx.listener(|this, _: &ScrollToBottom, _, cx| {
+            this.scroll_to_bottom(cx);
+        }))
+        .on_action(cx.listener(|this, _: &PageDown, _, cx| {
+            this.scroll_by_page(1.0, cx);
+        }))
+        .on_action(cx.listener(|this, _: &PageUp, _, cx| {
+            this.scroll_by_page(-1.0, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ScrollLineDown, _, cx| {
+            this.scroll_by_px(72.0, cx);
+        }))
+        .on_action(cx.listener(|this, _: &ScrollLineUp, _, cx| {
+            this.scroll_by_px(-72.0, cx);
+        }))
+        .on_action(cx.listener(|this, _: &CloseDrawer, _, cx| {
+            this.close_drawers(cx);
+        }))
+        .child(self.render_titlebar(window, cx))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .flex()
+                .when(self.show_outline && !self.outline.is_empty(), |el| {
+                    el.child(self.render_outline_sidebar(cx))
+                })
+                .child(self.render_document_canvas(cx)),
+        )
+        .child(self.render_status_bar(window, cx))
+        .when_some(self.open_menu, |el, menu| {
+            el.child(self.render_menu_dropdown(menu, window, cx))
+        })
+        .when_some(self.context_menu, |el, pos| {
+            el.child(self.render_context_menu(pos, window, cx))
+        })
+        .when(self.show_font_popover, |el| {
+            el.child(self.render_font_popover(cx))
+        })
+        .when_some(self.active_help_modal, |el, modal| {
+            let close_entity = cx.entity().downgrade();
+            let on_close = Rc::new(move |_window: &mut Window, cx: &mut App| {
+                let _ = close_entity.update(cx, |view, cx| view.close_help_modal(cx));
+            });
+            match modal {
+                HelpModal::About => {
+                    let on_open_url =
+                        Rc::new(|url: &'static str, _window: &mut Window, cx: &mut App| {
+                            cx.open_url(url);
+                        });
+                    el.child(render_about_modal(self.theme, on_close, on_open_url))
+                }
+                HelpModal::Shortcuts => el.child(render_shortcuts_modal(
                     self.theme,
-                    callbacks,
-                ))
-            })
+                    &self.config.keybindings,
+                    on_close,
+                )),
+            }
+        })
+        .when(self.show_settings, |el| {
+            let callbacks = self.build_settings_callbacks(cx);
+            el.child(render_settings_modal(
+                &self.settings,
+                &self.config,
+                self.theme,
+                callbacks,
+            ))
+        });
+
+        client_side_decorations(root, hsla_from_rgb(chrome.border), window)
     }
 }
 
@@ -3773,5 +4067,87 @@ mod tests {
         assert_eq!(format_byte_size(512), "512 B");
         assert_eq!(format_byte_size(1536), "1.5 KB");
         assert_eq!(format_byte_size(6 * 1024 * 1024 + 1024 * 100), "6.1 MB");
+    }
+
+    #[test]
+    fn client_corner_radii_respects_server_and_tiling_edges() {
+        assert_eq!(
+            client_corner_radii(Decorations::Server),
+            Corners::default()
+        );
+
+        let floating = client_corner_radii(Decorations::Client {
+            tiling: Tiling::default(),
+        });
+        assert_eq!(floating.top_left, CLIENT_SIDE_DECORATION_ROUNDING);
+        assert_eq!(floating.top_right, CLIENT_SIDE_DECORATION_ROUNDING);
+        assert_eq!(floating.bottom_left, CLIENT_SIDE_DECORATION_ROUNDING);
+        assert_eq!(floating.bottom_right, CLIENT_SIDE_DECORATION_ROUNDING);
+
+        let inner = inner_corner_radii(floating);
+        assert_eq!(
+            inner.top_left,
+            CLIENT_SIDE_DECORATION_ROUNDING - CLIENT_SIDE_DECORATION_BORDER
+        );
+
+        // Half-snapped to left edge keeps only the right-side corners rounded when top/bottom untiled.
+        let left_tiled = client_corner_radii(Decorations::Client {
+            tiling: Tiling {
+                left: true,
+                ..Tiling::default()
+            },
+        });
+        assert_eq!(left_tiled.top_left, px(0.0));
+        assert_eq!(left_tiled.bottom_left, px(0.0));
+        assert_eq!(left_tiled.top_right, CLIENT_SIDE_DECORATION_ROUNDING);
+        assert_eq!(left_tiled.bottom_right, CLIENT_SIDE_DECORATION_ROUNDING);
+
+        // Maximized/fully tiled has square corners and zero insets.
+        let maximized = Decorations::Client {
+            tiling: Tiling::tiled(),
+        };
+        assert_eq!(client_corner_radii(maximized), Corners::default());
+        assert_eq!(client_content_insets(maximized), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn resize_edge_matches_edges_corners_and_skips_tiled_sides() {
+        let win_size = size(px(1000.0), px(700.0));
+        let shadow = CLIENT_SIDE_DECORATION_SHADOW;
+
+        // Floating window: corners take precedence over edges; interior returns None.
+        let floating = Tiling::default();
+        assert_eq!(
+            resize_edge(point(px(3.0), px(3.0)), shadow, win_size, floating),
+            Some(ResizeEdge::TopLeft)
+        );
+        assert_eq!(
+            resize_edge(point(px(996.0), px(696.0)), shadow, win_size, floating),
+            Some(ResizeEdge::BottomRight)
+        );
+        assert_eq!(
+            resize_edge(point(px(500.0), px(4.0)), shadow, win_size, floating),
+            Some(ResizeEdge::Top)
+        );
+        assert_eq!(
+            resize_edge(point(px(500.0), px(350.0)), shadow, win_size, floating),
+            None
+        );
+
+        // Left-snapped window: tiled edges ignore resize, untiled right edge remains resizable.
+        let left_snapped = Tiling {
+            top: true,
+            bottom: true,
+            left: true,
+            right: false,
+        };
+        assert_eq!(
+            resize_edge(point(px(3.0), px(350.0)), shadow, win_size, left_snapped),
+            None
+        );
+        assert_eq!(
+            resize_edge(point(px(995.0), px(350.0)), shadow, win_size, left_snapped),
+            Some(ResizeEdge::Right)
+        );
     }
 }
