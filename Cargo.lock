@@ -2899,7 +2899,7 @@ dependencies = [
 
 [[package]]
 name = "mdview"
-version = "0.4.0"
+version = "0.4.2"
 dependencies = [
  "gpui",
  "gpui_platform",

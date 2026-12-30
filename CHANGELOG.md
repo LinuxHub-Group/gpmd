@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.4.2] - 2026-12-30
+
+### Fixed
+- **Linux CSD window border, shadow, rounded corners, and edge resize (`src/app.rs`)**: wrapped the root view with Zed-style client-side decorations (`client_side_decorations`) for `Decorations::Client { tiling }` — adding a 1px theme outer border, drop shadow, 10px floating rounded corners (synced to the titlebar, Close button hover, and status bar), and untiled edge/corner resize handles, with automatic tiling/maximized adaptation, SSD duplicate-control deduplication, and inset-aware popup/context-menu coordinates (#1, #2).
+- **Linux default CJK font rendering (`src/settings.rs`)**: preferred installed CJK-capable sans-serif families with full Regular+Bold weights (`Noto Sans CJK SC`, `Source Han Sans SC`, `Sarasa UI SC`, `IBM Plex Sans SC`, etc.) in `pick_default_ui_font` on Linux and added `Sarasa Mono SC` / `Noto Sans Mono CJK SC` to `pick_default_mono_font`, preventing `.SystemUIFont` from falling back through `DejaVu Sans` to single-weight `WenQuanYi Zen Hei Regular` (#1, #2).
+
+## [0.4.1] - 2026-12-29
+
 ### Fixed
 - **macOS titlebar traffic lights alignment (`src/main.rs`)**: adjusted `traffic_light_position` on macOS from `(12, 12)` to `(12, 9.5)` so the standard window buttons center vertically with the 35pt inner row of the 36pt titlebar (leaving Windows and Linux untouched).
 - **macOS Dock reopen after closing last window (`src/main.rs`)**: registered `Application::on_reopen` so clicking the Dock icon when all windows are closed opens a new viewer window and activates the app.
@@ -102,8 +110,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Heading Outline sidebar, `#anchor` jumps, relative `.md` links, drag-and-drop file loading, local image rendering with `[alt]` fallback, and TOML config persistence.
 - Cross-platform release builds for Windows, macOS, and Linux.
 
-[Unreleased]: https://github.com/Xakura/mdview/compare/v0.4.0...HEAD
-[0.4.0]: https://github.com/Xakura/mdview/compare/v0.3.1...v0.4.0
+[Unreleased]: https://github.com/LinuxHub-Group/gpmd/compare/v0.4.2...HEAD
+[0.4.2]: https://github.com/LinuxHub-Group/gpmd/compare/v0.4.1...v0.4.2
+[0.4.1]: https://github.com/LinuxHub-Group/gpmd/compare/v0.4.0...v0.4.1
+[0.4.0]: https://github.com/LinuxHub-Group/gpmd/compare/v0.3.1...v0.4.0
 [0.3.1]: https://github.com/Xakura/mdview/compare/v0.3.0...v0.3.1
 [0.3.0]: https://github.com/Xakura/mdview/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/Xakura/mdview/compare/v0.1.0...v0.2.0
