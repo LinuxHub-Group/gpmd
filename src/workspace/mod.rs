@@ -111,6 +111,8 @@ struct Tab {
     dirty: bool,
     conflict: bool,
     recovered: bool,
+    // Tab-local only: navigation can rediscover a draft, but reopening should remind again.
+    draft_notice_dismissed: bool,
     pending: Vec<Attachment>,
     images: Rc<HashMap<String, Arc<gpui::Image>>>,
     gate: Arc<DraftGate>,
@@ -139,6 +141,7 @@ impl Tab {
             dirty: false,
             conflict: false,
             recovered: false,
+            draft_notice_dismissed: false,
             pending: Vec::new(),
             images: Rc::default(),
             gate: Arc::default(),
@@ -155,6 +158,13 @@ impl Tab {
 
     fn retained_bytes(&self) -> usize {
         self.base.as_ref().map_or(0, |base| base.text.len())
+    }
+
+    fn show_draft_notice(&self) -> bool {
+        self.recovered
+            && !self.draft_notice_dismissed
+            && !self.conflict
+            && self.backup_error.is_none()
     }
 
     fn read_only(&self) -> Option<&str> {
@@ -214,7 +224,7 @@ impl Workspace {
             || tab.mode != View::Preview
             || tab.dirty
             || tab.conflict
-            || tab.recovered
+            || tab.show_draft_notice()
             || tab.backup_error.is_some()
             || !self.history.back.is_empty()
             || !self.history.forward.is_empty()
@@ -758,6 +768,28 @@ mod tests {
         for path in [r"\\?\C:\库\note.md", r"\\?\UNC\server\share\note.md"] {
             assert_eq!(note_path(PathBuf::from(path)), Path::new(path));
         }
+    }
+
+    #[test]
+    fn dismissing_a_draft_notice_only_affects_the_open_tab() {
+        let path = Path::new("note.md");
+        let open = || {
+            let mut tab = Tab::new(path.into(), Snapshot::from_bytes(path, b"hi".to_vec()));
+            tab.recovered = true;
+            tab
+        };
+        let mut workspace = Workspace::default();
+        workspace.tabs.push(open());
+        assert!(workspace.reader_title(Some(path)).is_none());
+        workspace.tabs[0].draft_notice_dismissed = true;
+        assert!(workspace.tabs[0].recovered);
+        assert!(workspace.reader_title(Some(path)).is_some());
+        workspace.tabs[0].conflict = true;
+        assert!(workspace.reader_title(Some(path)).is_none());
+        let mut reopened = open();
+        assert!(reopened.show_draft_notice());
+        reopened.backup_error = Some("Disk full".into());
+        assert!(!reopened.show_draft_notice());
     }
 
     #[test]

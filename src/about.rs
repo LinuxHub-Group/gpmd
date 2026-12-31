@@ -89,6 +89,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::Back),
                 action(KeyAction::Forward),
                 action(KeyAction::Recovery),
+                ShortcutRow {
+                    label: "Dismiss hides the reminder. The draft stays in Recovery.",
+                    keys: Vec::new(),
+                },
                 action(KeyAction::EditFile),
                 action(KeyAction::ReloadFile),
             ],

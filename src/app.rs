@@ -235,7 +235,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 - **Read · Split · Source**: a single standalone note opens without a tab bar. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Unsaved notes show **M** in the sidebar and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note.
 - **Find connections**: click the magnifier beside **+** on the root folder to search names. Use its menu for Text, Tags or Backlinks. An empty Name or Text field keeps the folder tree visible. In **Text**, turn off **Aa** to ignore case. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with **View → Back / Forward** or `Alt+Left` and `Alt+Right`.
 - **Collect material**: paste text into a writable `.md` note. Open its folder as a library to paste screenshots or drop local images. Only referenced images go into `assets/` on save. Use the bottom-left table button in Split or Source for copied TSV cells.
-- **Recovery**: **File → Recovery** opens local drafts, revisions and Trash. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
+- **Recovery**: **File → Recovery** opens local drafts, revisions and Trash. **Dismiss** hides the earlier-draft reminder for this tab without deleting anything. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
 
 [Keyboard Shortcuts](#keyboard-shortcuts) · [Syntax Highlighting](#syntax-highlighting) · [Tables & Lists](#tables--lists)
 

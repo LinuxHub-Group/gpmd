@@ -332,7 +332,7 @@ impl MdViewApp {
         // Global errors may concern a different tab (e.g. a background save).
         // Never place actions targeting the current note next to that message.
         let conflict = self.error_banner.is_none() && tab.is_some_and(|t| t.conflict);
-        let recovered = self.error_banner.is_none() && tab.is_some_and(|t| t.recovered);
+        let recovered = self.error_banner.is_none() && tab.is_some_and(Tab::show_draft_notice);
         let info = self
             .error_banner
             .as_deref()
@@ -352,6 +352,11 @@ impl MdViewApp {
         let action = |id: &'static str, text: &'static str| {
             div()
                 .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(text)
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(|s| s.underline())
                 .flex_none()
                 .text_size(px(12.5))
                 .cursor_pointer()
@@ -391,6 +396,19 @@ impl MdViewApp {
                     action("recover-draft", "Open recovery").on_click(
                         cx.listener(|this, _, window, cx| this.show_recovery(window, cx)),
                     ),
+                )
+                .child(
+                    action("dismiss-draft-notice", "Dismiss")
+                        .tooltip(tip(
+                            self.theme,
+                            "Hide this reminder without deleting the draft",
+                        ))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if let Some(tab) = this.tab_mut() {
+                                tab.draft_notice_dismissed = true;
+                                cx.notify();
+                            }
+                        })),
                 )
             })
             .when(self.error_banner.is_some(), |el| {
