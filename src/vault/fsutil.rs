@@ -314,7 +314,9 @@ fn open_checked(path: &Path, writable: bool, opts: &mut OpenOptions) -> Result<F
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(crate::file_flags::REGULAR | libc::O_NOFOLLOW_ANY);
+        // Darwin rejects O_NOFOLLOW_ANY | O_NOFOLLOW with EINVAL. ANY
+        // already covers the leaf as well as every ancestor in the path.
+        opts.custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW_ANY);
     }
     #[cfg(windows)]
     {
