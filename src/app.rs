@@ -233,7 +233,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 ## Working with notes
 
 - **Read · Split · Source**: a single standalone note opens without a tab bar. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Unsaved notes show **M** in the sidebar and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note.
-- **Find connections**: click the magnifier beside **+** on the root folder to search names. Use its menu for Text, Tags or Backlinks. An empty Name or Text field keeps the folder tree visible. In **Text**, turn off **Aa** to ignore case. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with **View → Back / Forward** or `Alt+Left` and `Alt+Right`.
+- **Find connections**: click the magnifier beside **+** on the root folder to search file names and paths. Choose **View → Find in Files** to search the saved text of Markdown notes across the folder. The inline menu also offers Tags and Backlinks. An empty Name or Text field keeps the folder tree visible. In **Text**, turn off **Aa** to ignore case. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with **View → Back / Forward** or `Alt+Left` and `Alt+Right`.
 - **Collect material**: paste text into a writable `.md` note. Open its folder as a library to paste screenshots or drop local images. Only referenced images go into `assets/` on save. Use the bottom-left table button in Split or Source for copied TSV cells.
 - **Recovery**: **File → Recovery** opens local drafts, revisions and Trash. **Dismiss** hides the earlier-draft reminder for this tab without deleting anything. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
 
@@ -297,13 +297,13 @@ Inline styles support **bold**, *italic*, ~~strikethrough~~, `inline_code()`, an
 | Open Markdown file | `Ctrl+O` | `Cmd+O` |
 | New note / folder | `Ctrl+N` / `Ctrl+Shift+N` | `Cmd+N` / `Cmd+Shift+N` |
 | Save / Close tab | `Ctrl+S` / `Ctrl+W` | `Cmd+S` / `Cmd+W` |
-| Search library | `Ctrl+Shift+F` | `Cmd+Shift+F` |
 | Back / Forward | `Alt+Left` / `Alt+Right` | `Alt+Left` / `Alt+Right` |
 | Cycle reading views | `Ctrl+Shift+M` | `Cmd+Shift+M` |
 | Recovery | `Ctrl+Shift+H` | `Cmd+Shift+H` |
 | Edit in external editor | `Ctrl+E` | `Cmd+E` |
 | Reload current file | `Ctrl+R` | `Cmd+R` |
 | Find in document | `Ctrl+F` | `Cmd+F` |
+| Find in files | `Ctrl+Shift+F` | `Cmd+Shift+F` |
 | Next / previous match in Find | `Enter` / `Shift+Enter` | `Enter` / `Shift+Enter` |
 | Copy selected text | `Ctrl+C` | `Cmd+C` |
 | Toggle code line wrap | `Alt+Z` | `Alt+Z` |
@@ -2431,7 +2431,7 @@ impl MdViewApp {
                     reader.is_none() && !self.show_sidebar && !self.home_visible(),
                     |el| {
                         el.child(
-                            action("global-search", Icon::Search, "Search library").on_click(
+                            action("global-search", Icon::Search, "Find in Files").on_click(
                                 cx.listener(|this, _, window, cx| this.search_library(window, cx)),
                             ),
                         )
@@ -2620,16 +2620,6 @@ impl MdViewApp {
                     ))
                     .child(menu_separator(self.theme))
                     .child(menu_item(
-                        "file-search-notes",
-                        "Search Library…",
-                        Some(kb.display(KeyAction::SearchLibrary)),
-                        false,
-                        true,
-                        self.theme,
-                        cx.listener(|this, _, window, cx| this.search_library(window, cx)),
-                    ))
-                    .child(menu_separator(self.theme))
-                    .child(menu_item(
                         "file-save-note",
                         "Save",
                         Some(kb.display(KeyAction::SaveNote)),
@@ -2703,6 +2693,15 @@ impl MdViewApp {
                         is_md,
                         self.theme,
                         cx.listener(|this, _, window, cx| this.find_in_note(window, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-view-find-in-files",
+                        "Find in Files…",
+                        Some(kb.display(KeyAction::SearchLibrary)),
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, window, cx| this.search_library(window, cx)),
                     ))
                     .children(
                         [

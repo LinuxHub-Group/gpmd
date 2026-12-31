@@ -76,7 +76,7 @@ mdview --version
 ### Working with a library
 
 1. Open the folder containing your notes. Use **File → New Note** or the `…` menu on a subfolder. Enter a title such as `Hardware V1.2`; `.md` is appended if needed. A new note starts as an empty file in Split view. Renaming does **not** rewrite incoming links. Closing a folder leaves the open tabs available.
-2. Click the magnifier just left of **+** on the root folder for **Name** or use `Ctrl+Shift+F` / `Cmd+Shift+F` for **Text**. The search field opens below the folder row. Click the magnifier again to hide it. Switch to Tags or Backlinks from the inline menu. Empty Name and Text fields leave the tree in place. Name matches relative paths without reading contents and includes ordinary non-note and dot files in Show All. Recursive scans skip hidden folders and system/dependency directories. Text, Tags and Backlinks use visible saved notes only, not drafts or attachments. **Aa** (Match case) is on by default. Turn it off to compare Unicode lowercase characters (up to 4,096 UTF-8 query bytes; no normalization or locale-specific folding). Enter opens the first match; Esc in the field returns to the tree. Results stop at 200; excess matches and skipped entries are indicated. Content scans skip notes over 4 MiB. These scans do not build a persistent content index.
+2. Click the magnifier just left of **+** on the root folder for **Name**. Choose **View → Find in Files…** (`Ctrl+Shift+F` / `Cmd+Shift+F`) for **Text** across saved Markdown notes in the folder. The search field opens below the folder row. Click the magnifier again to hide it. Switch to Tags or Backlinks from the inline menu. Empty Name and Text fields leave the tree in place. Name matches relative paths without reading contents and includes ordinary non-note and dot files in Show All. Recursive scans skip hidden folders and system/dependency directories. Text, Tags and Backlinks use visible saved notes only, not drafts or attachments. **Aa** (Match case) is on by default. Turn it off to compare Unicode lowercase characters (up to 4,096 UTF-8 query bytes; no normalization or locale-specific folding). Enter opens the first match; Esc in the field returns to the tree. Results stop at 200; excess matches and skipped entries are indicated. Content scans skip notes over 4 MiB. These scans do not build a persistent content index.
 3. In Split or Source, the bottom-left controls attach images, paste a table and wrap source lines. Normal paste preserves text as provided by GPUI. Use the table button for rectangular tab-separated data (first row becomes headers). Paste a clipboard image, use the image button or drop a PNG, JPEG, GIF or WebP while editing a note inside the open library. Only referenced images are published to the sibling `assets/` folder on explicit save. Up to 32 staged images / 16 MiB per note. No automatic remote downloads, HTML conversion or orphan deletion.
 4. Click a note's **M** to save just that note without switching tabs. **File → Save** and `Ctrl+S` / `Cmd+S` save the active note, even in Read view. If an external edit conflicts, inspect **View disk**, **Save copy** or explicitly discard changes and reload. Saving a copy leaves the original draft available for comparison. **Dismiss** hides the earlier-draft reminder until you close and reopen the tab. It does not delete the draft. **File → Recovery** restores a **new** file; it does not rewind an existing note.
 
@@ -100,7 +100,6 @@ Core shortcuts listed below can be customized interactively in **Options → Set
 | New folder | `Ctrl+Shift+N` | `Cmd+Shift+N` | Yes |
 | Save note | `Ctrl+S` | `Cmd+S` | Yes |
 | Close tab | `Ctrl+W` | `Cmd+W` | Yes |
-| Search library | `Ctrl+Shift+F` | `Cmd+Shift+F` | Yes |
 | Back / Forward | `Alt+Left` / `Alt+Right` | `Alt+Left` / `Alt+Right` | Yes |
 | Cycle Read / Split / Source | `Ctrl+Shift+M` | `Cmd+Shift+M` | Yes |
 | Recovery | `Ctrl+Shift+H` | `Cmd+Shift+H` | Yes |
@@ -109,6 +108,7 @@ Core shortcuts listed below can be customized interactively in **Options → Set
 | Edit in external editor | `Ctrl+E` | `Cmd+E` | Yes |
 | Reload current file | `Ctrl+R` | `Cmd+R` | Yes |
 | Find in document | `Ctrl+F` | `Cmd+F` | Yes |
+| Find in files | `Ctrl+Shift+F` | `Cmd+Shift+F` | Yes |
 | Next / previous match in Find | `Enter` / `Shift+Enter` | `Enter` / `Shift+Enter` | No |
 | Copy selected text | `Ctrl+C` | `Cmd+C` | No |
 | Toggle code line wrap | `Alt+Z` | `Alt+Z` | Yes |

@@ -20,6 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explicit version-checked saves, local draft backups with staged images, revision history, conflict actions, close prompts and non-destructive recovery of copies. See README for plaintext storage and limits.
 
 ### Changed
+- Moved **File → Search Library** to **View → Find in Files** beside **Find in Document**. The folder magnifier starts a name search. The document shortcut no longer starts a folder-wide search on Home. Existing shortcut bindings are preserved.
 - Show All Files is now the default, including hidden entries. `sidebar_show_all_files` supersedes `show_all_files`; reselect Markdown Only once after upgrading if preferred. Name search includes regular non-note files in Show All, without reading them.
 - Removed the Files/Outline header. The magnifier beside **+** on the root folder toggles an inline search field, freeing a row when idle. Use the heading picker or View menu for chapters and the View menu or shortcuts for Back/Forward. Split displays the preview first. The document bar no longer shifts to make room for Save.
 - Workspace settings, shelf and recovery now use a separate `mdview-workspace` directory. `--legacy-profile` opts into the original `mdview` directory without migrating files.

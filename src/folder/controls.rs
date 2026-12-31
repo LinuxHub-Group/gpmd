@@ -687,7 +687,7 @@ impl MdViewApp {
                     if searching {
                         "Close search"
                     } else {
-                        "Search folder"
+                        "Find by file name or path"
                     },
                 )
                 .when(searching, |el| el.bg(hsla_from_rgb(chrome.active_bg)))

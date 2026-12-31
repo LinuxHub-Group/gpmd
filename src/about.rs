@@ -81,11 +81,6 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     keys: Vec::new(),
                 },
                 action(KeyAction::CloseNote),
-                action(KeyAction::SearchLibrary),
-                ShortcutRow {
-                    label: "Search beside + on the root folder. Choose Name, Text, Tags or Backlinks.",
-                    keys: Vec::new(),
-                },
                 action(KeyAction::Back),
                 action(KeyAction::Forward),
                 action(KeyAction::Recovery),
@@ -168,6 +163,11 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             title: "FIND & SELECTION",
             rows: vec![
                 action(KeyAction::Find),
+                action(KeyAction::SearchLibrary),
+                ShortcutRow {
+                    label: "Find in Files searches saved Markdown text. The folder magnifier searches names.",
+                    keys: Vec::new(),
+                },
                 ShortcutRow {
                     label: "Next / previous match in Find",
                     keys: vec!["Enter".into(), "Shift+Enter".into()],
