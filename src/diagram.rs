@@ -133,11 +133,26 @@ impl RichRenderCache {
         }
     }
 
-    /// Clears every entry and resets memory accounting (called on document switch/reload).
+    /// Clears every entry and resets memory accounting (called on document switch).
     pub fn clear(&mut self) {
         self.entries.clear();
         self.lru.clear();
         self.total_bytes = 0;
+    }
+
+    /// Drops in-flight `Pending` entries while keeping already-rasterized content-hashed
+    /// `Ready` / `Error` entries intact (called on same-document live reload so unchanged
+    /// math and Mermaid diagrams do not flicker or re-rasterize on every save).
+    pub fn clear_pending(&mut self) {
+        self.entries.retain(|_, entry| {
+            if matches!(entry, RichRenderEntry::Pending) {
+                self.total_bytes = self.total_bytes.saturating_sub(entry.byte_cost());
+                false
+            } else {
+                true
+            }
+        });
+        self.lru.retain(|k| self.entries.contains_key(k));
     }
 
     /// Looks up `key`, promoting it to most-recently-used on hit.
@@ -779,6 +794,15 @@ mod tests {
         cache.insert_ready(k4.clone(), Arc::clone(&dummy_img), 10.0, 10.0, 10.0, 3500);
         assert!(cache.total_bytes() <= 4096);
         assert!(cache.get(&k4).is_some());
+
+        // `clear_pending` drops only in-flight Pending entries and preserves Ready images.
+        let k5 = RichRenderKey::new(RichKind::Math, "pending", ThemeMode::Dark, 15.0);
+        assert!(cache.mark_pending(k5.clone()));
+        let bytes_before = cache.total_bytes();
+        cache.clear_pending();
+        assert!(cache.get(&k5).is_none());
+        assert!(cache.get(&k4).is_some());
+        assert!(cache.total_bytes() < bytes_before);
 
         cache.clear();
         assert_eq!(cache.len(), 0);

@@ -24,7 +24,7 @@ use mdview::markdown::{
 };
 use mdview::theme::{Rgb, Theme, ThemeMode};
 
-use crate::app::MdViewApp;
+use crate::app::{MdViewApp, SearchHighlights};
 use crate::diagram::{RichKind, RichRenderCache, RichRenderEntry, RichRenderKey};
 use crate::icons::{icon_svg, Icon};
 use crate::inline_math::InlineMathFlow;
@@ -42,7 +42,7 @@ const CODE_SCROLL_HANDLE_CAP: usize = 64;
 /// Maximum number of resolved local image paths retained per open document.
 const IMAGE_PATH_CACHE_CAP: usize = 512;
 /// High-bit namespace offset so shared table `ScrollHandle` keys never collide with block indices.
-const TABLE_SCROLL_KEY_BASE: usize = 1usize << (usize::BITS - 2);
+pub(crate) const TABLE_SCROLL_KEY_BASE: usize = 1usize << (usize::BITS - 2);
 
 /// Converts a core [`Rgb`] color into a GPUI [`Hsla`] value.
 #[inline]
@@ -452,6 +452,7 @@ pub struct RenderContext {
     pub highlight_cache: Rc<RefCell<HighlightCache>>,
     pub inline_cache: Rc<RefCell<InlineRenderCache>>,
     pub text_selection: TextSelection,
+    pub(crate) search: Option<SearchHighlights>,
     pub on_selection_change: SelectionChangeHandler,
     pub code_scroll_handles: Rc<RefCell<CodeScrollHandleCache>>,
     pub code_wrap_overrides: Rc<RefCell<HashMap<usize, bool>>>,
@@ -486,9 +487,14 @@ pub fn render_block(
         Block::Table(table) => render_table(block_ix, table, ctx, gpui_cx),
         Block::ThematicBreak => render_thematic_break(ctx),
         Block::Image(image) => render_image(block_ix, &image.alt, &image.url, &image.title, ctx),
-        Block::Math { source } => {
-            render_rich_card(block_ix, RichKind::Math, source, ctx.render_math, ctx, gpui_cx)
-        }
+        Block::Math { source } => render_rich_card(
+            block_ix,
+            RichKind::Math,
+            source,
+            ctx.render_math,
+            ctx,
+            gpui_cx,
+        ),
         Block::Mermaid { source } => render_rich_card(
             block_ix,
             RichKind::Mermaid,
@@ -583,22 +589,21 @@ pub fn render_spans(
         ctx.text_selection.clone(),
         hsla_from_rgb(ctx.theme.chrome.selection_bg),
     )
+    .with_search(ctx.search.clone())
     .on_selection_change_shared(Rc::clone(&ctx.on_selection_change));
 
     if !cached.link_ranges.is_empty() {
         let app_for_link = ctx.app.clone();
         let link_urls = cached.link_urls;
-        selectable = selectable.on_link_click(
-            cached.link_ranges.to_vec(),
-            move |range_ix, window, cx| {
+        selectable =
+            selectable.on_link_click(cached.link_ranges.to_vec(), move |range_ix, window, cx| {
                 if let Some(url) = link_urls.get(range_ix) {
                     let target = url.to_string();
                     let _ = app_for_link.update(cx, |view, cx| {
                         view.handle_link(&target, window, cx);
                     });
                 }
-            },
-        );
+            });
     }
 
     selectable.into_any_element()
@@ -756,6 +761,7 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
             ctx.text_selection.clone(),
             hsla_from_rgb(chrome.selection_bg),
         )
+        .with_search(ctx.search.clone())
         .on_selection_change_shared(Rc::clone(&ctx.on_selection_change))
         .into_any_element()
     };
@@ -1065,6 +1071,13 @@ fn render_list_item(
         .into_any_element()
 }
 
+pub(crate) fn table_column_count(table: &TableBlock) -> usize {
+    table
+        .headers
+        .len()
+        .max(table.rows.iter().map(|r| r.len()).max().unwrap_or(0))
+}
+
 fn render_table(
     block_ix: usize,
     table_data: &TableBlock,
@@ -1077,9 +1090,7 @@ fn render_table(
     let alignments = table_data.alignments.as_ref();
     let rows = table_data.rows.as_ref();
 
-    let col_count = headers
-        .len()
-        .max(rows.iter().map(|r| r.len()).max().unwrap_or(0));
+    let col_count = table_column_count(table_data);
     if col_count == 0 {
         return div().into_any_element();
     }
@@ -1632,6 +1643,7 @@ fn render_rich_source_body(
         ctx.text_selection.clone(),
         hsla_from_rgb(chrome.selection_bg),
     )
+    .with_search(ctx.search.clone())
     .on_selection_change_shared(Rc::clone(&ctx.on_selection_change));
 
     let mut container = div().w_full().min_w_0().flex().flex_col();

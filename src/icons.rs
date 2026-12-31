@@ -13,6 +13,9 @@ use gpui::{px, svg, AssetSource, Hsla, Result, SharedString, Styled, Svg};
 pub enum Icon {
     PanelLeft,
     PanelLeftOpen,
+    Folder,
+    FileText,
+    ArrowUp,
     Edit,
     Sun,
     Moon,
@@ -33,6 +36,9 @@ impl Icon {
     pub const ALL: &'static [Icon] = &[
         Self::PanelLeft,
         Self::PanelLeftOpen,
+        Self::Folder,
+        Self::FileText,
+        Self::ArrowUp,
         Self::Edit,
         Self::Sun,
         Self::Moon,
@@ -54,6 +60,9 @@ impl Icon {
         match self {
             Self::PanelLeft => "icons/panel-left.svg",
             Self::PanelLeftOpen => "icons/panel-left-open.svg",
+            Self::Folder => "icons/folder.svg",
+            Self::FileText => "icons/file-text.svg",
+            Self::ArrowUp => "icons/arrow-up.svg",
             Self::Edit => "icons/edit.svg",
             Self::Sun => "icons/sun.svg",
             Self::Moon => "icons/moon.svg",
@@ -75,6 +84,9 @@ impl Icon {
         match self {
             Self::PanelLeft => include_bytes!("../assets/icons/panel-left.svg"),
             Self::PanelLeftOpen => include_bytes!("../assets/icons/panel-left-open.svg"),
+            Self::Folder => include_bytes!("../assets/icons/folder.svg"),
+            Self::FileText => include_bytes!("../assets/icons/file-text.svg"),
+            Self::ArrowUp => include_bytes!("../assets/icons/arrow-up.svg"),
             Self::Edit => include_bytes!("../assets/icons/edit.svg"),
             Self::Sun => include_bytes!("../assets/icons/sun.svg"),
             Self::Moon => include_bytes!("../assets/icons/moon.svg"),

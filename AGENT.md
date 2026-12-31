@@ -24,7 +24,10 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
   - `src/editor.rs` — lazy `OnceLock` external editor detection and non-blocking launch.
 - **GPUI desktop app**:
   - `src/main.rs` — CLI args, window creation, app lifecycle hooks, and OS file-open dispatch.
-  - `src/app.rs` — `MdViewApp`, titlebar & menus, outline sidebar, status bar, async file loader, `WELCOME_MARKDOWN`.
+  - `src/app.rs` — `MdViewApp`, titlebar & menus, Files/Outline sidebar, status bar, async file loader, `WELCOME_MARKDOWN`.
+  - `src/folder.rs` — async single-level directory scanner and virtualized Files sidebar tab.
+  - `src/search.rs` — background streaming KMP in-document search, `EntityInputHandler` IME input, and match highlighting.
+  - `src/watch.rs` — native parent-directory `notify` watcher with coalesced live reload.
   - `src/render.rs` — virtualized block renderers, bounded caches (`HighlightCache`, `InlineRenderCache`, `ImagePathCache`), and `resolve_local_image_path`.
   - `src/diagram.rs` — lazy `RaTeX` math and `mermaid-rs-renderer` SVG rasterizer + `RichRenderCache`.
   - `src/inline_math.rs` — baseline-aligned inline `$...$` LaTeX flow renderer.
