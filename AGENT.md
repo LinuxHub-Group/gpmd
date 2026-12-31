@@ -27,9 +27,10 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
   - `src/editor.rs` — lazy `OnceLock` external editor detection and non-blocking launch.
 - **GPUI desktop app**:
   - `src/main.rs` — CLI args, window creation, app lifecycle hooks, and OS file-open dispatch.
-  - `src/app.rs` — `MdViewApp`, titlebar & menus, Files/Outline sidebar, status bar, async file loader, `WELCOME_MARKDOWN`.
+  - `src/app.rs` — `MdViewApp`, titlebar & menus, Files sidebar and heading picker, status bar, async file loader, `WELCOME_MARKDOWN`.
   - `src/folder.rs`, `src/folder/` — lazy tree, recursive watch, library search and file menus.
-  - `src/workspace/` — tabs, shelf, navigation, toolbars, dialogs, preview updates, guarded file operations and draft lifecycle. Never auto-evict a dirty tab or publish background edits to an original note.
+  - `src/workspace/` — tabs, shelf, navigation, toolbars, dialogs, preview updates, guarded file operations and draft lifecycle. Never auto-evict a dirty tab. Only explicit saves can publish edits, and must target the selected note's own path and draft gate.
+  - `src/workspace/session.rs` — bounded per-profile last-window metadata, no note contents. Explicit launches win; only load the active tab. Deferred tabs have no base snapshot until activation.
   - `src/note_input.rs`, `src/note_input/` — native source and prompt input, UTF-16 IME, edit buffer and virtual viewport.
   - `src/paste.rs`, `src/paste/` — text, TSV, bounded image staging and publication.
   - `src/search.rs` — background streaming KMP in-document search, `EntityInputHandler` IME input, and host-side reveal handling.

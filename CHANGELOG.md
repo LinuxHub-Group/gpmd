@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Optional last-window restoration on launch without a path. `session-v1.json` stores paths and layout, not text. Background tabs load on demand. Settings → General → Restore Session opts out.
+- Open notes outside the folder now appear above its collapsible tree. Click a modified note's **M** in Files or on a tab to save just that note without switching views.
 - Optional case-insensitive library Text search. The **Aa** (Match case) control is on by default.
 - Experimental workspace CI runs locked tests and Clippy on Linux x86-64 and ARM64, Windows and macOS.
 - Library home with quick actions, pinned paths and recent notes. The built-in showcase is still available under Help → Welcome Guide.
@@ -17,6 +19,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explicit version-checked saves, local draft backups with staged images, revision history, conflict actions, close prompts and non-destructive recovery of copies. See README for plaintext storage and limits.
 
 ### Changed
+- Show All Files is now the default, including hidden entries. `sidebar_show_all_files` supersedes `show_all_files`; reselect Markdown Only once after upgrading if preferred. Name search includes regular non-note files in Show All, without reading them.
+- Replaced the Files/Outline switch with compact inline search. Use the heading picker or View menu for chapters and the View menu or shortcuts for Back/Forward. Split displays the preview first. The document bar no longer shifts to make room for Save.
 - Workspace settings, shelf and recovery now use a separate `mdview-workspace` directory. `--legacy-profile` opts into the original `mdview` directory without migrating files.
 - Combined tabs and views into one document bar. Reading one clean standalone file hides this bar, keeping Split and the external editor in the title bar. Editing tools appear in the status bar only in Split and Source.
 - Rendering and search highlights now request actions through callbacks instead of depending on the workspace window type.
@@ -24,6 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A recursive watcher refreshes library search even for notes inside collapsed folders. A manual refresh remains available for filesystems without reliable notifications.
 
 ### Fixed
+- Keep readable siblings when a directory entry fails. Refresh replaced subtrees and hidden entries, handle watcher overflow, and check ancestor directories before listing.
+- Avoid assuming macOS temporary paths are link-free or that every volume accepts non-UTF-8 names in filesystem tests.
 - Use target-specific Unix no-follow flags, including ARM Linux and Darwin. Preserve Windows verbatim paths, pin directories and allow guarded note replacement without holding a competing write handle.
 - Keep uncertain replacements recoverable and report blocked storage operations without retrying with a destructive overwrite.
 - Correct UTF-16 composition and candidate positioning across wrapping and scrolling. Add explicit Windows CJK fallbacks, prefer usable clipboard images, and ignore empty pastes instead of deleting selected text.
