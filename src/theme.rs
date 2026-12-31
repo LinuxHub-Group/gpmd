@@ -54,7 +54,7 @@ impl Rgb {
     }
 }
 
-/// Active theme appearance mode.
+/// Resolved appearance used by palettes and rendering caches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ThemeMode {
     Light,
@@ -87,6 +87,37 @@ impl ThemeMode {
             "light" => Some(Self::Light),
             "dark" => Some(Self::Dark),
             _ => None,
+        }
+    }
+}
+
+/// Saved preference. Only a resolved [`ThemeMode`] reaches the renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThemePreference {
+    Fixed(ThemeMode),
+    System,
+}
+
+impl ThemePreference {
+    pub const fn resolve(self, system: ThemeMode) -> ThemeMode {
+        match self {
+            Self::Fixed(mode) => mode,
+            Self::System => system,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Fixed(mode) => mode.as_str(),
+            Self::System => "system",
+        }
+    }
+
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.trim().eq_ignore_ascii_case("system") {
+            Some(Self::System)
+        } else {
+            ThemeMode::parse(value).map(Self::Fixed)
         }
     }
 }
@@ -331,6 +362,16 @@ mod tests {
         assert_eq!(ThemeMode::parse("LIGHT"), Some(ThemeMode::Light));
         assert_eq!(ThemeMode::parse(" dark "), Some(ThemeMode::Dark));
         assert_eq!(ThemeMode::parse("sepia"), None);
+    }
+
+    #[test]
+    fn only_system_preference_tracks_appearance_changes() {
+        for system in [ThemeMode::Light, ThemeMode::Dark] {
+            assert_eq!(ThemePreference::System.resolve(system), system);
+            for mode in [ThemeMode::Light, ThemeMode::Dark] {
+                assert_eq!(ThemePreference::Fixed(mode).resolve(system), mode);
+            }
+        }
     }
 
     #[test]

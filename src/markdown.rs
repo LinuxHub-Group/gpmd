@@ -532,6 +532,31 @@ fn freeze_spans(bufs: &mut Vec<SpanBuf>) -> Box<[TextSpan]> {
         .into_boxed_slice()
 }
 
+/// Track whether the paragraph can still be a standalone image gallery. Rescanning
+/// all the accumulated soft breaks at each image makes a long gallery quadratic.
+#[derive(Default)]
+struct ParagraphSpans {
+    bufs: Vec<SpanBuf>,
+    has_text: bool,
+}
+
+impl ParagraphSpans {
+    fn append_target(&mut self, text: &str) -> &mut Vec<SpanBuf> {
+        self.has_text = self.has_text || !text.trim_start().is_empty();
+        &mut self.bufs
+    }
+
+    fn clear(&mut self) {
+        self.has_text = false;
+        self.bufs.clear();
+    }
+
+    fn freeze(&mut self) -> Box<[TextSpan]> {
+        self.has_text = false;
+        freeze_spans(&mut self.bufs)
+    }
+}
+
 struct ActiveImage {
     url: String,
     title: String,
@@ -577,7 +602,7 @@ struct DocBuilder {
     pending_footnote_prefix: Option<String>,
 
     // Inline state
-    current_spans: Vec<SpanBuf>,
+    current_spans: ParagraphSpans,
     pending_images: Vec<ActiveImage>,
     active_image: Option<ActiveImage>,
     strong_depth: u8,
@@ -606,7 +631,7 @@ impl DocBuilder {
             code_lang: None,
             code_buf: String::new(),
             pending_footnote_prefix: None,
-            current_spans: Vec::new(),
+            current_spans: ParagraphSpans::default(),
             pending_images: Vec::new(),
             active_image: None,
             strong_depth: 0,
@@ -655,7 +680,7 @@ impl DocBuilder {
                 if self.active_table.is_some() || self.active_heading.is_some() {
                     self.push_inline_math(trimmed);
                 } else {
-                    if span_bufs_only_whitespace(&self.current_spans) {
+                    if !self.current_spans.has_text {
                         self.current_spans.clear();
                     } else {
                         self.flush_paragraph_like();
@@ -803,7 +828,7 @@ impl DocBuilder {
             TagEnd::Heading(_) => {
                 let level = self.active_heading.take().unwrap_or(1);
                 self.materialize_pending_images_inline();
-                let spans = freeze_spans(&mut self.current_spans);
+                let spans = self.current_spans.freeze();
                 let text = plain_text(&spans);
                 let trimmed = text.trim();
                 if level == 1 && self.title.is_none() && !trimmed.is_empty() {
@@ -855,7 +880,7 @@ impl DocBuilder {
             TagEnd::Item => {
                 self.materialize_pending_images_inline();
                 if let Some(item) = self.item_stack.pop() {
-                    let spans = freeze_spans(&mut self.current_spans);
+                    let spans = self.current_spans.freeze();
                     if !spans.is_empty() || (!item.emitted && item.checked.is_some()) {
                         if !item.emitted {
                             self.blocks.push(Block::ListItem {
@@ -908,7 +933,7 @@ impl DocBuilder {
                         && self.active_table.is_none()
                         && self.item_stack.is_empty()
                         && self.quote_depth == 0
-                        && span_bufs_only_whitespace(&self.current_spans);
+                        && !self.current_spans.has_text;
                     if can_be_standalone_block {
                         self.pending_images.push(img);
                     } else {
@@ -1015,10 +1040,10 @@ impl DocBuilder {
             return;
         }
         self.materialize_pending_images_inline();
-        if self.current_spans.is_empty() {
+        if self.current_spans.bufs.is_empty() {
             return;
         }
-        let spans = freeze_spans(&mut self.current_spans);
+        let spans = self.current_spans.freeze();
         if let Some(item) = self.item_stack.last_mut() {
             if !item.emitted {
                 item.emitted = true;
@@ -1035,7 +1060,7 @@ impl DocBuilder {
     }
 
     fn flush_paragraph_like(&mut self) {
-        if !self.pending_images.is_empty() && span_bufs_only_whitespace(&self.current_spans) {
+        if !self.pending_images.is_empty() && !self.current_spans.has_text {
             self.current_spans.clear();
             for img in self.pending_images.drain(..) {
                 self.blocks.push(Block::Image(Box::new(ImageBlock {
@@ -1048,7 +1073,7 @@ impl DocBuilder {
         }
 
         self.materialize_pending_images_inline();
-        let spans = freeze_spans(&mut self.current_spans);
+        let spans = self.current_spans.freeze();
         if spans.is_empty() {
             return;
         }
@@ -1160,17 +1185,24 @@ impl DocBuilder {
 
     fn handle_html(&mut self, raw: &str) {
         let trimmed = raw.trim();
-        let lower = trimmed.to_ascii_lowercase();
-        if lower == "<br>" || lower == "<br/>" || lower == "<br />" {
+        if trimmed.eq_ignore_ascii_case("<br>")
+            || trimmed.eq_ignore_ascii_case("<br/>")
+            || trimmed.eq_ignore_ascii_case("<br />")
+        {
             self.push_inline_text("\n", false);
-        } else if lower == "<hr>" || lower == "<hr/>" || lower == "<hr />" {
+        } else if trimmed.eq_ignore_ascii_case("<hr>")
+            || trimmed.eq_ignore_ascii_case("<hr/>")
+            || trimmed.eq_ignore_ascii_case("<hr />")
+        {
             self.blocks.push(Block::ThematicBreak);
-        } else if lower.starts_with("<img ") || lower.starts_with("<img\t") {
+        } else if trimmed.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("<img"))
+            && matches!(trimmed.as_bytes().get(4), Some(b' ' | b'\t'))
+        {
             if let Some((url, alt, title)) = parse_html_img_attrs(trimmed) {
                 if self.active_table.is_none()
                     && self.active_heading.is_none()
                     && self.item_stack.is_empty()
-                    && span_bufs_only_whitespace(&self.current_spans)
+                    && !self.current_spans.has_text
                 {
                     self.blocks.push(Block::Image(Box::new(ImageBlock {
                         alt: alt.into_boxed_str(),
@@ -1241,7 +1273,7 @@ impl DocBuilder {
         let target = if let Some(table) = self.active_table.as_mut() {
             &mut table.current_cell
         } else {
-            &mut self.current_spans
+            self.current_spans.append_target(text)
         };
         if !math {
             if let Some(last) = target.last_mut() {
@@ -1272,7 +1304,7 @@ impl DocBuilder {
         let target = if let Some(table) = self.active_table.as_mut() {
             &mut table.current_cell
         } else {
-            &mut self.current_spans
+            self.current_spans.append_target(&span.text)
         };
         if let Some(last) = target.last_mut() {
             if last.same_style(&span) {
@@ -1337,10 +1369,6 @@ fn extract_fence_lang(info: &str) -> Option<String> {
     }
 }
 
-fn span_bufs_only_whitespace(spans: &[SpanBuf]) -> bool {
-    spans.iter().all(|s| s.text.trim().is_empty())
-}
-
 fn slugify_heading(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for ch in text.trim().chars() {
@@ -1362,17 +1390,17 @@ fn slugify_heading(text: &str) -> String {
 }
 
 fn parse_html_img_attrs(tag: &str) -> Option<(String, String, String)> {
-    let src = extract_html_attr(tag, "src")?;
-    let alt = extract_html_attr(tag, "alt").unwrap_or_default();
-    let title = extract_html_attr(tag, "title").unwrap_or_default();
+    // ASCII folding preserves byte offsets into the original, case-sensitive values.
+    let lower = tag.to_ascii_lowercase();
+    let src = extract_html_attr(tag, &lower, "src=")?;
+    let alt = extract_html_attr(tag, &lower, "alt=").unwrap_or_default();
+    let title = extract_html_attr(tag, &lower, "title=").unwrap_or_default();
     Some((src, alt, title))
 }
 
-fn extract_html_attr(tag: &str, name: &str) -> Option<String> {
-    let lower = tag.to_ascii_lowercase();
-    let needle = format!("{name}=");
+fn extract_html_attr(tag: &str, lower: &str, needle: &str) -> Option<String> {
     let mut search_from = 0;
-    while let Some(rel) = lower[search_from..].find(&needle) {
+    while let Some(rel) = lower[search_from..].find(needle) {
         let pos = search_from + rel;
         let preceded_ok = pos == 0
             || tag.as_bytes()[pos - 1].is_ascii_whitespace()
@@ -2208,6 +2236,42 @@ fn main() {
     }
 
     #[test]
+    fn gallery_whitespace_and_inline_images_do_not_leak_across_paragraphs() {
+        let doc = parse(concat!(
+            "# 相册\r\n\r\n",
+            "![東京](a.jpg)\r\n![京都](b.jpg)  \r\n\u{3000}![大阪](c.jpg)\r\n\r\n",
+            "![先](d.jpg) **本文** ![後](e.jpg)\r\n\r\n",
+            "![最後](f.jpg)\r\n",
+        ));
+        assert_eq!(doc.blocks.len(), 6);
+        for (i, alt) in [(1, "東京"), (2, "京都"), (3, "大阪"), (5, "最後")] {
+            assert!(matches!(&doc.blocks[i], Block::Image(img) if img.alt.as_ref() == alt));
+        }
+        let Block::Paragraph { spans } = &doc.blocks[4] else {
+            panic!("expected inline images");
+        };
+        assert!(spans.iter().any(|s| s.link.as_deref() == Some("d.jpg")));
+        assert!(spans.iter().any(|s| s.bold && s.text.as_ref() == "本文"));
+        assert!(spans.iter().any(|s| s.link.as_deref() == Some("e.jpg")));
+    }
+
+    #[test]
+    fn html_tag_matching_preserves_case_and_unicode_in_image_values() {
+        let doc = parse(concat!(
+            "<ImG\tdata-src='ignore' AlT='東京 Photo' SrC=\"Assets/東京.PNG\" TITLE='旅 A'>\n\n",
+            "日本語<Br />English\n\n<HR/>\n",
+        ));
+        let Block::Image(img) = &doc.blocks[0] else {
+            panic!("expected HTML image");
+        };
+        assert_eq!(img.url.as_ref(), "Assets/東京.PNG");
+        assert_eq!(img.alt.as_ref(), "東京 Photo");
+        assert_eq!(img.title.as_ref(), "旅 A");
+        assert!(matches!(&doc.blocks[1], Block::Paragraph { spans } if plain_text(spans) == "日本語\nEnglish"));
+        assert_eq!(doc.blocks[2], Block::ThematicBreak);
+    }
+
+    #[test]
     fn splits_huge_table_into_virtualizable_chunks() {
         let mut md = String::from("| K | V |\n| - | - |\n");
         let total = MAX_TABLE_ROWS_PER_BLOCK * 2 + 17;
@@ -2278,6 +2342,63 @@ fn main() {
         assert_eq!(c2.chunk, ChunkPosition::Last);
         assert_eq!(c2.group_id, c0.group_id);
         assert_eq!(c2.line_count, 15);
+    }
+
+    // cargo test --release --lib benchmark_markdown_parse -- --ignored --nocapture
+    #[test]
+    #[ignore = "manual parser benchmark; timing depends on the host"]
+    fn benchmark_markdown_parse() {
+        use std::hint::black_box;
+
+        fn measure(name: &str, input: &str) {
+            let warmup = parse(black_box(input));
+            let blocks = warmup.blocks.len();
+            drop(warmup);
+            let mut times = [std::time::Duration::ZERO; 9];
+            for elapsed in &mut times {
+                let start = Instant::now();
+                let doc = black_box(parse(black_box(input)));
+                *elapsed = start.elapsed(); // Exclude dropping the document.
+                assert_eq!(doc.blocks.len(), blocks);
+            }
+            times.sort_unstable();
+            println!(
+                "{name}: {} bytes, {blocks} blocks, median of {} parses: {:?}",
+                input.len(), times.len(), times[times.len() / 2]
+            );
+        }
+
+        let section = r#"## 部署指南 / Deployment
+
+Use `mdview` to open **開発メモ**. Consultez [le guide](guide.md) pour la configuration.
+右側のグラフは $y = \sqrt{x^2 + 1}$ を示します。<br>Check the logs before restarting.
+
+- [x] Проверить журнал
+- [ ] 更新本地缓存
+
+| Region | 待機時間 | 状態 |
+| :--- | ---: | --- |
+| 東京 | 12 ms | 正常 |
+| München | 87 ms | *prüfen* |
+
+```sh
+printf '更新完毕\n'
+```
+
+"#;
+        let mut mixed = String::from("\u{feff}---\r\ntitle: 示例\r\n---\r\n# 開発メモ\r\n\r\n");
+        mixed.push_str(&section.replace('\n', "\r\n").repeat(4096));
+        measure("mixed", &mixed);
+        let html = r#"<p align="center">
+<img src="assets/東京.png" alt="東京の街並み" width="720" title="Tokyo at night">
+</p>
+
+"#;
+        measure("html", &html.repeat(8192));
+        for n in [2048, 8192] {
+            let gallery = "![東京の街並み](photos/tokyo.jpg)\n".repeat(n);
+            measure(&format!("gallery-{n}"), &gallery);
+        }
     }
 
     #[test]

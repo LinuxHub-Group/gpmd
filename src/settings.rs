@@ -1,7 +1,7 @@
 //! Centered, Zed-inspired Settings modal for `mdview`.
 //!
 //! Organized into four categories (`Appearance`, `Typography`, `General`, `Shortcuts`) with:
-//! - Live GitHub Dark / Light wireframe theme preview cards
+//! - GitHub Dark, Light, and System theme preview cards
 //! - Reading column width presets (`720px` / `880px` / `1080px` / `1280px`)
 //! - Live typography preview updating immediately with font family, size, and theme
 //! - Searchable Display and Monospace font pickers with virtualized [`uniform_list`] rendering
@@ -20,7 +20,7 @@ use gpui::{
 use mdview::config::{AppConfig, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use mdview::editor::{detected_editors, DetectedEditor};
 use mdview::keybindings::{canonical_from_parts, KeyAction};
-use mdview::theme::{Rgb, Theme, ThemeMode};
+use mdview::theme::{Rgb, Theme, ThemeMode, ThemePreference};
 
 use crate::icons::{icon_svg, Icon};
 
@@ -753,7 +753,7 @@ pub type SettingsCallback<T> = Rc<dyn Fn(T, &mut Window, &mut App)>;
 pub struct SettingsCallbacks {
     pub on_close: SettingsAction,
     pub on_select_tab: SettingsCallback<SettingsTab>,
-    pub on_select_theme: SettingsCallback<ThemeMode>,
+    pub on_select_theme: SettingsCallback<ThemePreference>,
     pub on_set_content_width: SettingsCallback<f32>,
     pub on_set_font_size: SettingsCallback<f32>,
     pub on_zoom_in: SettingsAction,
@@ -935,6 +935,7 @@ pub fn render_settings_modal(
     state: &SettingsState,
     config: &AppConfig,
     theme: Theme,
+    system_mode: ThemeMode,
     callbacks: SettingsCallbacks,
 ) -> AnyElement {
     let chrome = theme.chrome;
@@ -942,7 +943,7 @@ pub fn render_settings_modal(
     let on_close_header = Rc::clone(&callbacks.on_close);
 
     let body_content = match state.active_tab {
-        SettingsTab::Appearance => render_appearance_tab(config, theme, &callbacks),
+        SettingsTab::Appearance => render_appearance_tab(config, theme, system_mode, &callbacks),
         SettingsTab::Typography => render_typography_tab(state, config, theme, &callbacks),
         SettingsTab::General => render_general_tab(state, config, theme, &callbacks),
         SettingsTab::Shortcuts => render_shortcuts_tab(state, config, theme, &callbacks),
@@ -1195,6 +1196,7 @@ fn render_sidebar(
 fn render_appearance_tab(
     config: &AppConfig,
     theme: Theme,
+    system_mode: ThemeMode,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
     tab_scroll_pane("settings-appearance-scroll")
@@ -1214,34 +1216,27 @@ fn render_appearance_tab(
                 .gap(px(10.))
                 .child(setting_label(
                     "Color Theme",
-                    "Switch between GitHub Dark and GitHub Light palettes.",
+                    "Choose a fixed palette or follow your system appearance.",
                     theme,
                 ))
                 .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .gap(px(10.))
-                        .child(render_theme_preview_card(
-                            "settings-theme-card-dark",
-                            "Dark",
-                            "GitHub Dark",
-                            ThemeMode::Dark,
-                            Theme::dark(),
-                            config.theme_mode == ThemeMode::Dark,
-                            theme,
-                            Rc::clone(&callbacks.on_select_theme),
-                        ))
-                        .child(render_theme_preview_card(
-                            "settings-theme-card-light",
-                            "Light",
-                            "GitHub Light",
-                            ThemeMode::Light,
-                            Theme::light(),
-                            config.theme_mode == ThemeMode::Light,
-                            theme,
-                            Rc::clone(&callbacks.on_select_theme),
-                        )),
+                    div().w_full().flex().gap(px(10.)).children(
+                        [
+                            ThemePreference::Fixed(ThemeMode::Dark),
+                            ThemePreference::Fixed(ThemeMode::Light),
+                            ThemePreference::System,
+                        ]
+                        .into_iter()
+                        .map(|preference| {
+                            render_theme_preview_card(
+                                preference,
+                                Theme::for_mode(preference.resolve(system_mode)),
+                                config.theme_mode == preference,
+                                theme,
+                                Rc::clone(&callbacks.on_select_theme),
+                            )
+                        }),
+                    ),
                 ),
         ))
         .child(section_group(
@@ -1259,17 +1254,22 @@ fn render_appearance_tab(
         .into_any_element()
 }
 
-#[allow(clippy::too_many_arguments)]
 fn render_theme_preview_card(
-    id: &'static str,
-    title: &'static str,
-    subtitle: &'static str,
-    mode: ThemeMode,
+    preference: ThemePreference,
     preview: Theme,
     selected: bool,
     host_theme: Theme,
-    on_select: SettingsCallback<ThemeMode>,
+    on_select: SettingsCallback<ThemePreference>,
 ) -> AnyElement {
+    let (id, title, subtitle) = match preference {
+        ThemePreference::Fixed(ThemeMode::Dark) => {
+            ("settings-theme-card-dark", "Dark", "GitHub Dark")
+        }
+        ThemePreference::Fixed(ThemeMode::Light) => {
+            ("settings-theme-card-light", "Light", "GitHub Light")
+        }
+        ThemePreference::System => ("settings-theme-card-system", "System", "Automatic"),
+    };
     let chrome = host_theme.chrome;
     let p_chrome = preview.chrome;
     let p_md = preview.markdown;
@@ -1355,7 +1355,7 @@ fn render_theme_preview_card(
         .flex_1()
         .min_w_0()
         .h(px(56.))
-        .px(px(11.))
+        .px(px(8.))
         .rounded(px(7.))
         .border_1()
         .border_color(hsla_rgb(if selected {
@@ -1372,7 +1372,7 @@ fn render_theme_preview_card(
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(10.))
+        .gap(px(6.))
         .hover(move |s| {
             s.border_color(if selected {
                 hsla_rgb(chrome.accent)
@@ -1385,14 +1385,14 @@ fn render_theme_preview_card(
                 chrome.hover_bg
             }))
         })
-        .on_click(move |_, window, cx| on_select(mode, window, cx))
+        .on_click(move |_, window, cx| on_select(preference, window, cx))
         .child(
             div()
                 .flex_1()
                 .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(10.))
+                .gap(px(7.))
                 .child(swatch)
                 .child(
                     div()
@@ -1402,6 +1402,9 @@ fn render_theme_preview_card(
                         .gap(px(1.))
                         .child(
                             div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_size(px(12.5))
                                 .font_weight(if selected {
                                     FontWeight::SEMIBOLD
@@ -1413,6 +1416,9 @@ fn render_theme_preview_card(
                         )
                         .child(
                             div()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
                                 .text_size(px(10.5))
                                 .text_color(hsla_rgb(chrome.text_muted))
                                 .child(subtitle),

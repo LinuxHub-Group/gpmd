@@ -24,7 +24,7 @@ use gpui::{
 use mdview::markdown::{format_inline_math, TextSpan};
 use mdview::theme::Theme;
 
-use crate::app::MdViewApp;
+use crate::app::{MdViewApp, SearchHighlights};
 use crate::diagram::{RichKind, RichRenderEntry, RichRenderKey};
 use crate::render::{hsla_from_rgb, hsla_from_rgba, RenderContext};
 use crate::selectable_text::{word_range_at, SelectionChangeHandler, TextSelection};
@@ -121,6 +121,8 @@ pub struct InlineMathFlow {
     min_line_height: f32,
     selection: TextSelection,
     selection_bg: Hsla,
+    search: Option<SearchHighlights>,
+    search_offsets: Vec<(Range<usize>, Range<usize>)>,
     on_selection_change: SelectionChangeHandler,
     app: WeakEntity<MdViewApp>,
     computed: Rc<RefCell<Option<ComputedFlow>>>,
@@ -142,7 +144,9 @@ impl InlineMathFlow {
         ctx: &RenderContext,
         gpui_cx: &mut App,
     ) -> Self {
+        let mut search_offsets = Vec::new();
         let (tokens, plain_text) = build_flow_tokens(
+            &mut search_offsets,
             block_ix,
             spans,
             font_size,
@@ -168,6 +172,8 @@ impl InlineMathFlow {
             min_line_height,
             selection: ctx.text_selection.clone(),
             selection_bg: hsla_from_rgb(ctx.theme.chrome.selection_bg),
+            search: ctx.search.clone(),
+            search_offsets,
             on_selection_change: Rc::clone(&ctx.on_selection_change),
             app: ctx.app.clone(),
             computed: Rc::new(RefCell::new(None)),
@@ -352,6 +358,26 @@ impl Element for InlineMathFlow {
             let oy = f32::from(bounds.origin.y);
 
             // 1. Paint selection highlight quads behind text and math formulas.
+            if let Some(search) = &self.search {
+                for (range, active) in search.ranges(self.text_id) {
+                    let mapped = map_search_range(range, &self.search_offsets);
+                    let first = flow
+                        .lines
+                        .partition_point(|line| line.byte_end <= mapped.start);
+                    for line in flow.lines[first..]
+                        .iter()
+                        .take_while(|line| line.byte_start < mapped.end)
+                    {
+                        if let Some((left, right)) = line_selection_x_span(line, &mapped) {
+                            let rect = Bounds::new(
+                                point(px(ox + left), px(oy + line.top_y)),
+                                size(px(right - left), px(line.height)),
+                            );
+                            search.paint(rect, active, window, cx);
+                        }
+                    }
+                }
+            }
             if let Some(sel) = self.selection.selection_for(self.text_id) {
                 for line in &flow.lines {
                     if let Some((start_x, end_x)) = line_selection_x_span(line, &sel) {
@@ -627,7 +653,36 @@ fn math_item_range_at(
     None
 }
 
+#[test]
+fn search_offsets_preserve_prose_after_rendered_formulas() {
+    let offsets = [(3..6, 3..10), (9..12, 13..22)];
+    assert_eq!(map_search_range(0..3, &offsets), 0..3);
+    assert_eq!(map_search_range(4..5, &offsets), 3..10);
+    assert_eq!(map_search_range(6..9, &offsets), 10..13);
+    assert_eq!(map_search_range(8..14, &offsets), 12..24);
+}
+
+fn map_search_range(range: Range<usize>, offsets: &[(Range<usize>, Range<usize>)]) -> Range<usize> {
+    let map = |index, end| {
+        let count = offsets.partition_point(|(src, _)| src.start < index);
+        if count == 0 {
+            return index;
+        }
+        let (src, dst) = &offsets[count - 1];
+        if index >= src.end {
+            dst.end + (index - src.end)
+        } else if end {
+            dst.end
+        } else {
+            dst.start
+        }
+    };
+    map(range.start, false)..map(range.end, true)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn build_flow_tokens(
+    search_offsets: &mut Vec<(Range<usize>, Range<usize>)>,
     block_ix: usize,
     spans: &[TextSpan],
     font_size: f32,
@@ -689,6 +744,14 @@ fn build_flow_tokens(
                     plain.push_str(&span.text);
                     plain.push('$');
                     let end = plain.len();
+                    // Search indexes formatted math, but selection copies the original LaTeX.
+                    if ctx.search.is_some() {
+                        let pos = search_offsets
+                            .last()
+                            .map_or(start, |(src, dst)| src.end + (start - dst.end));
+                        search_offsets
+                            .push((pos..pos + format_inline_math(&span.text).len(), start..end));
+                    }
                     tokens.push(FlowToken::MathImage {
                         image,
                         logical_w,

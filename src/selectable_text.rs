@@ -1,6 +1,7 @@
 //! Selectable rich-text GPUI element with mouse drag selection, double/triple-click,
 //! Shift-click extension, clickable link ranges, and zero idle redraws.
 
+use crate::app::SearchHighlights;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -307,6 +308,7 @@ pub struct SelectableText {
     styled: StyledText,
     selection: TextSelection,
     selection_color: Hsla,
+    search: Option<SearchHighlights>,
     link_ranges: Vec<Range<usize>>,
     on_link_click: Option<LinkClickHandler>,
     on_selection_change: Option<SelectionChangeHandler>,
@@ -325,10 +327,16 @@ impl SelectableText {
             styled,
             selection,
             selection_color,
+            search: None,
             link_ranges: Vec::new(),
             on_link_click: None,
             on_selection_change: None,
         }
+    }
+
+    pub(crate) fn with_search(mut self, search: Option<SearchHighlights>) -> Self {
+        self.search = search;
+        self
     }
 
     /// Registers clickable byte ranges (e.g. Markdown links). Clicking a link without
@@ -395,11 +403,11 @@ fn closest_index_for_position(layout: &TextLayout, position: Point<Pixels>) -> u
 /// Paints per-wrapped-line selection highlight rectangles behind text foreground glyphs.
 fn paint_selection_quads(
     layout: &TextLayout,
-    selection: Range<usize>,
-    selection_color: Hsla,
-    window: &mut Window,
+    ranges: impl Iterator<Item = (Range<usize>, bool)>,
+    mut paint: impl FnMut(Bounds<Pixels>, bool),
 ) {
-    if selection.is_empty() {
+    let mut ranges = ranges.peekable();
+    if ranges.peek().is_none() {
         return;
     }
 
@@ -412,16 +420,36 @@ fn paint_selection_quads(
     for line in &line_layouts {
         let line_len = line.len();
         let line_end_ix = line_start_ix + line_len;
+        // Both ranges and wrap breaks are ordered. Scan glyphs once rather than
+        // restarting GPUI's linear x_for_index lookup for every hit in a long line.
+        let mut glyphs = line
+            .unwrapped_layout
+            .runs
+            .iter()
+            .flat_map(|run| &run.glyphs)
+            .peekable();
+        let mut x_for_index = |index: usize| {
+            while glyphs.peek().is_some_and(|g| g.index < index) {
+                glyphs.next();
+            }
+            glyphs
+                .peek()
+                .map_or(line.unwrapped_layout.width, |g| g.position.x)
+        };
+        let wrap_count = line.wrap_boundaries.len();
+        let mut sub_start = 0usize;
+        let mut sub_ix = 0;
+        let mut sub_origin_x = x_for_index(0);
 
-        if selection.end > line_start_ix && selection.start <= line_end_ix {
+        while let Some((selection, active)) = ranges.peek() {
+            if selection.start > line_end_ix {
+                break;
+            }
             let local_sel_start = selection.start.saturating_sub(line_start_ix).min(line_len);
             let local_sel_end = selection.end.saturating_sub(line_start_ix).min(line_len);
             let includes_newline = selection.end > line_end_ix;
 
-            let wrap_count = line.wrap_boundaries.len();
-            let mut sub_start = 0usize;
-
-            for sub_ix in 0..=wrap_count {
+            while sub_ix <= wrap_count {
                 let sub_end = if sub_ix < wrap_count {
                     let wb = line.wrap_boundaries[sub_ix];
                     line.unwrapped_layout
@@ -442,11 +470,8 @@ fn paint_selection_quads(
                     || (is_last_subline && includes_newline && local_sel_start <= sub_end);
 
                 if has_segment {
-                    let sub_origin_x = line.unwrapped_layout.x_for_index(sub_start);
-                    let x0 = (line.unwrapped_layout.x_for_index(seg_start) - sub_origin_x)
-                        .max(Pixels::ZERO);
-                    let mut x1 = (line.unwrapped_layout.x_for_index(seg_end) - sub_origin_x)
-                        .max(x0);
+                    let x0 = (x_for_index(seg_start) - sub_origin_x).max(Pixels::ZERO);
+                    let mut x1 = (x_for_index(seg_end) - sub_origin_x).max(x0);
 
                     if is_last_subline && includes_newline {
                         let newline_sliver = (line_height * 0.35).max(px(6.0));
@@ -456,16 +481,26 @@ fn paint_selection_quads(
                     let width = (x1 - x0).max(Pixels::ZERO);
                     if width > Pixels::ZERO {
                         let y = line_origin.y + line_height * sub_ix as f32;
-                        let rect = Bounds::new(
-                            point(line_origin.x + x0, y),
-                            size(width, line_height),
-                        );
-                        window.paint_quad(fill(rect, selection_color));
+                        let rect =
+                            Bounds::new(point(line_origin.x + x0, y), size(width, line_height));
+                        paint(rect, *active);
                     }
                 }
 
+                if sub_end >= local_sel_end {
+                    break;
+                }
                 sub_start = sub_end;
+                sub_origin_x = x_for_index(sub_start);
+                sub_ix += 1;
             }
+            if selection.end > line_end_ix + 1 {
+                break;
+            }
+            ranges.next();
+        }
+        if ranges.peek().is_none() {
+            break;
         }
 
         line_origin.y += line.size(line_height).height;
@@ -532,8 +567,15 @@ impl Element for SelectableText {
         let _ = layout.paint_background(window, cx);
 
         // 2. Paint per-wrapped-line selection highlights beneath glyphs.
+        if let Some(search) = &self.search {
+            paint_selection_quads(&layout, search.ranges(self.id), |rect, active| {
+                search.paint(rect, active, window, cx);
+            });
+        }
         if let Some(range) = self.selection.selection_for(self.id) {
-            paint_selection_quads(&layout, range, self.selection_color, window);
+            paint_selection_quads(&layout, std::iter::once((range, false)), |rect, _| {
+                window.paint_quad(fill(rect, self.selection_color));
+            });
         }
 
         // 3. Paint foreground glyphs and decorations.
@@ -704,9 +746,8 @@ impl Element for SelectableText {
                             layout.index_for_position(ev.position).ok(),
                         ) {
                             if let Some(up_range_ix) = find_link_range_index(ranges, up_idx) {
-                                let down_matches = down_exact.is_none_or(|down_idx| {
-                                    ranges[up_range_ix].contains(&down_idx)
-                                });
+                                let down_matches = down_exact
+                                    .is_none_or(|down_idx| ranges[up_range_ix].contains(&down_idx));
                                 if down_matches {
                                     handler(up_range_ix, window, cx);
                                 }

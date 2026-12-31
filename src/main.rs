@@ -11,6 +11,7 @@ mod render;
 mod scrollbar;
 mod selectable_text;
 mod settings;
+mod watch;
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -22,9 +23,7 @@ use gpui::{
 };
 use gpui_platform::application;
 
-use mdview::config::AppConfig;
-
-use crate::app::{bind_keys, MdViewApp, Quit};
+use crate::app::{MdViewApp, Quit};
 use crate::icons::Icons;
 
 /// Coordinates macOS `application:openURLs:` events across cold launch (before `run` fires)
@@ -41,7 +40,7 @@ fn parse_cli_arg() -> Option<PathBuf> {
             "-h" | "--help" => {
                 println!(
                     "mdview {} — Lightweight, read-only, Zed-styled Markdown viewer\n\n\
-                     USAGE:\n    mdview [FILE.md]\n\n\
+                     USAGE:\n    mdview [FILE.md | FOLDER]\n\n\
                      OPTIONS:\n    -h, --help       Show this help message\n    -V, --version    Show version",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -195,7 +194,6 @@ fn main() {
         let paths: Vec<PathBuf> = urls
             .iter()
             .filter_map(|url| file_url_to_path(url))
-            .filter(|path| path.is_file())
             .collect();
         if paths.is_empty() {
             return;
@@ -216,8 +214,6 @@ fn main() {
     });
 
     app.run(move |cx: &mut App| {
-        let initial_config = AppConfig::load();
-        bind_keys(cx, &initial_config.keybindings);
         cx.on_action(|_: &Quit, cx| cx.quit());
 
         let mut startup_paths: Vec<PathBuf> = initial_path.into_iter().collect();
