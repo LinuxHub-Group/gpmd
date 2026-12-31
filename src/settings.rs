@@ -764,6 +764,7 @@ pub struct SettingsCallbacks {
     pub on_toggle_code_wrap: SettingsCallback<bool>,
     pub on_toggle_render_math: SettingsCallback<bool>,
     pub on_toggle_render_mermaid: SettingsCallback<bool>,
+    pub on_toggle_show_all_files: SettingsCallback<bool>,
     pub on_open_font_picker: SettingsCallback<Option<FontPickerTarget>>,
     pub on_toggle_mono_show_all: SettingsAction,
     pub on_clear_font_search: SettingsAction,
@@ -2327,11 +2328,13 @@ fn render_general_tab(
     let on_math_off = Rc::clone(&callbacks.on_toggle_render_math);
     let on_mermaid_on = Rc::clone(&callbacks.on_toggle_render_mermaid);
     let on_mermaid_off = Rc::clone(&callbacks.on_toggle_render_mermaid);
+    let on_files_md = Rc::clone(&callbacks.on_toggle_show_all_files);
+    let on_files_all = Rc::clone(&callbacks.on_toggle_show_all_files);
 
     tab_scroll_pane("settings-general-scroll")
         .child(tab_header(
             "General",
-            "Configure your external Markdown editor, math/diagram rendering, and code wrapping.",
+            "Configure your external editor, rendering options, and file browser.",
             theme,
         ))
         .child(section_group(
@@ -2347,6 +2350,33 @@ fn render_general_tab(
                     theme,
                     callbacks,
                 )),
+        ))
+        .child(section_group(
+            "FILE BROWSER",
+            theme,
+            div().w_full().px(px(12.)).py(px(10.)).child(setting_row(
+                setting_label(
+                    "Show All Files",
+                    "Display non-Markdown and hidden files in the Files sidebar.",
+                    theme,
+                ),
+                segmented_group(theme)
+                    .flex_shrink_0()
+                    .child(segment_btn(
+                        "settings-files-md-only",
+                        "Markdown Only",
+                        !config.show_all_files,
+                        theme,
+                        move |window, cx| on_files_md(false, window, cx),
+                    ))
+                    .child(segment_btn(
+                        "settings-files-show-all",
+                        "Show All",
+                        config.show_all_files,
+                        theme,
+                        move |window, cx| on_files_all(true, window, cx),
+                    )),
+            )),
         ))
         .child(section_group(
             "RENDERING",

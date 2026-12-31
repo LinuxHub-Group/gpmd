@@ -484,7 +484,11 @@ impl MdViewApp {
             "end" => q.move_to(q.text.len(), mods.shift),
             "backspace" | "delete" => {
                 if selection.is_empty() {
-                    q.anchor = if ks.key == "delete" { next } else { prev };
+                    q.anchor = if ks.key.eq_ignore_ascii_case("delete") {
+                        next
+                    } else {
+                        prev
+                    };
                 }
                 q.replace(None, "", false, None);
                 self.run_search(true, cx);
@@ -679,7 +683,8 @@ impl MdViewApp {
             && !self.show_font_popover
     }
     pub(super) fn open_search(&mut self, cx: &mut Context<Self>) {
-        if self.show_settings || self.active_help_modal.is_some() {
+        if self.show_settings || self.active_help_modal.is_some() || self.unsupported_file.is_some()
+        {
             return;
         }
         self.dismiss_menus();

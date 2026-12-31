@@ -55,6 +55,8 @@ pub struct AppConfig {
     pub render_math: bool,
     /// Whether Mermaid diagrams are rendered when Phase 2 support is active.
     pub render_mermaid: bool,
+    /// Whether the Files sidebar shows non-Markdown and hidden (dot-prefixed) entries.
+    pub show_all_files: bool,
     /// User-customized keyboard shortcut overrides persisted under `[keybindings]`.
     pub keybindings: Keybindings,
 }
@@ -72,6 +74,7 @@ impl Default for AppConfig {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             render_math: true,
             render_mermaid: true,
+            show_all_files: false,
             keybindings: Keybindings::default(),
         }
     }
@@ -256,6 +259,7 @@ impl AppConfig {
         push_float_key(&mut out, "sidebar_width", sidebar_width);
         push_bool_key(&mut out, "render_math", self.render_math);
         push_bool_key(&mut out, "render_mermaid", self.render_mermaid);
+        push_bool_key(&mut out, "show_all_files", self.show_all_files);
 
         if !self.keybindings.overrides().is_empty() {
             out.push_str("\n[keybindings]\n");
@@ -358,6 +362,11 @@ impl AppConfig {
                     "render_mermaid" => {
                         if let Some(parsed) = parse_toml_bool(val) {
                             cfg.render_mermaid = parsed;
+                        }
+                    }
+                    "show_all_files" => {
+                        if let Some(parsed) = parse_toml_bool(val) {
+                            cfg.show_all_files = parsed;
                         }
                     }
                     _ => {}
@@ -495,6 +504,7 @@ mod tests {
             sidebar_width: 280.0,
             render_math: false,
             render_mermaid: false,
+            show_all_files: true,
             keybindings,
         };
         let serialized = cfg.to_toml();
@@ -653,6 +663,7 @@ mod tests {
             sidebar_width: 310.0,
             render_math: true,
             render_mermaid: false,
+            show_all_files: true,
             keybindings,
         };
         cfg.save_to(&path).expect("save_to should succeed");

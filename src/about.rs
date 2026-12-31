@@ -697,7 +697,7 @@ mod tests {
             "Next / previous match in Find",
             "Open Settings",
             "Quit mdview",
-            "Toggle Outline sidebar",
+            "Toggle sidebar",
             "Toggle Light / Dark theme",
             "Toggle code line wrap",
             "Zoom in",

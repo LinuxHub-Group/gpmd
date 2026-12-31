@@ -93,7 +93,7 @@ impl KeyAction {
             Self::EditFile => "Edit in external editor",
             Self::ReloadFile => "Reload current file",
             Self::Find => "Find in document",
-            Self::ToggleOutline => "Toggle Outline sidebar",
+            Self::ToggleOutline => "Toggle sidebar",
             Self::ToggleCodeWrap => "Toggle code line wrap",
             Self::ToggleTheme => "Toggle Light / Dark theme",
             Self::ToggleSettings => "Open Settings",

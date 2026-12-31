@@ -8,15 +8,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
-- **Folder browsing**: open a directory via the File menu, drag-and-drop or CLI; browse subfolders and switch documents in a virtualized Files tab alongside Outline.
+- **Tree-view folder browser with auto-refresh**: open a directory via **File → Open Folder…**, drag-and-drop, or CLI; expand nested folders lazily in a virtualized Zed/VSCode-style tree with indent guides, disclosure chevrons, Markdown (`M↓`) icons, and `notify`-backed auto-refresh (no manual refresh button or polling).
+- **Show All Files setting (`show_all_files`)**: hide dot-prefixed entries and non-Markdown files by default, with a toggle in **Options → Show All Files in Sidebar** and **Settings → General → File Browser**.
+- **Unsupported file view**: selecting or dropping a non-Markdown file displays a clean prompt with **Open with Default App** instead of parsing binary/non-Markdown content.
 - **Find in document**: customizable `Ctrl+F` / `Cmd+F`, multilingual input, background matching, visible highlights and wrapping next/previous navigation.
 - **Live reload**: watch the active file's parent directory with native notifications, coalesce save bursts and keep the last readable document if a reload fails.
 - **System theme**: select System in Appearance to follow desktop changes without polling. Manual toggles pin a Light or Dark palette.
 
 ### Changed
+- **Reorganized menus**: split top-bar menus into **File | View | Options | Help**; moved **Find**, **Sidebar**, **Wrap Code Lines**, **Zoom**, and **Scroll to Top** into **View**, keeping **Theme**, **Show All Files**, and **Settings…** under **Options**.
+- **Minimal icon-only sidebar tabs**: replaced `Files` / `Outline` text tabs with crisp vector icons (`Folder` / `ListTree`) and removed the redundant sidebar close (`×`) and manual refresh (`↻`) buttons.
 - Preserve the reading position and refresh Find results when reloading the same file.
 - Avoid repeated scans of accumulated whitespace in image galleries, reduce HTML attribute parsing allocations and avoid storing a second copy of each outline anchor. Add an opt-in Markdown parsing benchmark.
 - Skip redundant full-list height-hint rebuilds on document switches and remeasurement. Changing wrap, fonts or rich previews no longer rescans the entire document to recompute an unchanged estimate.
+
+### Fixed
+- **Sidebar menu checkmark & toggle**: renamed `Outline Sidebar` to `Sidebar` and fixed the bug where the menu checkmark disappeared (and the item became disabled) when switched to the Files tab or viewing a document without headings.
+- **Top-bar menu hover + click**: hovering to another menu while one is already open and immediately clicking it now keeps the newly hovered menu open instead of closing it.
 
 ## [0.4.2] - 2026-12-30
 
