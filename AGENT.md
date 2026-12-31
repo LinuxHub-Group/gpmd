@@ -17,11 +17,12 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
 
 - **Core library (`src/lib.rs`, no GPUI dependency)**:
   - `src/markdown.rs` — GFM parser producing flat, virtualizable `Document` / `Block` / `TextSpan` (inline images degrade to links).
-  - `src/catalog.rs` — cancellable library scans for names, text, tags and backlinks.
+  - `src/catalog.rs` — cancellable library scans for names, literal or Unicode lowercase text, tags and backlinks.
+  - `src/file_flags.rs` — Unix target ABI flags shared by the vault, catalog, shelf and attachments.
   - `src/vault.rs`, `src/vault/` — worker-only bounded reads, versioned `.md` saves, filesystem guards and recovery records.
   - `src/highlight.rs` — zero-dependency syntax tokenizer for code blocks.
   - `src/theme.rs` — Light/Dark GitHub + Zed chrome pure RGB palettes.
-  - `src/config.rs` — zero-dependency atomic `config.toml` persistence.
+  - `src/config.rs` — atomic `config.toml` persistence and process-wide `StorageProfile` for preferences, shelf and recovery. Select before app startup; never implicitly merge profiles.
   - `src/keybindings.rs` — shortcut definitions, OS defaults, validation, and conflict detection.
   - `src/editor.rs` — lazy `OnceLock` external editor detection and non-blocking launch.
 - **GPUI desktop app**:
@@ -31,7 +32,8 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
   - `src/workspace/` — tabs, shelf, navigation, toolbars, dialogs, preview updates, guarded file operations and draft lifecycle. Never auto-evict a dirty tab or publish background edits to an original note.
   - `src/note_input.rs`, `src/note_input/` — native source and prompt input, UTF-16 IME, edit buffer and virtual viewport.
   - `src/paste.rs`, `src/paste/` — text, TSV, bounded image staging and publication.
-  - `src/search.rs` — background streaming KMP in-document search, `EntityInputHandler` IME input, and match highlighting.
+  - `src/search.rs` — background streaming KMP in-document search, `EntityInputHandler` IME input, and host-side reveal handling.
+  - `src/search_highlights.rs` — shared hit ranges, highlight painting and reveal callback. Keep rendering independent of `MdViewApp`; `RenderAction` effects are dispatched in `src/app.rs`.
   - `src/watch.rs` — native parent-directory `notify` watcher with coalesced live reload.
   - `src/render.rs` — virtualized block renderers, bounded caches (`HighlightCache`, `InlineRenderCache`, `ImagePathCache`), and `resolve_local_image_path`.
   - `src/diagram.rs` — lazy `RaTeX` math and `mermaid-rs-renderer` SVG rasterizer + `RichRenderCache`.

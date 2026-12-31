@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Optional case-insensitive library Text search. The **Aa** (Match case) control is on by default.
 - Experimental workspace CI runs locked tests and Clippy on Linux x86-64 and ARM64, Windows and macOS.
 - Library home with quick actions, pinned paths and recent notes. The built-in showcase is still available under Help → Welcome Guide.
 - Personal Markdown libraries: pinned and recent paths, tabs, heading picker, Back / Forward, relative Markdown link copying and asynchronous search by name, saved text, tags or backlinks.
@@ -17,9 +18,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Workspace settings, shelf and recovery now use a separate `mdview-workspace` directory. `--legacy-profile` opts into the original `mdview` directory without migrating files.
-- Combined tabs and views into one document bar. Files now has an inline search entry and a folder menu. Editing tools appear in the status bar only in Split and Source.
+- Combined tabs and views into one document bar. Reading one clean standalone file hides this bar, keeping Split and the external editor in the title bar. Editing tools appear in the status bar only in Split and Source.
+- Rendering and search highlights now request actions through callbacks instead of depending on the workspace window type.
 - Reading remains the default, with lightweight in-app note editing and the existing external-editor handoff. Automatic reload does not overwrite a dirty tab.
 - A recursive watcher refreshes library search even for notes inside collapsed folders. A manual refresh remains available for filesystems without reliable notifications.
+
+### Fixed
+- Use target-specific Unix no-follow flags, including ARM Linux and Darwin. Preserve Windows verbatim paths, pin directories and allow guarded note replacement without holding a competing write handle.
+- Keep uncertain replacements recoverable and report blocked storage operations without retrying with a destructive overwrite.
+- Correct UTF-16 composition and candidate positioning across wrapping and scrolling. Add explicit Windows CJK fallbacks, prefer usable clipboard images, and ignore empty pastes instead of deleting selected text.
 
 ## [0.5.0] - 2026-12-31
 

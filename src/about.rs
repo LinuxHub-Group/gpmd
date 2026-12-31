@@ -78,6 +78,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::SaveNote),
                 action(KeyAction::CloseNote),
                 action(KeyAction::SearchLibrary),
+                ShortcutRow {
+                    label: "Library Text search: turn off Aa to ignore case.",
+                    keys: Vec::new(),
+                },
                 action(KeyAction::Back),
                 action(KeyAction::Forward),
                 action(KeyAction::Recovery),
@@ -110,7 +114,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     keys: vec![format!("{mod_key}+X")],
                 },
                 ShortcutRow {
-                    label: "Paste text or image",
+                    label: "Paste text or a library image",
                     keys: vec![format!("{mod_key}+V")],
                 },
                 ShortcutRow {

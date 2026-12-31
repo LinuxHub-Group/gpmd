@@ -231,9 +231,9 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 
 ## Working with notes
 
-- **Read · Split · Source**: switch views without losing edits. Use the tabs to compare notes. The blue dot marks unsaved changes. Save explicitly with `Ctrl+S` / `Cmd+S`.
-- **Find connections**: search saved notes by name, exact text, tag or backlink. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with `Alt+Left` and `Alt+Right`.
-- **Collect material**: paste text or a screenshot into a writable `.md` note. In an open library, linked images go into `assets/` on save. Use the bottom-left table button in Split or Source for copied TSV cells.
+- **Read · Split · Source**: a single standalone note opens without a tab bar. Choose **Split** in the title bar to see the source. Switch views without losing edits. Use the tabs to compare notes. The blue dot marks unsaved changes. Save explicitly with `Ctrl+S` / `Cmd+S`.
+- **Find connections**: search saved notes by name, text, tag or backlink. In **Text**, turn off **Aa** to ignore case. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with `Alt+Left` and `Alt+Right`.
+- **Collect material**: paste text into a writable `.md` note. Open its folder as a library to paste screenshots or drop local images. Only referenced images go into `assets/` on save. Use the bottom-left table button in Split or Source for copied TSV cells.
 - **Recovery**: **File → Recovery** opens local drafts, revisions and Trash. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
 
 [Keyboard Shortcuts](#keyboard-shortcuts) · [Syntax Highlighting](#syntax-highlighting) · [Tables & Lists](#tables--lists)
@@ -245,7 +245,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 - **Light, Dark or System**: select **System** under **Options → Settings → Appearance** to follow your desktop. Toggling the theme manually pins a fixed palette.
 - **Browse a folder tree**: use **File → Open Folder…**, drop a directory or run `mdview ./docs`. Expand folders in place with live auto-refresh, switch between **Files** and **Outline** in the sidebar, and toggle **Show All Files** in **Options** or **Settings → General**.
 - **Find in document**: press `Ctrl+F` / `Cmd+F`, then `Enter` or `Shift+Enter` to move between highlighted matches. Press `Esc` to close Find.
-- **Live reload**: saved notes refresh in place. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. Unsaved text is never silently merged.
+- **Live reload**: saved notes refresh in place. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. Unsaved text is never silently merged. If sync software blocks a save, check the original and recovery files before trying a regular local copy.
 - **Virtualized rendering** via GPUI `ListState` with visible Zed-style scrollbars so multi-megabyte documents scroll smoothly.
 - **External editor handoff**: open the active file in your preferred editor via **File → Edit in External Editor** or `Ctrl+E` / `Cmd+E`.
 - **Real text selection & copy**: drag to select, double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
