@@ -3,7 +3,13 @@
 use super::*;
 use crate::app::folder::controls::{button, segment, tip};
 
-const BAR_HEIGHT: f32 = 46.;
+// Align with one loose note in the sidebar: 30px row + 2 × 5px padding + rule.
+const BAR_HEIGHT: f32 = 41.;
+const LABELED_MODES_WIDTH: f32 = 600.;
+const MIN_TAB_WIDTH: f32 = 104.;
+const TAB_GAP: f32 = 5.;
+// Three compact buttons, their insets and the right margin take 117px.
+const THREE_MODES_WIDTH: f32 = MIN_TAB_WIDTH + 117.;
 
 impl MdViewApp {
     pub(in crate::app) fn source_focused(&self, window: &Window, cx: &App) -> bool {
@@ -57,21 +63,25 @@ impl MdViewApp {
         self.current_path.is_none() && self.document.blocks.is_empty()
     }
 
-    fn tabs(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn tabs(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let c = self.theme.chrome;
+        // Re-reveal on window/sidebar resize only. Doing so on every paint would
+        // fight horizontal wheel scrolling when browsing background tabs.
+        let resized = self.workspace.last_bar_width.replace(width) != width;
         let mut tabs = div()
             .id("document-tabs")
+            .role(gpui::Role::TabList)
+            .aria_label("Open notes")
             .track_scroll(&self.workspace.tab_scroll)
             .overflow_x_scroll()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
-            .gap(px(3.))
             .items_center()
             .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
                 let scroll = &this.workspace.tab_scroll;
-                let delta = ev.delta.pixel_delta(px(46.));
+                let delta = ev.delta.pixel_delta(px(BAR_HEIGHT));
                 if delta.x == px(0.) && scroll.max_offset().x > px(0.) {
                     scroll.set_offset(point(
                         (scroll.offset().x + delta.y).clamp(-scroll.max_offset().x, px(0.)),
@@ -83,6 +93,9 @@ impl MdViewApp {
             }));
         for (ix, tab) in self.workspace.tabs.iter().enumerate() {
             let active = Some(&tab.path) == self.current_path.as_ref();
+            if resized && active {
+                self.workspace.tab_scroll.scroll_to_item(ix);
+            }
             let path = tab.path.clone();
             let closing = path.clone();
             let name = path
@@ -90,29 +103,68 @@ impl MdViewApp {
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
+            let next_active = self
+                .workspace
+                .tabs
+                .get(ix + 1)
+                .is_some_and(|next| Some(&next.path) == self.current_path.as_ref());
+            let inset = if active || next_active { 0. } else { 12. };
             let fg = hsla_from_rgb(if active { c.text } else { c.text_muted });
-            let accent = hsla_from_rgb(c.accent);
             let group = "note-tab";
             tabs = tabs.child(
                 div()
                     .id(("note-tab", ix))
                     .group(group)
-                    .max_w(px(204.))
-                    .h(px(30.))
-                    .pl(px(9.))
-                    .pr(px(5.))
-                    .gap(px(7.))
+                    .role(gpui::Role::Tab)
+                    .aria_label(name.clone())
+                    .aria_selected(active)
+                    .relative()
+                    .min_w(px(MIN_TAB_WIDTH))
+                    .max_w(gpui::relative(1.))
+                    .h_full()
+                    .pl(px(15.))
+                    .pr(px(8.))
+                    .gap(px(TAB_GAP))
                     .flex_none()
                     .flex()
                     .items_center()
-                    .rounded(px(6.))
                     .cursor_pointer()
                     .text_size(px(13.))
+                    .font_weight(FontWeight::MEDIUM)
                     .text_color(fg)
                     .when_else(
                         active,
-                        |el| el.bg(accent.opacity(0.1)).font_weight(FontWeight::SEMIBOLD),
-                        |el| el.hover(move |s| s.bg(hsla_from_rgb(c.hover_bg))),
+                        |el| {
+                            el.bg(hsla_from_rgb(c.window_bg)).child(
+                                div()
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(2.))
+                                    .bg(hsla_from_rgb(c.accent)),
+                            )
+                        },
+                        |el| {
+                            el.hover(move |s| s.bg(hsla_from_rgb(c.hover_bg))).child(
+                                div()
+                                    .absolute()
+                                    .bottom_0()
+                                    .left_0()
+                                    .right_0()
+                                    .h(px(1.))
+                                    .bg(hsla_from_rgb(c.border_subtle)),
+                            )
+                        },
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .right_0()
+                            .top(px(inset))
+                            .bottom(px(inset))
+                            .w(px(1.))
+                            .bg(hsla_from_rgb(c.border_subtle)),
                     )
                     .tooltip(tip(self.theme, path.display().to_string()))
                     .on_click(cx.listener(move |this, _, window, cx| {
@@ -122,12 +174,18 @@ impl MdViewApp {
                             this.open_path(path.clone(), None, window, cx);
                         }
                     }))
-                    .child(icon_svg(
-                        Icon::FileText,
-                        14.,
-                        if active { accent } else { fg },
-                    ))
-                    .child(div().min_w_0().truncate().child(name))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .max_w(px(158.))
+                            // Never slide Close under the pointer when a save completes.
+                            .when(!tab.dirty, |el| {
+                                el.mr(px(folder::controls::SAVE_MARK_SIZE + TAB_GAP))
+                            })
+                            .flex_grow(1.)
+                            .truncate()
+                            .child(name),
+                    )
                     .when(tab.dirty, |el| {
                         el.child(folder::controls::save_mark(
                             self.theme,
@@ -140,7 +198,7 @@ impl MdViewApp {
                             .id("close-tab")
                             .role(gpui::Role::Button)
                             .aria_label("Close note")
-                            .size(px(18.))
+                            .size(px(22.))
                             .flex_none()
                             .rounded(px(4.))
                             .flex()
@@ -165,9 +223,28 @@ impl MdViewApp {
         tabs.into_any_element()
     }
 
-    fn view_switch(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn view_switch(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let c = self.theme.chrome;
-        let mut modes = div().flex_none().flex().items_center().gap(px(3.));
+        let compact = width < LABELED_MODES_WIDTH;
+        if width < THREE_MODES_WIDTH {
+            let (icon, hint) = match self.view_mode() {
+                View::Preview => (Icon::Eye, "Read · Switch to Split"),
+                View::Split => (Icon::Split, "Split · Switch to Source"),
+                View::Source => (Icon::Code, "Source · Switch to Read"),
+            };
+            return button(self.theme, "cycle-mode", icon, hint)
+                .size(px(28.))
+                .on_click(cx.listener(|this, _, window, cx| this.cycle_view(window, cx)))
+                .into_any_element();
+        }
+        let mut modes = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .ml(px(4.))
+            .p(px(2.))
+            .rounded(px(7.))
+            .bg(hsla_from_rgb(c.hover_bg));
         for (id, label, icon, mode) in [
             ("preview-mode", "Read", Icon::Eye, View::Preview),
             ("split-mode", "Split", Icon::Split, View::Split),
@@ -180,7 +257,7 @@ impl MdViewApp {
             );
             modes = modes.child(
                 segment(self.theme, id, icon, label, active, compact)
-                    .px(px(if compact { 6. } else { 9. }))
+                    .px(px(if compact { 8. } else { 10. }))
                     .flex_none()
                     .cursor_pointer()
                     .focusable()
@@ -188,7 +265,7 @@ impl MdViewApp {
                     .focus_visible(move |s| s.border_color(hsla_from_rgb(c.accent)))
                     .tooltip(tip(self.theme, hint))
                     .when(!active, |el| {
-                        el.hover(move |s| s.bg(hsla_from_rgb(c.hover_bg)))
+                        el.hover(move |s| s.bg(hsla_from_rgb(c.active_bg)))
                     })
                     .on_click(
                         cx.listener(move |this, _, window, cx| this.set_view(mode, window, cx)),
@@ -201,12 +278,6 @@ impl MdViewApp {
     fn document_bar(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
         let c = self.theme.chrome;
         let tab = self.tab();
-        let compact = width
-            < if self.workspace.tabs.len() > 1 {
-                700.
-            } else {
-                555.
-            };
         let pinned = self.is_pinned();
         let tool = |id, icon, hint| button(self.theme, id, icon, hint).size(px(28.));
         let mut bar = div()
@@ -215,11 +286,20 @@ impl MdViewApp {
             .flex_none()
             .flex()
             .items_center()
-            .px(px(10.))
-            .gap(px(4.))
+            .relative()
+            .pr(px(10.))
+            .gap(px(3.))
             .bg(hsla_from_rgb(c.titlebar_bg))
-            .border_b_1()
-            .border_color(hsla_from_rgb(c.border_subtle));
+            // Draw behind the tabs: the current tab opens directly onto the page.
+            .child(
+                div()
+                    .absolute()
+                    .bottom_0()
+                    .left_0()
+                    .right_0()
+                    .h(px(1.))
+                    .bg(hsla_from_rgb(c.border_subtle)),
+            );
         if tab.is_none() {
             let title = self
                 .current_path
@@ -229,11 +309,12 @@ impl MdViewApp {
                 .unwrap_or_else(|| "Welcome guide".into());
             bar = bar
                 .when(!self.workspace.tabs.is_empty(), |el| {
-                    el.child(self.tabs(cx))
+                    el.child(self.tabs(width, cx))
                 })
                 .child(
                     div()
                         .when(self.workspace.tabs.is_empty(), |el| el.flex_1())
+                        .pl(px(14.))
                         .min_w_0()
                         .truncate()
                         .text_size(px(13.))
@@ -247,7 +328,7 @@ impl MdViewApp {
                 );
             return bar.into_any_element();
         }
-        bar = bar.child(self.tabs(cx));
+        bar = bar.child(self.tabs(width, cx));
         if width >= 480. {
             bar = bar.child(
                 tool(
@@ -270,7 +351,7 @@ impl MdViewApp {
             );
         }
         if tab.is_some_and(|t| t.retained_bytes() <= MAX_EDITOR_BYTES) {
-            bar = bar.child(self.view_switch(compact, cx));
+            bar = bar.child(self.view_switch(width, cx));
         }
         bar.into_any_element()
     }
@@ -432,7 +513,7 @@ impl MdViewApp {
         self.style_source(cx);
         let width = f32::from(window.viewport_size().width)
             - if self.show_sidebar {
-                self.config.sidebar_width + SIDEBAR_RESIZE_HANDLE_WIDTH
+                self.config.sidebar_width + SIDEBAR_DIVIDER_WIDTH
             } else {
                 0.
             };
@@ -453,7 +534,9 @@ impl MdViewApp {
                             .w_full()
                             .h(px(BAR_HEIGHT))
                             .flex_none()
-                            .child(self.tabs(cx)),
+                            .flex()
+                            .bg(hsla_from_rgb(c.titlebar_bg))
+                            .child(self.tabs(width, cx)),
                     )
                 })
                 .child(self.notice_strip(cx))

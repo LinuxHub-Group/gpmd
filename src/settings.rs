@@ -27,6 +27,7 @@ use mdview::keybindings::{canonical_from_parts, KeyAction};
 use mdview::theme::{Rgb, Theme, ThemeMode, ThemePreference};
 
 use crate::icons::{icon_svg, Icon};
+use crate::scrollbar::{ScrollbarPalette, VerticalScrollbar, SCROLLBAR_TRACK_SIZE};
 
 const MAX_SEARCH_QUERY_CHARS: usize = 64;
 const MAX_EDITOR_COMMAND_CHARS: usize = 256;
@@ -117,6 +118,7 @@ pub struct SettingsState {
     show_all_for_mono: bool,
     body_scroll: UniformListScrollHandle,
     mono_scroll: UniformListScrollHandle,
+    shortcut_scroll: gpui::ScrollHandle,
     default_ui_fallback: SharedString,
     default_mono_fallback: SharedString,
     editor_input: String,
@@ -162,6 +164,7 @@ impl SettingsState {
             show_all_for_mono: false,
             body_scroll: UniformListScrollHandle::new(),
             mono_scroll: UniformListScrollHandle::new(),
+            shortcut_scroll: gpui::ScrollHandle::new(),
             default_ui_fallback,
             default_mono_fallback,
             editor_input: String::new(),
@@ -356,17 +359,31 @@ impl SettingsState {
     /// Starts or cancels shortcut recording for `action`.
     pub fn set_recording_action(&mut self, action: Option<KeyAction>) {
         self.recording_action = action;
+        self.shortcut_warning = None;
         if action.is_some() {
             self.active_tab = SettingsTab::Shortcuts;
             self.search_focused = false;
             self.editor_focused = false;
-            self.shortcut_warning = None;
+            self.reveal_recording_action();
         }
     }
 
     /// Sets or clears the inline shortcut conflict / validation warning banner.
     pub fn set_shortcut_warning(&mut self, warning: Option<String>) {
         self.shortcut_warning = warning;
+        if self.shortcut_warning.is_some() {
+            // The pinned warning reduces the viewport, possibly hiding the last row.
+            self.reveal_recording_action();
+        }
+    }
+
+    fn reveal_recording_action(&self) {
+        if let Some(ix) = KeyAction::ALL
+            .iter()
+            .position(|&a| Some(a) == self.recording_action)
+        {
+            self.shortcut_scroll.scroll_to_item(ix);
+        }
     }
 
     /// Returns the current inline shortcut warning message, if any.
@@ -442,7 +459,7 @@ impl SettingsState {
                 keystroke: canonical,
             },
             Err(err) => {
-                self.shortcut_warning = Some(err);
+                self.set_shortcut_warning(Some(err));
                 SettingsKeyOutcome::Consumed
             }
         }
@@ -2909,10 +2926,19 @@ fn render_shortcuts_tab(
         })
     });
 
-    tab_scroll_pane("settings-shortcuts-scroll")
+    // One scroll owner for the rows. Keep instructions, Reset All and warnings
+    // outside it, so recording a shortcut near the end never hides feedback.
+    div()
+        .size_full()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .pt(px(CONTENT_PAD_Y))
+        .px(px(CONTENT_PAD_X))
+        .pb(px(12.))
         .child(tab_header_with_action(
             "Shortcuts",
-            "Click a shortcut to rebind. Press Esc to cancel or Backspace to reset.",
+            "Click a shortcut to change it. Esc cancels, Backspace resets.",
             control_btn(
                 "settings-shortcuts-reset-all",
                 "Reset All",
@@ -2929,6 +2955,8 @@ fn render_shortcuts_tab(
             el.child(
                 div()
                     .w_full()
+                    .flex_none()
+                    .mt(px(8.))
                     .px(px(10.))
                     .py(px(7.))
                     .rounded(px(RADIUS_CARD))
@@ -2940,13 +2968,30 @@ fn render_shortcuts_tab(
                     .child(msg),
             )
         })
-        .child(render_customizable_shortcuts_table(
-            state,
-            config,
-            mono_font,
-            theme,
-            callbacks,
-        ))
+        .child(
+            div()
+                .relative()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .mt(px(6.))
+                .child(render_customizable_shortcuts_table(
+                    state, config, mono_font, theme, callbacks,
+                ))
+                .child(
+                    div()
+                        .absolute()
+                        .top_0()
+                        .right_0()
+                        .bottom_0()
+                        .w(px(SCROLLBAR_TRACK_SIZE))
+                        .child(VerticalScrollbar::new(
+                            "settings-shortcuts-thumb",
+                            state.shortcut_scroll.clone(),
+                            ScrollbarPalette::from_chrome(&chrome),
+                        )),
+                ),
+        )
         .into_any_element()
 }
 
@@ -2961,30 +3006,13 @@ fn render_customizable_shortcuts_table(
     let total = KeyAction::ALL.len();
 
     div()
-        .w_full()
-        .rounded(px(8.))
-        .border_1()
-        .border_color(hsla_rgb(chrome.border_subtle))
-        .overflow_hidden()
+        .id("settings-shortcuts-scroll")
+        .size_full()
+        .track_scroll(&state.shortcut_scroll)
+        .overflow_y_scroll()
+        .pr(px(SCROLLBAR_TRACK_SIZE + 4.))
         .flex()
         .flex_col()
-        .child(
-            div()
-                .w_full()
-                .h(px(28.))
-                .px(px(12.))
-                .bg(hsla_rgb(chrome.titlebar_bg))
-                .border_b_1()
-                .border_color(hsla_rgb(chrome.border_subtle))
-                .flex()
-                .items_center()
-                .justify_between()
-                .text_size(px(10.5))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(hsla_rgb(chrome.text_muted))
-                .child("ACTION")
-                .child("SHORTCUT"),
-        )
         .children(KeyAction::ALL.iter().enumerate().map(|(ix, &action)| {
             let is_last = ix + 1 == total;
             let is_recording = state.recording_action() == Some(action);
@@ -2999,8 +3027,10 @@ fn render_customizable_shortcuts_table(
                     "settings-shortcut-bind-{}",
                     action.config_key()
                 )))
-                .h(px(24.))
-                .px(px(6.))
+                .role(gpui::Role::Button)
+                .aria_label(format!("Change shortcut for {}", action.label()))
+                .min_h(px(30.))
+                .px(px(5.))
                 .rounded(px(RADIUS_CONTROL))
                 .border_1()
                 .border_color(if is_recording {
@@ -3049,15 +3079,11 @@ fn render_customizable_shortcuts_table(
                     action.config_key()
                 )))
                 .w_full()
-                .h(px(36.))
-                .px(px(12.))
-                .bg(if is_recording {
-                    hsla_rgba(chrome.accent, 0x0E)
-                } else if ix % 2 == 1 {
-                    hsla_rgba(chrome.titlebar_bg, 0x55)
-                } else {
-                    hsla_rgb(chrome.panel_bg)
-                })
+                .flex_none()
+                .min_h(px(42.))
+                .py(px(5.))
+                .px(px(6.))
+                .when(is_recording, |el| el.bg(hsla_rgba(chrome.accent, 0x0E)))
                 .hover(move |s| {
                     if is_recording {
                         s.bg(hsla_rgba(chrome.accent, 0x14))
@@ -3066,22 +3092,25 @@ fn render_customizable_shortcuts_table(
                     }
                 })
                 .when(!is_last, |el| {
-                    el.border_b_1().border_color(hsla_rgb(chrome.border_subtle))
+                    el.border_b_1()
+                        .border_color(hsla_rgba(chrome.border_subtle, 0x9A))
                 })
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(10.))
+                .gap_x(px(10.))
+                .gap_y(px(4.))
                 .child(
                     div()
-                        .flex_1()
+                        .flex_grow(1.)
                         .min_w_0()
                         .flex()
                         .items_center()
                         .gap(px(6.))
                         .child(
                             div()
-                                .text_size(px(12.5))
+                                .text_size(px(13.))
                                 .text_color(hsla_rgb(chrome.text))
                                 .child(action.label()),
                         )
@@ -3108,7 +3137,9 @@ fn render_customizable_shortcuts_table(
                                         "settings-shortcut-reset-{}",
                                         action.config_key()
                                     )))
-                                    .size(px(22.))
+                                    .role(gpui::Role::Button)
+                                    .aria_label(format!("Reset shortcut for {}", action.label()))
+                                    .size(px(24.))
                                     .rounded(px(RADIUS_CONTROL))
                                     .cursor_pointer()
                                     .flex()
@@ -3269,11 +3300,12 @@ fn tab_header_with_action(
     let chrome = theme.chrome;
     div()
         .w_full()
+        .flex_none()
         .pb(px(12.))
         .border_b_1()
         .border_color(hsla_rgb(chrome.border_subtle))
         .flex()
-        .items_end()
+        .items_center()
         .justify_between()
         .gap(px(12.))
         .child(
@@ -3366,7 +3398,8 @@ fn keycap_pill(
         .border_1()
         .border_color(hsla_rgb(chrome.border))
         .font_family(mono_font)
-        .text_size(px(10.5))
+        .text_size(px(11.))
+        .line_height(px(16.))
         .font_weight(FontWeight::MEDIUM)
         .text_color(hsla_rgb(chrome.text))
         .child(label.into())
@@ -3770,6 +3803,19 @@ mod tests {
             SettingsKeyOutcome::CommitEditorCommand("code -n {file}".to_string())
         );
         assert!(!state.is_editor_focused());
+    }
+
+    #[test]
+    fn cancelling_recording_on_the_last_row_clears_its_conflict() {
+        let mut state = SettingsState::new(Vec::new());
+        let last = *KeyAction::ALL.last().unwrap();
+        state.set_recording_action(Some(last));
+        state.set_shortcut_warning(Some("Already assigned".into()));
+        assert_eq!(state.recording_action(), Some(last));
+        assert!(state.shortcut_warning().is_some());
+        state.set_recording_action(None);
+        assert_eq!(state.shortcut_warning(), None);
+        assert_eq!(state.keyboard_mode(), SettingsKeyboardMode::None);
     }
 
     #[test]

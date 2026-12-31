@@ -233,7 +233,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 
 ## Working with notes
 
-- **Read · Split · Source**: a single standalone note opens without a tab bar. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Unsaved notes show **M** in the sidebar and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note.
+- **Read · Split · Source**: a single standalone note opens without a tab bar. The top line marks the current tab. Use the switch on the right to change views; in very narrow panes, click the single view icon to cycle. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Unsaved notes show **M** in the sidebar and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note.
 - **Find connections**: click the magnifier beside **+** on the root folder to search file names and paths. Choose **View → Find in Files** to search the saved text of Markdown notes across the folder. The inline menu also offers Tags and Backlinks. An empty Name or Text field keeps the folder tree visible. In **Text**, turn off **Aa** to ignore case. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with **View → Back / Forward** or `Alt+Left` and `Alt+Right`.
 - **Collect material**: paste text into a writable `.md` note. Open its folder as a library to paste screenshots or drop local images. Only referenced images go into `assets/` on save. Use the bottom-left table button in Split or Source for copied TSV cells.
 - **Recovery**: **File → Recovery** opens local drafts, revisions and Trash. **Dismiss** hides the earlier-draft reminder for this tab without deleting anything. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
@@ -286,7 +286,8 @@ mdview README.md
 - [x] Lazy syntax-highlighted fenced code blocks with horizontal scroll, soft-wrap, and one-click copy
 - [x] Interactive text selection (`Ctrl+C` / `Cmd+C`) and `#anchor` jump navigation
 - [x] Drag-and-drop `.md` files and relative `.md` link navigation
-- [x] External editor integration, customizable keyboard shortcuts, and a resizable file sidebar. On macOS, its toggle sits to the right of the window controls.
+- [x] External editor integration and a resizable file sidebar. On macOS, the sidebar toggle sits to the right of the window controls.
+- [x] In **Settings → Shortcuts**, scroll the list or drag its scrollbar and click a key combination to change it.
 
 ### Typography & Inline Formatting
 
@@ -384,6 +385,8 @@ const MENU_DROPDOWN_WIDTH: f32 = 258.;
 const CONTEXT_MENU_WIDTH: f32 = 252.;
 const CONTEXT_MENU_HEIGHT: f32 = 294.;
 const POPUP_VIEWPORT_MARGIN: f32 = 8.;
+// Only the rule occupies layout space. The drag target straddles it.
+const SIDEBAR_DIVIDER_WIDTH: f32 = 1.;
 const SIDEBAR_RESIZE_HANDLE_WIDTH: f32 = 5.;
 const STATUS_WIDTH_PRESETS: [f32; 4] = [720.0, 880.0, 1080.0, 1280.0];
 
@@ -4184,7 +4187,15 @@ struct SidebarDragState {
     inner: Rc<RefCell<SidebarDragInner>>,
 }
 
-/// 5px vertical drag divider along the shared sidebar's right edge.
+fn sidebar_drag_bounds(rule: Bounds<Pixels>) -> Bounds<Pixels> {
+    let extra = px(SIDEBAR_RESIZE_HANDLE_WIDTH) - rule.size.width;
+    Bounds::new(
+        point(rule.origin.x - extra / 2., rule.origin.y),
+        size(px(SIDEBAR_RESIZE_HANDLE_WIDTH), rule.size.height),
+    )
+}
+
+/// A one-pixel rule with a wider mouse target along the sidebar's right edge.
 ///
 /// Uses GPUI window-level mouse listeners (matching `scrollbar.rs`) so fast drags stay smooth
 /// outside the 5px strip, double-click resets width to `230px`, and `config.toml` is persisted
@@ -4239,7 +4250,7 @@ impl Element for SidebarResizeHandle {
             ..Style::default()
         };
         style.size.width = Length::Definite(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(
-            SIDEBAR_RESIZE_HANDLE_WIDTH,
+            SIDEBAR_DIVIDER_WIDTH,
         ))));
         style.size.height = Length::Definite(DefiniteLength::Fraction(1.0));
         (window.request_layout(style, [], cx), ())
@@ -4254,7 +4265,7 @@ impl Element for SidebarResizeHandle {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        window.insert_hitbox(bounds, HitboxBehavior::Normal)
+        window.insert_hitbox(sidebar_drag_bounds(bounds), HitboxBehavior::Normal)
     }
 
     fn paint(
@@ -4285,7 +4296,11 @@ impl Element for SidebarResizeHandle {
 
         window.set_cursor_style(CursorStyle::ResizeLeftRight, hitbox);
 
-        let line_w = if is_dragging || is_hovered { 2.0 } else { 1.0 };
+        let line_w = if is_dragging || is_hovered {
+            2.
+        } else {
+            SIDEBAR_DIVIDER_WIDTH
+        };
         let line_color = if is_dragging {
             self.accent_color
         } else if is_hovered {
@@ -4294,7 +4309,7 @@ impl Element for SidebarResizeHandle {
             self.border_color
         };
         let line_bounds = Bounds::new(
-            point(bounds.origin.x, bounds.origin.y),
+            point(bounds.right() - px(line_w), bounds.origin.y),
             size(px(line_w), bounds.size.height),
         );
         window.paint_quad(fill(line_bounds, line_color));
@@ -4808,6 +4823,20 @@ mod tests {
                 menu_anchor_x(menu, false) - titlebar_controls_start(false),
             );
         }
+    }
+
+    #[test]
+    fn sidebar_drag_target_straddles_the_hairline_without_adding_a_gutter() {
+        let divider = Bounds::new(
+            point(px(262.), px(36.)),
+            size(px(SIDEBAR_DIVIDER_WIDTH), px(620.)),
+        );
+        let hit = sidebar_drag_bounds(divider);
+        assert_eq!(divider.right(), px(263.));
+        assert_eq!(hit.left(), px(260.));
+        assert_eq!(hit.right(), px(265.));
+        assert_eq!(hit.top(), divider.top());
+        assert_eq!(hit.bottom(), divider.bottom());
     }
 
     #[test]

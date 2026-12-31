@@ -62,7 +62,7 @@ We want to explore the local-first Markdown knowledge workspace **without compro
 - [ ] **Sync-folder field verification** (`src/vault/`)
   - Evaluate whether the strict syscall-level replacement policy in `src/vault/fsutil.rs` causes false-positive save rejections on common user environments (OneDrive, iCloud Drive, Dropbox, WSL/SMB/FUSE mounts, Windows symlinks/junctions).
   - Ensure any fallback or refusal reports a clear, actionable message without leaving orphaned `mdview-recover-*` directories on routine saves.
-- [x] **Standalone reading**: omit the 46 px document bar for one clean standalone preview with no navigation history. Keep the filename, Split and external editor in the title bar. Safety notices remain independent.
+- [x] **Standalone reading**: omit the 41 px document bar for one clean standalone preview with no navigation history. Keep the filename, Split and external editor in the title bar. Safety notices remain independent.
 - [x] **Cross-note search**: Text mode defaults to Match case. Turning off **Aa** uses streaming Unicode lowercase matching with a bounded pattern, original source lines, cancellation and no persistent index.
 
 ### P2 — Architecture Preparation for Phase 2 (Cargo Workspace)

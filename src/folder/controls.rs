@@ -66,21 +66,23 @@ pub(in crate::app) fn segment(
         .id(id)
         .role(gpui::Role::Button)
         .aria_label(label)
-        .h(px(30.))
-        .rounded(px(6.))
+        .aria_toggled(if active {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .h(px(25.))
+        .rounded(px(5.))
         .border_1()
         .border_color(transparent_black())
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(6.))
-        .text_size(px(12.5))
+        .gap(px(5.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
-        .when(active, |el| {
-            el.bg(hsla_from_rgb(c.window_bg))
-                .border_color(hsla_from_rgb(c.border_subtle))
-                .font_weight(FontWeight::SEMIBOLD)
-        })
+        .when(active, |el| el.bg(hsla_from_rgb(c.window_bg)))
         .child(icon_svg(icon, 14., fg))
         .when(!compact, |el| el.child(label))
 }
@@ -130,6 +132,8 @@ pub(super) fn library_row(theme: Theme, selected: bool) -> Div {
         })
 }
 
+pub(in crate::app) const SAVE_MARK_SIZE: f32 = 22.;
+
 /// A single fixed hit target. Hover changes only the glyph, not the layout.
 pub(in crate::app) fn save_mark(
     theme: Theme,
@@ -149,7 +153,7 @@ pub(in crate::app) fn save_mark(
         .focusable()
         .tab_stop(true)
         .focus_visible(move |s| s.bg(hsla_from_rgb(theme.chrome.active_bg)))
-        .size(px(22.))
+        .size(px(SAVE_MARK_SIZE))
         .flex_none()
         .relative()
         .rounded(px(4.))
@@ -178,9 +182,17 @@ pub(in crate::app) fn save_mark(
                 .group_hover("save-mark", |s| s.opacity(1.))
                 .child(icon_svg(Icon::Save, 14., accent)),
         )
-        .on_click(move |_, window, cx| {
+        // This button disappears on success. Don't strand keyboard focus on it
+        // or take it away from an editor when saving a background tab.
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_click(move |event, window, cx| {
             cx.stop_propagation();
-            let _ = app.update(cx, |view, cx| view.save_path(&path, window, cx));
+            let _ = app.update(cx, |view, cx| {
+                if !matches!(event, gpui::ClickEvent::Mouse(_)) {
+                    view.focus_handle.focus(window, cx);
+                }
+                view.save_path(&path, window, cx);
+            });
         })
 }
 

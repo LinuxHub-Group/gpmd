@@ -186,6 +186,7 @@ pub(super) struct Workspace {
     shelf: Shelf,
     pub(super) hit_line: Option<usize>,
     tab_scroll: ScrollHandle,
+    last_bar_width: std::cell::Cell<f32>,
     history: History,
     pub(super) lines: Vec<usize>,
     pub(super) busy: bool,

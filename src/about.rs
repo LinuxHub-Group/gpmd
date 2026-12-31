@@ -77,7 +77,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::OpenFile),
                 action(KeyAction::SaveNote),
                 ShortcutRow {
-                    label: "Click M in the sidebar or on a tab to save that note.",
+                    label: "The top line marks the active tab. Click M on any tab or sidebar note to save it.",
                     keys: Vec::new(),
                 },
                 action(KeyAction::CloseNote),
@@ -187,6 +187,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             title: "APP",
             rows: vec![
                 action(KeyAction::ToggleSettings),
+                ShortcutRow {
+                    label: "Settings → Shortcuts: scroll or drag the scrollbar, then click a key combination to change it.",
+                    keys: Vec::new(),
+                },
                 ShortcutRow {
                     label: "Close menu, modal, or selection",
                     keys: vec!["Esc".to_string()],
