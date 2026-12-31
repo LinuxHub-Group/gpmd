@@ -2,7 +2,7 @@
 //! scope. Closing the panel restores the tree without reconstructing it.
 
 use gpui::{AnyWindowHandle, Entity, Subscription};
-use mdview::catalog::{self, Results};
+use mdview::catalog::{self, Results, TextCase};
 
 use super::controls::{button, clipped, file_name, label, more, right_click, tip};
 use super::*;
@@ -10,6 +10,7 @@ use crate::note_input::{InputEvent, NoteInput};
 
 pub(super) struct SearchPanel {
     pub mode: Mode,
+    text_case: TextCase,
     input: Entity<NoteInput>,
     _subscription: Subscription,
     scroll: UniformListScrollHandle,
@@ -38,12 +39,14 @@ impl SearchPanel {
         }
         self.dirty = false;
         let mode = self.mode;
+        let text_case = self.text_case;
         let query = self.input.read(cx).text().to_owned();
         let prompt = match mode {
             Mode::Files if query.is_empty() => Some("Type part of a filename or path."),
-            Mode::Text if query.is_empty() => {
-                Some("Find exact, case-sensitive text in saved notes.")
-            }
+            Mode::Text if query.is_empty() => Some(match text_case {
+                TextCase::Sensitive => "Find exact, case-sensitive text in saved notes.",
+                TextCase::Insensitive => "Find text in saved notes, ignoring case.",
+            }),
             Mode::Backlinks
                 if !active
                     .is_some_and(|path| path.starts_with(root) && tree::is_markdown(path)) =>
@@ -67,9 +70,16 @@ impl SearchPanel {
             let executor = cx.background_executor();
             executor.timer(Duration::from_millis(135)).await;
             let results = executor
-                .spawn(
-                    async move { catalog::search(&root, mode, &query, current.as_deref(), &work) },
-                )
+                .spawn(async move {
+                    catalog::search_with_text_case(
+                        &root,
+                        mode,
+                        &query,
+                        current.as_deref(),
+                        text_case,
+                        &work,
+                    )
+                })
                 .await;
             let pending = this.update(cx, |view, cx| {
                 let folder = view.folder.as_mut()?;
@@ -118,6 +128,57 @@ impl SearchPanel {
     fn first(&self) -> Option<(PathBuf, usize)> {
         let hit = self.results.as_ref()?.hits.first()?;
         Some((hit.path.clone(), hit.line))
+    }
+
+    fn case_button(&self, theme: Theme, cx: &mut Context<MdViewApp>) -> impl IntoElement {
+        let chrome = theme.chrome;
+        let sensitive = self.text_case == TextCase::Sensitive;
+        let hint = if sensitive {
+            "Match case: on. Click to ignore case."
+        } else {
+            "Match case: off. Click to match case."
+        };
+        div()
+            .id("library-match-case")
+            .role(gpui::Role::Button)
+            .aria_label("Match case")
+            .aria_toggled(sensitive.into())
+            .focusable()
+            .tab_stop(true)
+            .flex_none()
+            .w(px(24.))
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(transparent_black())
+            .focus_visible(move |s| s.border_color(hsla_from_rgb(chrome.accent)))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(hsla_from_rgb(chrome.text_muted))
+            .when(sensitive, |el| {
+                el.bg(hsla_from_rgb(chrome.accent).opacity(0.11))
+                    .text_color(hsla_from_rgb(chrome.accent))
+            })
+            .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+            .tooltip(tip(theme, hint))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let Some(folder) = &mut this.folder else {
+                    return;
+                };
+                let Some(panel) = folder.panel.as_mut().filter(|p| p.mode == Mode::Text) else {
+                    return;
+                };
+                panel.text_case = match panel.text_case {
+                    TextCase::Sensitive => TextCase::Insensitive,
+                    TextCase::Insensitive => TextCase::Sensitive,
+                };
+                panel.run(&folder.root, folder.active.as_deref(), cx);
+            }))
+            .child("Aa")
     }
 
     fn render_modes(&self, app: &MdViewApp, cx: &mut Context<MdViewApp>) -> AnyElement {
@@ -304,6 +365,8 @@ impl MdViewApp {
     ) -> AnyElement {
         let theme = self.theme;
         let chrome = theme.chrome;
+        let compact_text =
+            self.config.sidebar_width < 205. && panel.is_some_and(|panel| panel.mode == Mode::Text);
         let field = div()
             .id("library-search")
             .w_full()
@@ -311,16 +374,18 @@ impl MdViewApp {
             .flex()
             .items_center()
             .pl(px(8.))
-            .gap(px(6.))
+            .gap(px(if compact_text { 3. } else { 6. }))
             .rounded(px(6.))
             .border_1()
             .border_color(hsla_from_rgb(chrome.border))
             .bg(hsla_from_rgb(chrome.window_bg))
-            .child(icon_svg(
-                Icon::Search,
-                14.,
-                hsla_from_rgb(chrome.text_muted),
-            ));
+            .when(!compact_text, |el| {
+                el.child(icon_svg(
+                    Icon::Search,
+                    14.,
+                    hsla_from_rgb(chrome.text_muted),
+                ))
+            });
         let Some(panel) = panel else {
             let shortcut = self.config.keybindings.display(KeyAction::SearchLibrary);
             return field
@@ -373,6 +438,9 @@ impl MdViewApp {
                             .overflow_hidden()
                             .child(panel.input.clone()),
                     )
+                    .when(panel.mode == Mode::Text, |el| {
+                        el.child(panel.case_button(theme, cx))
+                    })
                     .child(
                         button(
                             theme,
@@ -447,6 +515,11 @@ impl MdViewApp {
         input.focus_handle(cx).focus(window, cx);
         let mut panel = SearchPanel {
             mode,
+            text_case: folder
+                .panel
+                .as_ref()
+                .map(|p| p.text_case)
+                .unwrap_or_default(),
             input,
             _subscription: subscription,
             scroll: UniformListScrollHandle::new(),
