@@ -81,18 +81,25 @@ fn is_note(path: &Path) -> bool {
     })
 }
 
-fn excluded(entry: &fs::DirEntry, kind: fs::FileType) -> bool {
+fn excluded(entry: &fs::DirEntry, kind: fs::FileType, all_names: bool) -> bool {
     let name = entry.file_name();
-    if name.as_encoded_bytes().starts_with(b".") || (!kind.is_dir() && !kind.is_file()) {
+    if ((!all_names || kind.is_dir()) && name.as_encoded_bytes().starts_with(b"."))
+        || (!kind.is_dir() && !kind.is_file())
+    {
         return true;
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        // HIDDEN and REPARSE_POINT (includes directory junctions).
+        // Always skip reparse points. Only filename searches may include hidden files.
+        let mask = if all_names && kind.is_file() {
+            0x400
+        } else {
+            0x2 | 0x400
+        };
         if !entry
             .metadata()
-            .is_ok_and(|m| m.file_attributes() & (0x2 | 0x400) == 0)
+            .is_ok_and(|m| m.file_attributes() & mask == 0)
         {
             return true;
         }
@@ -106,6 +113,38 @@ fn excluded(entry: &fs::DirEntry, kind: fs::FileType) -> bool {
         ]
         .iter()
         .any(|dir| name.eq_ignore_ascii_case(dir))
+}
+
+/// Search visible library paths without ever reading file contents. Show All
+/// includes non-note and dot files, but never descends into hidden directories.
+pub fn search_names(
+    root: &Path,
+    query: &str,
+    show_all: bool,
+    cancel: &AtomicBool,
+) -> io::Result<Results> {
+    check(cancel)?;
+    if query.is_empty() {
+        return Ok(Results::default());
+    }
+    let absolute = std::path::absolute(root)?;
+    let filter = query.replace('\\', "/").to_lowercase();
+    scan(
+        absolute.components().as_path(),
+        cancel,
+        show_all,
+        |path, relative, results| {
+            if relative
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_lowercase()
+                .contains(&filter)
+            {
+                results.push(path, 0, String::new());
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Case-sensitive, literal source lines in `Text`; case-insensitive filters
@@ -133,7 +172,10 @@ pub fn search_with_text_case(
     cancel: &AtomicBool,
 ) -> io::Result<Results> {
     check(cancel)?;
-    if matches!(mode, Mode::Files | Mode::Text) && query.is_empty() {
+    if mode == Mode::Files {
+        return search_names(root, query, false, cancel);
+    }
+    if mode == Mode::Text && query.is_empty() {
         return Ok(Results::default());
     }
     // Remove a trailing separator before symlink_metadata: on Unix `link/`
@@ -161,7 +203,7 @@ pub fn search_with_text_case(
         None
     };
     let mut bytes = Vec::new();
-    scan(&absolute, cancel, |path, relative, results| {
+    scan(&absolute, cancel, false, |path, relative, results| {
         let matches_path = || {
             filter.is_empty()
                 || relative
@@ -173,10 +215,7 @@ pub fn search_with_text_case(
         if mode == Mode::Backlinks && current.as_deref().is_some_and(|p| same_path(relative, p)) {
             return Ok(());
         }
-        let text = if mode == Mode::Files {
-            // Filename filtering mustn't read file contents, even for oversized notes.
-            ""
-        } else if let Ok(text) = read_note(path, &mut bytes, cancel) {
+        let text = if let Ok(text) = read_note(path, &mut bytes, cancel) {
             text
         } else {
             check(cancel)?;
@@ -184,11 +223,7 @@ pub fn search_with_text_case(
             return Ok(());
         };
         match mode {
-            Mode::Files => {
-                if matches_path() {
-                    results.push(path, 0, String::new());
-                }
-            }
+            Mode::Files => unreachable!("filename scans never read content"),
             Mode::Text => {
                 for (index, line) in text.lines().enumerate() {
                     check(cancel)?;
@@ -295,6 +330,7 @@ impl FoldedPattern {
 fn scan(
     root: &Path,
     cancel: &AtomicBool,
+    all_names: bool,
     mut visit: impl FnMut(&Path, &Path, &mut Results) -> io::Result<()>,
 ) -> io::Result<Results> {
     let mut results = Results::default();
@@ -322,7 +358,7 @@ fn scan(
             results.skipped += 1;
             continue;
         };
-        if excluded(&entry, kind) {
+        if excluded(&entry, kind, all_names) {
             results.skipped += 1;
             continue;
         }
@@ -338,7 +374,7 @@ fn scan(
             }
             continue;
         }
-        if !is_note(&path) {
+        if !all_names && !is_note(&path) {
             continue;
         }
         let relative = path.strip_prefix(root).expect("read_dir child of root");
@@ -755,6 +791,21 @@ mod tests {
     }
 
     #[test]
+    fn show_all_search_lists_binary_and_dot_files_without_searching_their_contents() {
+        let v = Vault::new();
+        let pdf = v.put("手册/Driver.PDF", [0xff, 0x00]);
+        let dot = v.put(".local", "do not search this");
+        v.put(".cache/more.local", "hidden subtree");
+        let cancel = AtomicBool::new(false);
+        let find = |s| search_names(&v.0, s, true, &cancel).unwrap().hits;
+        assert_eq!(find("driver.pdf")[0].path, pdf);
+        assert_eq!(find(".local").len(), 1);
+        assert_eq!(find(".local")[0].path, dot);
+        assert!(v.find(Mode::Files, "driver.pdf").hits.is_empty());
+        assert!(v.find(Mode::Text, "do not search").hits.is_empty());
+    }
+
+    #[test]
     fn recursive_path_filter_is_not_a_content_search() {
         let v = Vault::new();
         for ext in ["MD", "markDown", "mdx", "mdown", "mkd", "txt", "md.bak"] {
@@ -1043,7 +1094,7 @@ mod tests {
         v.put("A.md", "needle");
         v.put("B.md", "needle");
         let cancel = AtomicBool::new(false);
-        let err = scan(&v.0, &cancel, |path, _, results| {
+        let err = scan(&v.0, &cancel, false, |path, _, results| {
             assert!(results.hits.is_empty());
             results.push(path, 1, "needle".into());
             cancel.store(true, Ordering::Relaxed);

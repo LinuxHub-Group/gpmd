@@ -100,7 +100,8 @@ impl Write {
 #[test]
 fn stale_draft_jobs_cannot_write_discard_or_authorize_close() {
     let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("demo.md");
+    // On macOS the system temporary path can include the /var symlink.
+    let path = dir.path().canonicalize().unwrap().join("demo.md");
     std::fs::write(&path, "before").unwrap();
     let tab = Tab::new(path.clone(), read_snapshot(&path).unwrap());
     let delayed = Write::new(&tab, "after".into());
