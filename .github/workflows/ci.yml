@@ -42,8 +42,9 @@ jobs:
           - { platform: Linux, os: ubuntu-24.04 }
           - { platform: Linux ARM64, os: ubuntu-24.04-arm }
           - { platform: Windows, os: windows-latest }
-          # Match the release runner; macos-latest can queue indefinitely.
-          - { platform: macOS, os: macos-15 }
+          # Keep native Intel coverage independent of the ARM64 runner queue.
+          - { platform: macOS ARM64, os: macos-latest }
+          - { platform: macOS Intel, os: macos-15-intel }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
