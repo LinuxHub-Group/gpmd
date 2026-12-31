@@ -36,7 +36,7 @@ enum Change {
     Clear,
 }
 
-fn valid(path: &Path) -> bool {
+pub(super) fn valid(path: &Path) -> bool {
     use std::path::Component;
     path.is_absolute()
         && path.as_os_str().len() <= 4096
@@ -114,7 +114,7 @@ impl Entries {
     }
 }
 
-mod storage {
+pub(super) mod storage {
     use super::*;
 
     fn real(path: &Path) -> io::Result<fs::Metadata> {
@@ -134,7 +134,11 @@ mod storage {
 
     // Walk from the root, including the final component (without a trailing slash).
     // Only create directories for the trusted config path, never for a saved entry.
-    pub(super) fn check_path(path: &Path, folder: bool, create: bool) -> io::Result<()> {
+    pub(in crate::app::workspace) fn check_path(
+        path: &Path,
+        folder: bool,
+        create: bool,
+    ) -> io::Result<()> {
         if !valid(path) {
             return Err(io::Error::other("Expected an absolute local UTF-8 path"));
         }
@@ -161,7 +165,7 @@ mod storage {
         Ok(())
     }
 
-    fn open_file(path: &Path, lock: bool) -> io::Result<File> {
+    pub(in crate::app::workspace) fn open_file(path: &Path, lock: bool) -> io::Result<File> {
         match real(path) {
             Ok(meta) if meta.is_file() => (),
             Ok(_) => return Err(io::Error::other("Not a regular shelf file")),
@@ -190,7 +194,7 @@ mod storage {
     // Resolve config components relative to pinned parents. Keep the final handle
     // alive through publication, even if a directory gets replaced concurrently.
     #[cfg(target_os = "linux")]
-    fn config_handle(dir: &Path) -> io::Result<(File, PathBuf)> {
+    pub(in crate::app::workspace) fn config_handle(dir: &Path) -> io::Result<(File, PathBuf)> {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
         if !valid(dir) {
             return Err(io::Error::other("Invalid config directory"));

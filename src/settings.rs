@@ -5,6 +5,7 @@
 //! - Reading column width presets (`720px` / `880px` / `1080px` / `1280px`)
 //! - Live typography preview updating immediately with font family, size, and theme
 //! - Searchable Display and Monospace font pickers with virtualized [`uniform_list`] rendering
+//! - Startup session restoration and Files sidebar filtering
 //! - External editor configuration (Auto + lazily-detected editors + custom command input)
 //!   and code block line-wrapping toggle
 //! - Interactive keyboard shortcut customizer with live key recording and conflict detection
@@ -764,6 +765,7 @@ pub struct SettingsCallbacks {
     pub on_toggle_code_wrap: SettingsCallback<bool>,
     pub on_toggle_render_math: SettingsCallback<bool>,
     pub on_toggle_render_mermaid: SettingsCallback<bool>,
+    pub on_toggle_restore_session: SettingsCallback<bool>,
     pub on_toggle_show_all_files: SettingsCallback<bool>,
     pub on_open_font_picker: SettingsCallback<Option<FontPickerTarget>>,
     pub on_toggle_mono_show_all: SettingsAction,
@@ -2328,28 +2330,49 @@ fn render_general_tab(
     let on_math_off = Rc::clone(&callbacks.on_toggle_render_math);
     let on_mermaid_on = Rc::clone(&callbacks.on_toggle_render_mermaid);
     let on_mermaid_off = Rc::clone(&callbacks.on_toggle_render_mermaid);
+    let on_restore = Rc::clone(&callbacks.on_toggle_restore_session);
+    let on_fresh_start = Rc::clone(&callbacks.on_toggle_restore_session);
     let on_files_md = Rc::clone(&callbacks.on_toggle_show_all_files);
     let on_files_all = Rc::clone(&callbacks.on_toggle_show_all_files);
 
-    tab_scroll_pane("settings-general-scroll")
+    // Let the pane scroll rather than squeezing the cards when labels wrap.
+    let content = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(SECTION_GAP))
         .child(tab_header(
             "General",
-            "Configure your external editor, rendering options, and file browser.",
+            "Configure startup, files, your external editor, and rendering.",
             theme,
         ))
         .child(section_group(
-            "EXTERNAL EDITOR",
+            "STARTUP",
             theme,
-            div()
-                .w_full()
-                .p(px(12.))
-                .child(render_external_editor_section(
-                    state,
-                    config,
-                    detected_editors(),
+            div().w_full().px(px(12.)).py(px(10.)).child(setting_row(
+                setting_label(
+                    "Restore Session",
+                    "Reopen your previous tabs on startup.",
                     theme,
-                    callbacks,
-                )),
+                ),
+                segmented_group(theme)
+                    .flex_shrink_0()
+                    .child(segment_btn(
+                        "settings-restore-session-on",
+                        "On",
+                        config.restore_session,
+                        theme,
+                        move |window, cx| on_restore(true, window, cx),
+                    ))
+                    .child(segment_btn(
+                        "settings-restore-session-off",
+                        "Off",
+                        !config.restore_session,
+                        theme,
+                        move |window, cx| on_fresh_start(false, window, cx),
+                    )),
+            )),
         ))
         .child(section_group(
             "FILE BROWSER",
@@ -2357,7 +2380,7 @@ fn render_general_tab(
             div().w_full().px(px(12.)).py(px(10.)).child(setting_row(
                 setting_label(
                     "Show All Files",
-                    "Display non-Markdown and hidden files in the Files sidebar.",
+                    "Include PDFs, code, images, and hidden files in the sidebar.",
                     theme,
                 ),
                 segmented_group(theme)
@@ -2377,6 +2400,20 @@ fn render_general_tab(
                         move |window, cx| on_files_all(true, window, cx),
                     )),
             )),
+        ))
+        .child(section_group(
+            "EXTERNAL EDITOR",
+            theme,
+            div()
+                .w_full()
+                .p(px(12.))
+                .child(render_external_editor_section(
+                    state,
+                    config,
+                    detected_editors(),
+                    theme,
+                    callbacks,
+                )),
         ))
         .child(section_group(
             "RENDERING",
@@ -2462,7 +2499,10 @@ fn render_general_tab(
                             )),
                     )),
                 ),
-        ))
+        ));
+
+    tab_scroll_pane("settings-general-scroll")
+        .child(content)
         .into_any_element()
 }
 

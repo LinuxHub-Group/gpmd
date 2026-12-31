@@ -35,6 +35,29 @@ pub(super) fn same_path(a: &Path, b: &Path) -> bool {
 pub(super) struct Branches(HashSet<PathBuf>);
 
 impl Branches {
+    pub fn expanded(&self) -> impl Iterator<Item = &Path> {
+        self.0.iter().map(PathBuf::as_path)
+    }
+
+    pub fn restore(root: &Path, paths: Vec<PathBuf>) -> Self {
+        // Only entries found during a normal tree scan can ever be expanded.
+        Self(
+            paths
+                .into_iter()
+                .filter(|path| {
+                    path.strip_prefix(root).is_ok_and(|rel| {
+                        !rel.as_os_str().is_empty()
+                            && rel.components().count() <= MAX_DEPTH
+                            && rel
+                                .components()
+                                .all(|c| matches!(c, std::path::Component::Normal(_)))
+                    })
+                })
+                .take(MAX_EXPANDED)
+                .collect(),
+        )
+    }
+
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }

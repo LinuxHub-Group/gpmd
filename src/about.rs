@@ -23,7 +23,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Product description shown beneath the app name and version.
 const APP_DESCRIPTION: &str =
-    "A native local Markdown knowledge base for reading and light editing.";
+    "A native local Markdown knowledge base with light editing and optional session restore.";
 
 /// GPUI version displayed in the About metadata card.
 pub const GPUI_VERSION: &str = "0.3.0";
@@ -76,10 +76,14 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::NewFolder),
                 action(KeyAction::OpenFile),
                 action(KeyAction::SaveNote),
+                ShortcutRow {
+                    label: "Click M in Files or on a tab to save that note.",
+                    keys: Vec::new(),
+                },
                 action(KeyAction::CloseNote),
                 action(KeyAction::SearchLibrary),
                 ShortcutRow {
-                    label: "Library Text search: turn off Aa to ignore case.",
+                    label: "Files: search names or switch to Text, Tags or Backlinks. Aa matches case.",
                     keys: Vec::new(),
                 },
                 action(KeyAction::Back),
@@ -93,6 +97,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             title: "SOURCE EDITOR",
             rows: vec![
                 action(KeyAction::CycleView),
+                ShortcutRow {
+                    label: "Split: preview first, source on the right or below.",
+                    keys: Vec::new(),
+                },
                 ShortcutRow {
                     label: "Undo",
                     keys: vec![format!("{mod_key}+Z")],
@@ -131,6 +139,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             title: "VIEW & NAVIGATION",
             rows: vec![
                 action(KeyAction::ToggleOutline),
+                ShortcutRow {
+                    label: "Jump to a chapter with View → Jump to Heading.",
+                    keys: Vec::new(),
+                },
                 action(KeyAction::ToggleTheme),
                 action(KeyAction::ToggleCodeWrap),
                 with_alias(KeyAction::ZoomIn, zoom_plus, &format!("{mod_key}++")),

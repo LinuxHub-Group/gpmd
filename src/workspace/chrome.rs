@@ -122,18 +122,19 @@ impl MdViewApp {
                             this.open_path(path.clone(), None, window, cx);
                         }
                     }))
-                    .when_else(
-                        tab.dirty,
-                        |el| el.child(div().size(px(7.)).rounded_full().bg(accent)),
-                        |el| {
-                            el.child(icon_svg(
-                                Icon::FileText,
-                                14.,
-                                if active { accent } else { fg },
-                            ))
-                        },
-                    )
+                    .child(icon_svg(
+                        Icon::FileText,
+                        14.,
+                        if active { accent } else { fg },
+                    ))
                     .child(div().min_w_0().truncate().child(name))
+                    .when(tab.dirty, |el| {
+                        el.child(folder::controls::save_mark(
+                            self.theme,
+                            &cx.weak_entity(),
+                            tab.path.clone(),
+                        ))
+                    })
                     .child(
                         div()
                             .id("close-tab")
@@ -219,30 +220,6 @@ impl MdViewApp {
             .bg(hsla_from_rgb(c.titlebar_bg))
             .border_b_1()
             .border_color(hsla_from_rgb(c.border_subtle));
-        if width >= 420.
-            && (!self.workspace.history.back.is_empty()
-                || !self.workspace.history.forward.is_empty())
-        {
-            for (back, id, icon, hint) in [
-                (true, "nav-back", Icon::Back, "Back"),
-                (false, "nav-forward", Icon::Forward, "Forward"),
-            ] {
-                let enabled = if back {
-                    !self.workspace.history.back.is_empty()
-                } else {
-                    !self.workspace.history.forward.is_empty()
-                };
-                bar = bar.child(tool(id, icon, hint).when_else(
-                    enabled,
-                    |el| {
-                        el.on_click(
-                            cx.listener(move |this, _, window, cx| this.travel(back, window, cx)),
-                        )
-                    },
-                    |el| el.opacity(0.35).cursor_default(),
-                ));
-            }
-        }
         if tab.is_none() {
             let title = self
                 .current_path
@@ -286,57 +263,14 @@ impl MdViewApp {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
             );
         }
-        if width >= 620.
-            && self.outline.len() >= 3
-            && !(self.show_sidebar && self.active_sidebar_tab() == SidebarTab::Outline)
-        {
+        if width >= 390. && !self.outline.is_empty() {
             bar = bar.child(
                 tool("tools-outline", Icon::List, "Jump to heading")
                     .on_click(cx.listener(|this, _, window, cx| this.show_headings(window, cx))),
             );
         }
-        if tab.is_some_and(|t| t.base.text.len() <= MAX_EDITOR_BYTES) {
+        if tab.is_some_and(|t| t.retained_bytes() <= MAX_EDITOR_BYTES) {
             bar = bar.child(self.view_switch(compact, cx));
-        }
-        // The conflict banner owns Save copy. Don't offer the same action twice.
-        if tab.is_some_and(|t| t.dirty && !t.conflict) {
-            let color = hsla_from_rgb(c.window_bg);
-            bar = bar.child(
-                div()
-                    .id("save-note")
-                    .role(gpui::Role::Button)
-                    .aria_label("Save note")
-                    .ml(px(3.))
-                    .h(px(30.))
-                    .px(px(if compact { 8. } else { 12. }))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .rounded(px(6.))
-                    .text_size(px(12.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(color)
-                    .bg(hsla_from_rgb(c.accent))
-                    .tooltip(tip(
-                        self.theme,
-                        format!(
-                            "Save · {}",
-                            self.config.keybindings.display(KeyAction::SaveNote)
-                        ),
-                    ))
-                    .when_else(
-                        !self.workspace.busy && !self.loading,
-                        |el| {
-                            el.cursor_pointer().hover(|s| s.opacity(0.87)).on_click(
-                                cx.listener(|this, _, window, cx| this.save_note(window, cx)),
-                            )
-                        },
-                        |el| el.opacity(0.6),
-                    )
-                    .child(icon_svg(Icon::Save, 14., color))
-                    .when(!compact, |el| el.child("Save")),
-            );
         }
         bar.into_any_element()
     }
@@ -395,8 +329,10 @@ impl MdViewApp {
     fn notice_strip(&self, cx: &mut Context<Self>) -> AnyElement {
         let c = self.theme.chrome;
         let tab = self.tab();
-        let conflict = tab.is_some_and(|t| t.conflict);
-        let recovered = tab.is_some_and(|t| t.recovered);
+        // Global errors may concern a different tab (e.g. a background save).
+        // Never place actions targeting the current note next to that message.
+        let conflict = self.error_banner.is_none() && tab.is_some_and(|t| t.conflict);
+        let recovered = self.error_banner.is_none() && tab.is_some_and(|t| t.recovered);
         let info = self
             .error_banner
             .as_deref()
@@ -516,6 +452,21 @@ impl MdViewApp {
                     .w_full()
                     .flex()
                     .when(vertical, |el| el.flex_col())
+                    .when(mode != View::Source, |el| {
+                        el.child(self.render_document_canvas(cx))
+                    })
+                    .when(mode == View::Split, |el| {
+                        el.child(
+                            div()
+                                .flex_none()
+                                .bg(hsla_from_rgb(c.border_subtle))
+                                .when_else(
+                                    vertical,
+                                    |el| el.h(px(1.)).w_full(),
+                                    |el| el.w(px(1.)).h_full(),
+                                ),
+                        )
+                    })
                     .when_some(
                         self.tab()
                             .filter(|tab| tab.mode != View::Preview)
@@ -531,22 +482,7 @@ impl MdViewApp {
                                     .child(editor),
                             )
                         },
-                    )
-                    .when(mode == View::Split, |el| {
-                        el.child(
-                            div()
-                                .flex_none()
-                                .bg(hsla_from_rgb(c.border_subtle))
-                                .when_else(
-                                    vertical,
-                                    |el| el.h(px(1.)).w_full(),
-                                    |el| el.w(px(1.)).h_full(),
-                                ),
-                        )
-                    })
-                    .when(mode != View::Source, |el| {
-                        el.child(self.render_document_canvas(cx))
-                    }),
+                    ),
             )
             .into_any_element()
     }

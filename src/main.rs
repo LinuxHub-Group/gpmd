@@ -25,9 +25,9 @@ use gpui::{
     WindowDecorations, WindowOptions,
 };
 use gpui_platform::application;
-use mdview::config::StorageProfile;
+use mdview::config::{AppConfig, StorageProfile};
 
-use crate::app::MdViewApp;
+use crate::app::{MdViewApp, Session};
 use crate::icons::Icons;
 
 /// Coordinates macOS `application:openURLs:` events across cold launch (before `run` fires)
@@ -124,9 +124,43 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 }
 
 fn open_viewer_window(initial_path: Option<PathBuf>, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1060.), px(760.)), cx);
+    if initial_path.is_some() {
+        create_window(initial_path, AppConfig::load(), None, cx);
+        return;
+    }
+    // Read only bounded local metadata before choosing the window bounds.
+    // A late Finder open takes precedence over the implicit startup window.
+    cx.spawn(async move |cx| {
+        let (config, session) = cx
+            .background_executor()
+            .spawn(async {
+                let config = AppConfig::load();
+                let session = config.restore_session.then(Session::load).flatten();
+                (config, session)
+            })
+            .await;
+        cx.update(|cx| {
+            if cx.windows().is_empty() {
+                create_window(None, config, session, cx);
+                cx.activate(true);
+            }
+        });
+    })
+    .detach();
+}
+
+fn create_window(
+    initial_path: Option<PathBuf>,
+    config: AppConfig,
+    session: Option<Session>,
+    cx: &mut App,
+) {
+    let placement = session.as_ref().and_then(|s| s.window_bounds(cx));
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id: placement.map(|(_, display)| display),
+        window_bounds: Some(placement.map(|(bounds, _)| bounds).unwrap_or_else(|| {
+            WindowBounds::Windowed(Bounds::centered(None, size(px(1060.), px(760.)), cx))
+        })),
         titlebar: Some(TitlebarOptions {
             title: Some("mdview".into()),
             appears_transparent: true,
@@ -146,7 +180,7 @@ fn open_viewer_window(initial_path: Option<PathBuf>, cx: &mut App) {
     };
 
     cx.open_window(options, move |window, cx| {
-        cx.new(|cx| MdViewApp::new(initial_path, window, cx))
+        cx.new(|cx| MdViewApp::new(initial_path, config, session, window, cx))
     })
     .detach_and_log_err(cx);
 }

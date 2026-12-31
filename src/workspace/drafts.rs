@@ -17,14 +17,14 @@ impl Write {
             .input
             .as_ref()
             .map(|input| Arc::from(input.read(cx).text()))
-            .unwrap_or_else(|| tab.base.text.clone());
+            .unwrap_or_else(|| tab.base().text.clone());
         Self::new(tab, text)
     }
 
     fn new(tab: &Tab, text: Arc<str>) -> Self {
         Self {
             path: tab.path.clone(),
-            base: tab.base.clone(),
+            base: tab.base().clone(),
             text,
             pending: tab.pending.clone(),
             gate: tab.gate.clone(),
@@ -122,7 +122,7 @@ impl MdViewApp {
         let Some(input) = tab.input.clone() else {
             return;
         };
-        tab.dirty = input.read(cx).text() != tab.base.text.as_ref();
+        tab.dirty = input.read(cx).text() != tab.base().text.as_ref();
         let revision = tab.gate.revision.fetch_add(1, Ordering::AcqRel) + 1;
         let gate = tab.gate.clone();
         let path = tab.path.clone();
@@ -217,13 +217,37 @@ impl MdViewApp {
     }
 
     pub(in crate::app) fn save_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(path) = self.current_path.clone() {
+            self.save_path(&path, window, cx);
+        }
+    }
+
+    pub(in crate::app) fn save_path(
+        &mut self,
+        path: &Path,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.modal() || self.loading || self.workspace.busy {
+            return;
+        }
         self.dismiss_menus();
-        let Some(tab) = self.tab() else { return };
+        let Some(tab) = self.workspace.tabs.iter().find(|t| t.path == path) else {
+            return;
+        };
         if !tab.dirty || tab.read_only().is_some() {
             return;
         }
         if tab.conflict {
-            self.save_copy(window, cx);
+            if self.current_path.as_deref() == Some(path) {
+                self.save_copy(window, cx);
+            } else {
+                self.error_banner = Some(format!(
+                    "Open {} to review the conflict and save a copy.",
+                    path.display()
+                ));
+                cx.notify();
+            }
             return;
         }
         let write = Write::now(tab, cx);
@@ -243,21 +267,28 @@ impl MdViewApp {
                 Ok((result, conflict, published))
             },
             move |this, (result, conflict, published), window, cx| {
-                let Some(tab) = this.tab_mut().filter(|t| Arc::ptr_eq(&t.gate, &gate)) else {
+                let Some(tab) = this
+                    .workspace
+                    .tabs
+                    .iter_mut()
+                    .find(|t| Arc::ptr_eq(&t.gate, &gate))
+                else {
                     return;
                 };
                 match result {
                     Ok((base, obsolete)) => {
                         tab.backup_task = None;
-                        tab.base = base;
+                        tab.base = Some(base);
                         tab.conflict = false;
                         tab.backup_error = None;
                         tab.dirty = tab
                             .input
                             .as_ref()
-                            .is_some_and(|i| i.read(cx).text() != tab.base.text.as_ref());
+                            .is_some_and(|i| i.read(cx).text() != tab.base().text.as_ref());
                         if tab.dirty {
-                            this.note_changed(window, cx);
+                            if this.current_path.as_ref() == Some(&tab.path) {
+                                this.note_changed(window, cx);
+                            }
                             return;
                         }
                         // Published images now resolve from disk; keep only those
@@ -279,7 +310,8 @@ impl MdViewApp {
                     }
                     Err(err) => {
                         tab.conflict |= conflict;
-                        this.error_banner = Some(format!("Could not save: {err}"));
+                        this.error_banner =
+                            Some(format!("Could not save {}: {err}", tab.path.display()));
                     }
                 }
             },

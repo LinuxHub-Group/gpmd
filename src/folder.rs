@@ -22,14 +22,12 @@ use panel::SearchPanel;
 use tree::{same_path, Branches, Row, Snapshot};
 use watch::LibraryWatch;
 
-pub(super) fn is_markdown(path: &Path) -> bool {
-    tree::is_markdown(path)
+fn in_library(path: &Path, root: Option<&Path>) -> bool {
+    root.is_some_and(|root| path.ancestors().any(|parent| same_path(parent, root)))
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum SidebarTab {
-    Files,
-    Outline,
+pub(super) fn is_markdown(path: &Path) -> bool {
+    tree::is_markdown(path)
 }
 
 /// Dropping a foreground task cancels its receiver, not necessarily a running
@@ -49,6 +47,7 @@ pub(super) struct FolderBrowser {
     root: PathBuf,
     show_all: Arc<AtomicBool>,
     branches: Branches,
+    pub(super) collapsed: bool,
     snapshot: Arc<Snapshot>,
     scroll: UniformListScrollHandle,
     active: Option<PathBuf>,
@@ -133,6 +132,8 @@ impl FolderBrowser {
                         };
                         folder.watch_failed |= changes.failed;
                         folder.invalidate_all |= changes.all;
+                        let names_changed = !changes.directories.is_empty()
+                            && folder.panel.as_ref().is_some_and(|p| p.mode == Mode::Files);
                         for path in changes.directories {
                             if folder.invalid.len() >= 256 {
                                 folder.invalidate_all = true;
@@ -145,7 +146,7 @@ impl FolderBrowser {
                         if folder.invalidate_all || !folder.invalid.is_empty() {
                             folder.rebuild(cx);
                         }
-                        if changes.search || changes.all {
+                        if changes.search || changes.all || names_changed {
                             if let Some(panel) = &mut folder.panel {
                                 panel.refresh(&folder.root, folder.active.as_deref(), cx);
                             }
@@ -198,12 +199,26 @@ impl MdViewApp {
         self.folder.as_ref().map(|folder| folder.root.as_path())
     }
 
+    pub(super) fn expanded_folders(&self) -> impl Iterator<Item = &Path> {
+        self.folder
+            .iter()
+            .flat_map(|folder| folder.branches.expanded())
+    }
+
     /// Replacing the browser cancels its scan, query, input and native watch.
     /// Open documents and their independent file watchers are unaffected.
     pub fn open_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        self.open_folder_with_state(path, None, cx);
+    }
+
+    pub(super) fn open_folder_with_state(
+        &mut self,
+        path: PathBuf,
+        expanded: Option<Vec<PathBuf>>,
+        cx: &mut Context<Self>,
+    ) {
         self.dismiss_menus();
         self.show_sidebar = true;
-        self.sidebar_tab = SidebarTab::Files;
         if let Some(previous) = self.folder.take() {
             let snapshot = previous.snapshot;
             cx.background_executor()
@@ -213,17 +228,27 @@ impl MdViewApp {
                 .detach();
         }
         let root = workspace::note_path(path);
-        self.visit_shelf(&root, true, cx);
+        let restoring = expanded.is_some();
+        if !restoring {
+            self.replace_session_root();
+            self.visit_shelf(&root, true, cx);
+        }
+        let branches = Branches::restore(&root, expanded.unwrap_or_default());
         let show_all = Arc::new(AtomicBool::new(self.config.show_all_files));
         self.folder = Some(FolderBrowser {
             _watch: FolderBrowser::watch(root.clone(), show_all.clone(), cx),
             show_all,
             root,
-            branches: Branches::default(),
+            branches,
+            collapsed: false,
             snapshot: Arc::default(),
             scroll: UniformListScrollHandle::new(),
-            active: None,
-            reveal: false,
+            active: if restoring {
+                self.current_path.clone()
+            } else {
+                None
+            },
+            reveal: restoring,
             invalidate_all: true,
             invalid: HashSet::new(),
             scan: None,
@@ -289,6 +314,10 @@ impl MdViewApp {
                 .show_all
                 .store(self.config.show_all_files, Ordering::Relaxed);
             folder.menu = None;
+            if let Some(panel) = folder.panel.as_mut().filter(|p| p.mode == Mode::Files) {
+                panel.run(&folder.root, folder.active.as_deref(), cx);
+            }
+            folder.invalidate_all = true;
             folder.rebuild(cx);
         }
     }
@@ -302,48 +331,96 @@ impl MdViewApp {
         }
     }
 
-    pub(super) fn active_sidebar_tab(&self) -> SidebarTab {
-        if self.outline.is_empty() {
-            SidebarTab::Files
-        } else {
-            self.sidebar_tab
-        }
+    fn modified_notes(&self) -> Vec<PathBuf> {
+        self.workspace
+            .open_notes()
+            .filter(|(_, dirty)| *dirty)
+            .map(|(path, _)| path.to_owned())
+            .collect()
     }
 
-    pub(super) fn render_sidebar_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
-        let chrome = self.theme.chrome;
-        let show_labels = self.config.sidebar_width >= 205.;
-        let mut tabs = div().w_full().h(px(30.)).flex().gap(px(4.));
-        for tab in [SidebarTab::Files, SidebarTab::Outline] {
-            let active = self.active_sidebar_tab() == tab;
-            let enabled = tab == SidebarTab::Files || !self.outline.is_empty();
-            let (id, icon, label) = match tab {
-                SidebarTab::Files => ("files-tab", Icon::Folder, "Files"),
-                SidebarTab::Outline => ("outline-tab", Icon::ListTree, "Outline"),
-            };
-            tabs = tabs.child(
-                controls::segment(self.theme, id, icon, label, active, !show_labels)
-                    .tooltip(controls::tip(self.theme, label))
-                    .flex_1()
-                    .min_w_0()
-                    .when(!enabled, |el| el.opacity(0.5))
-                    .when(enabled && !active, |el| {
-                        el.cursor_pointer()
-                            .focusable()
-                            .tab_stop(true)
-                            .focus_visible(move |s| s.border_color(hsla_from_rgb(chrome.accent)))
-                            .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if this.library_input_focused(window, cx) {
-                                    this.focus_handle.focus(window, cx);
-                                }
-                                this.sidebar_tab = tab;
-                                cx.notify();
-                            }))
-                    }),
-            );
+    // Keep unrelated open files reachable when replacing or closing the root.
+    // There are at most MAX_TABS; unlike the tree this list is always small.
+    pub(super) fn render_loose_notes(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self
+            .folder
+            .as_ref()
+            .is_some_and(|f| f.show_search_results())
+        {
+            return None;
         }
-        tabs.into_any_element()
+        let theme = self.theme;
+        let root = self.library_root();
+        let mut files = self
+            .workspace
+            .open_notes()
+            .chain(
+                self.current_path
+                    .as_deref()
+                    .filter(|p| !is_markdown(p))
+                    .map(|p| (p, false)),
+            )
+            .filter(|(path, _)| !in_library(path, root))
+            .peekable();
+        files.peek()?;
+        let app = cx.weak_entity();
+        let mut rows = div()
+            .id("loose-notes")
+            .w_full()
+            .flex_none()
+            .py(px(5.))
+            .px(px(5.))
+            .max_h(gpui::relative(if root.is_some() { 0.35 } else { 0.65 }))
+            .overflow_y_scroll()
+            .when(root.is_some(), |el| {
+                el.border_b_1()
+                    .border_color(hsla_from_rgb(theme.chrome.border_subtle))
+            });
+        for (ix, (path, dirty)) in files.enumerate() {
+            let active = self.current_path.as_deref() == Some(path);
+            let file = path.to_owned();
+            let row = controls::library_row(theme, active)
+                .id(("loose-note", ix))
+                .h(px(30.))
+                .pl(px(17.))
+                .pr(px(4.))
+                .gap(px(5.))
+                .text_size(px(13.))
+                .tooltip(controls::tip(theme, path.display().to_string()))
+                .on_click(cx.listener(move |view, _, window, cx| {
+                    if !active {
+                        view.open_path(file.clone(), None, window, cx);
+                    }
+                }))
+                .child(icon_svg(
+                    if is_markdown(path) {
+                        Icon::Markdown
+                    } else {
+                        Icon::File
+                    },
+                    14.,
+                    hsla_from_rgb(theme.chrome.text_muted),
+                ))
+                .child(controls::label(controls::file_name(path)))
+                .when(dirty, |el| {
+                    el.child(controls::save_mark(theme, &app, path.to_owned()))
+                });
+            rows = rows.child(row);
+        }
+        Some(rows.into_any_element())
+    }
+
+    pub(super) fn render_files_header(&self, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(folder) = &self.folder {
+            return self.render_library_search(folder.panel.as_ref(), cx);
+        }
+        div()
+            .pl(px(5.))
+            .text_size(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(hsla_from_rgb(self.theme.chrome.text))
+            .child("Files")
+            .into_any_element()
     }
 
     pub(super) fn render_folder_list(
@@ -388,8 +465,15 @@ impl MdViewApp {
                 .child(open);
             return (empty.into_any_element(), None);
         };
-        if let Some(panel) = &folder.panel {
+        if let Some(panel) = folder
+            .panel
+            .as_ref()
+            .filter(|_| folder.show_search_results())
+        {
             return panel.render_results(folder, self.theme, self.workspace.hit_line, cx);
+        }
+        if folder.collapsed {
+            return (div().into_any_element(), None);
         }
         if folder.snapshot.rows.is_empty() {
             return (
@@ -407,6 +491,7 @@ impl MdViewApp {
         let theme = self.theme;
         let max_indent = (self.config.sidebar_width - 138.).max(12.);
         let app = cx.weak_entity();
+        let modified = self.modified_notes();
         let list = uniform_list("folder-list", snapshot.rows.len(), move |range, _, _| {
             range
                 .map(|ix| {
@@ -440,6 +525,12 @@ impl MdViewApp {
                     };
                     let selected = active.as_deref().is_some_and(|p| same_path(p, &path));
                     let name = controls::file_name(&path);
+                    // Use the actual tab path, not the spelling returned by read_dir.
+                    let mark = modified
+                        .iter()
+                        .find(|p| p.as_path() == path.as_ref())
+                        .or_else(|| modified.iter().find(|p| same_path(p, &path)))
+                        .map(|p| controls::save_mark(theme, &app, p.clone()));
                     let more = controls::more(theme, &app, &path, directory, selected);
                     let right_click = controls::right_click(&app, &path, directory);
                     let app = app.clone();
@@ -460,7 +551,7 @@ impl MdViewApp {
                                         .bg(hsla_from_rgb(chrome.border_subtle))
                                 }),
                         )
-                        .pl(px(3. + (depth as f32 * 12.).min(max_indent)))
+                        .pl(px(3. + ((depth + 1) as f32 * 12.).min(max_indent)))
                         .gap(px(3.))
                         .text_size(px(13.))
                         .when(!selected && !directory && !markdown, |el| {
@@ -516,6 +607,7 @@ impl MdViewApp {
                                 .ml(px(2.))
                                 .tooltip(controls::tip(theme, name)),
                         )
+                        .children(mark)
                         .child(more)
                 })
                 .collect::<Vec<_>>()
@@ -526,4 +618,15 @@ impl MdViewApp {
         .track_scroll(&folder.scroll);
         (list.into_any_element(), Some(&folder.scroll))
     }
+}
+
+#[test]
+fn loose_notes_follow_the_folder_boundary_not_a_name_prefix() {
+    let root = Path::new("Lab");
+    let inside = root.join("设备/采样.md");
+    let outside = Path::new("Lab-backup/采样.md");
+    assert!(in_library(&inside, Some(root)));
+    assert!(!in_library(outside, Some(root)));
+    assert!(in_library(outside, Some(Path::new("Lab-backup"))));
+    assert!(!in_library(&inside, None));
 }

@@ -5,6 +5,8 @@ mod chrome;
 pub(super) use chrome::BAR_HEIGHT;
 mod dialogs;
 mod drafts;
+mod session;
+pub(crate) use session::Session;
 mod shelf;
 use shelf::Shelf;
 
@@ -23,7 +25,8 @@ const MAX_TABS: usize = 20;
 const MAX_HISTORY: usize = 128;
 const MAX_TAB_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum View {
     #[default]
     Preview,
@@ -98,7 +101,9 @@ struct DraftGate {
 
 struct Tab {
     path: PathBuf,
-    base: Snapshot,
+    // Restored background tabs hold only metadata until first activation.
+    base: Option<Snapshot>,
+    resume_line: Option<usize>,
     input: Option<Entity<NoteInput>>,
     subscriptions: Vec<gpui::Subscription>,
     mode: View,
@@ -117,8 +122,16 @@ struct Tab {
 impl Tab {
     fn new(path: PathBuf, base: Snapshot) -> Self {
         Self {
+            base: Some(base),
+            ..Self::deferred(path)
+        }
+    }
+
+    fn deferred(path: PathBuf) -> Self {
+        Self {
             path,
-            base,
+            base: None,
+            resume_line: None,
             input: None,
             subscriptions: Vec::new(),
             mode: View::Preview,
@@ -135,11 +148,21 @@ impl Tab {
         }
     }
 
+    fn base(&self) -> &Snapshot {
+        self.base
+            .as_ref()
+            .expect("active or modified tab has a disk snapshot")
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.base.as_ref().map_or(0, |base| base.text.len())
+    }
+
     fn read_only(&self) -> Option<&str> {
-        if self.base.text.len() > MAX_EDITOR_BYTES {
+        if self.retained_bytes() > MAX_EDITOR_BYTES {
             return Some("Preview only: note exceeds 4 MiB");
         }
-        self.base.read_only.as_deref()
+        self.base().read_only.as_deref()
     }
 
     fn line(&self, cx: &App) -> usize {
@@ -150,6 +173,7 @@ impl Tab {
 #[derive(Default)]
 pub(super) struct Workspace {
     tabs: Vec<Tab>,
+    session: session::State,
     shelf: Shelf,
     pub(super) hit_line: Option<usize>,
     tab_scroll: ScrollHandle,
@@ -171,6 +195,18 @@ pub(super) struct ReaderTitle<'a> {
 }
 
 impl Workspace {
+    pub(super) fn open_notes(&self) -> impl Iterator<Item = (&Path, bool)> {
+        self.tabs.iter().map(|tab| (tab.path.as_path(), tab.dirty))
+    }
+
+    pub(super) fn can_travel(&self, back: bool) -> bool {
+        if back {
+            !self.history.back.is_empty()
+        } else {
+            !self.history.forward.is_empty()
+        }
+    }
+
     pub(super) fn reader_title(&self, path: Option<&Path>) -> Option<ReaderTitle<'_>> {
         let [tab] = self.tabs.as_slice() else {
             return None;
@@ -188,7 +224,7 @@ impl Workspace {
         }
         Some(ReaderTitle {
             name: tab.path.file_name()?,
-            can_split: tab.base.text.len() <= MAX_EDITOR_BYTES,
+            can_split: tab.retained_bytes() <= MAX_EDITOR_BYTES,
         })
     }
 }
@@ -273,12 +309,18 @@ fn block_for_line(lines: &[usize], target: usize) -> usize {
 impl MdViewApp {
     fn tab(&self) -> Option<&Tab> {
         let path = self.current_path.as_deref()?;
-        self.workspace.tabs.iter().find(|tab| tab.path == path)
+        self.workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.path == path && tab.base.is_some())
     }
 
     fn tab_mut(&mut self) -> Option<&mut Tab> {
         let path = self.current_path.as_deref()?;
-        self.workspace.tabs.iter_mut().find(|tab| tab.path == path)
+        self.workspace
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.path == path && tab.base.is_some())
     }
 
     fn view_mode(&self) -> View {
@@ -304,7 +346,7 @@ impl MdViewApp {
             .iter()
             .find(|tab| tab.path == path && tab.dirty)?;
         Some(Draft {
-            base: tab.base.clone(),
+            base: tab.base().clone(),
             text: tab.input.as_ref()?.read(cx).text().to_owned(),
         })
     }
@@ -368,7 +410,7 @@ impl MdViewApp {
             .tabs
             .iter()
             .filter(|t| t.path != path)
-            .map(|t| t.base.text.len())
+            .map(Tab::retained_bytes)
             .sum::<usize>();
         let is_new = !self.workspace.tabs.iter().any(|tab| tab.path == path);
         while (is_new && self.workspace.tabs.len() >= MAX_TABS)
@@ -378,7 +420,7 @@ impl MdViewApp {
             if let Some(i) = self.workspace.tabs.iter().position(|t| {
                 !t.dirty && t.path != path && Some(&t.path) != self.current_path.as_ref()
             }) {
-                retained_bytes -= self.workspace.tabs.remove(i).base.text.len();
+                retained_bytes -= self.workspace.tabs.remove(i).retained_bytes();
             } else if !is_new {
                 // A draft must always remain reachable, even after a large
                 // active note was replaced on disk.
@@ -406,12 +448,12 @@ impl MdViewApp {
         let index = if let Some(index) = self.workspace.tabs.iter().position(|tab| tab.path == path)
         {
             let tab = &mut self.workspace.tabs[index];
-            if !tab.dirty && !tab.base.same_version(&base) {
+            if !tab.dirty && !tab.base.as_ref().is_some_and(|old| old.same_version(&base)) {
                 tab.input = None;
                 tab.subscriptions.clear();
                 tab.pending.clear();
                 tab.images = Rc::default();
-                tab.base = base;
+                tab.base = Some(base);
             }
             index
         } else {
@@ -424,9 +466,10 @@ impl MdViewApp {
         if matches!(navigation, Navigation::Created) {
             tab.mode = View::Split;
         }
-        if tab.base.text.len() > MAX_EDITOR_BYTES {
+        if tab.retained_bytes() > MAX_EDITOR_BYTES {
             tab.mode = View::Preview;
         }
+        let source_line = tab.resume_line.take();
         let mut offset = tab.scroll;
         let mode = tab.mode;
         let anchor = if let Navigation::Open(anchor) = &navigation {
@@ -468,7 +511,7 @@ impl MdViewApp {
             if mode == View::Preview
                 && self
                     .tab()
-                    .is_some_and(|t| t.base.text.len() <= MAX_EDITOR_BYTES)
+                    .is_some_and(|t| t.retained_bytes() <= MAX_EDITOR_BYTES)
             {
                 target_mode = View::Split;
             }
@@ -480,6 +523,11 @@ impl MdViewApp {
             self.list_state.scroll_to(offset);
         }
         self.set_view(target_mode, window, cx);
+        if line == 0 && anchor.is_none() {
+            if let Some(saved) = source_line {
+                self.show_source_line(saved, cx);
+            }
+        }
         if line > 0 {
             self.show_source_line(line, cx);
         }
@@ -554,7 +602,7 @@ impl MdViewApp {
     ) {
         self.workspace.recheck_task = None;
         let Some(tab) = self.tab_mut() else { return };
-        if tab.base.same_version(&snapshot) {
+        if tab.base().same_version(&snapshot) {
             tab.conflict = false;
             if self
                 .error_banner
@@ -575,17 +623,17 @@ impl MdViewApp {
         let mode = tab.mode;
         let line = tab.line(cx);
         let path = tab.path.clone();
-        tab.base = snapshot;
+        tab.base = Some(snapshot);
         tab.pending.clear();
         tab.images = Rc::default();
-        if tab.base.text.len() > MAX_EDITOR_BYTES {
+        if tab.retained_bytes() > MAX_EDITOR_BYTES {
             tab.mode = View::Preview;
             tab.input = None;
             tab.subscriptions.clear();
         }
         if let Some(input) = &tab.input {
             input.update(cx, |input, cx| {
-                input.set_text(tab.base.text.to_string(), cx);
+                input.set_text(tab.base().text.to_string(), cx);
                 input.go_to_line(line, cx);
             });
         }
@@ -618,7 +666,7 @@ impl MdViewApp {
                 offset_in_item: px(0.),
             });
         }
-        if mode != View::Preview && tab.base.text.len() > MAX_EDITOR_BYTES {
+        if mode != View::Preview && tab.retained_bytes() > MAX_EDITOR_BYTES {
             self.set_transient_notice("Large note · preview only", cx);
             return;
         }
@@ -629,7 +677,7 @@ impl MdViewApp {
                 .get(self.list_state.logical_scroll_top().item_ix)
                 .copied()
                 .unwrap_or(1);
-            let text = tab.base.text.to_string();
+            let text = tab.base().text.to_string();
             let input = cx.new(|cx| NoteInput::new(text, true, cx));
             let changed = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
                 if !this.tab().is_some_and(|t| t.input.as_ref() == Some(input)) {

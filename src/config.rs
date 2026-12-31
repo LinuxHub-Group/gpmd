@@ -89,6 +89,8 @@ pub struct AppConfig {
     pub render_math: bool,
     /// Whether Mermaid diagrams are rendered when Phase 2 support is active.
     pub render_mermaid: bool,
+    /// Whether to reopen the previous session at startup.
+    pub restore_session: bool,
     /// Whether the Files sidebar shows non-Markdown and hidden (dot-prefixed) entries.
     pub show_all_files: bool,
     /// User-customized keyboard shortcut overrides persisted under `[keybindings]`.
@@ -108,7 +110,8 @@ impl Default for AppConfig {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             render_math: true,
             render_mermaid: true,
-            show_all_files: false,
+            restore_session: true,
+            show_all_files: true,
             keybindings: Keybindings::default(),
         }
     }
@@ -275,7 +278,8 @@ impl AppConfig {
         push_float_key(&mut out, "sidebar_width", sidebar_width);
         push_bool_key(&mut out, "render_math", self.render_math);
         push_bool_key(&mut out, "render_mermaid", self.render_mermaid);
-        push_bool_key(&mut out, "show_all_files", self.show_all_files);
+        push_bool_key(&mut out, "restore_session", self.restore_session);
+        push_bool_key(&mut out, "sidebar_show_all_files", self.show_all_files);
 
         if !self.keybindings.overrides().is_empty() {
             out.push_str("\n[keybindings]\n");
@@ -380,7 +384,14 @@ impl AppConfig {
                             cfg.render_mermaid = parsed;
                         }
                     }
-                    "show_all_files" => {
+                    "restore_session" => {
+                        if let Some(parsed) = parse_toml_bool(val) {
+                            cfg.restore_session = parsed;
+                        }
+                    }
+                    // Older builds wrote show_all_files = false even without a user choice.
+                    // Ignore that key; the next normal save records the new preference.
+                    "sidebar_show_all_files" => {
                         if let Some(parsed) = parse_toml_bool(val) {
                             cfg.show_all_files = parsed;
                         }
@@ -542,13 +553,56 @@ mod tests {
             sidebar_width: 280.0,
             render_math: false,
             render_mermaid: false,
+            restore_session: false,
             show_all_files: true,
             keybindings,
         };
         let serialized = cfg.to_toml();
+        assert!(serialized.contains("restore_session = false\n"));
         assert!(serialized.contains("[keybindings]"));
         let parsed = AppConfig::from_toml(&serialized);
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn startup_and_file_preferences_default_to_enabled() {
+        for input in [
+            "",
+            "restore_session = invalid\nsidebar_show_all_files = invalid",
+            "show_all_files = true",
+        ] {
+            let cfg = AppConfig::from_toml(input);
+            assert!(cfg.restore_session);
+            assert!(cfg.show_all_files);
+        }
+    }
+
+    #[test]
+    fn legacy_file_filter_migrates_once_without_resetting_other_preferences() {
+        let legacy = r#"
+            font_size = 17
+            show_all_files = false
+            code_wrap = true
+            [keybindings]
+            edit_file = "alt-e"
+        "#;
+        let mut cfg = AppConfig::from_toml(legacy);
+        assert!(cfg.show_all_files);
+        assert_eq!(cfg.font_size, 17.0);
+        assert!(cfg.code_wrap);
+        assert_eq!(cfg.keybindings.active(KeyAction::EditFile), "alt-e");
+
+        let migrated = cfg.to_toml();
+        assert!(migrated.contains("sidebar_show_all_files = true\n"));
+        assert!(!migrated.contains("\nshow_all_files ="));
+        assert_eq!(AppConfig::from_toml(&migrated), cfg);
+
+        cfg.show_all_files = false;
+        let saved = cfg.to_toml();
+        assert!(saved.contains("sidebar_show_all_files = false\n"));
+        assert_eq!(AppConfig::from_toml(&saved), cfg);
+        let mixed = "sidebar_show_all_files = false\nshow_all_files = true";
+        assert!(!AppConfig::from_toml(mixed).show_all_files);
     }
 
     #[test]
@@ -701,7 +755,8 @@ mod tests {
             sidebar_width: 310.0,
             render_math: true,
             render_mermaid: false,
-            show_all_files: true,
+            restore_session: true,
+            show_all_files: false,
             keybindings,
         };
         cfg.save_to(&path).expect("save_to should succeed");

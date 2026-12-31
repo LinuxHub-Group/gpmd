@@ -1,5 +1,5 @@
 //! Main GPUI application view (`MdViewApp`), actions, keybindings, async file loader,
-//! frameless Zed-style titlebar & categorized menus, Files / Outline sidebar, scrollbars,
+//! frameless Zed-style titlebar & categorized menus, file browser, scrollbars,
 //! text selection, Settings modal integration, and welcome showcase document.
 
 use std::cell::RefCell;
@@ -48,11 +48,12 @@ use crate::watch::FileWatch;
 use mdview::vault::{self, Snapshot};
 #[path = "workspace/mod.rs"]
 mod workspace;
+pub(crate) use workspace::Session;
 use workspace::{Navigation, Workspace};
 
 #[path = "folder.rs"]
 mod folder;
-use folder::{FolderBrowser, SidebarTab};
+use folder::FolderBrowser;
 
 #[path = "search.rs"]
 mod search;
@@ -227,12 +228,12 @@ pub const WELCOME_MARKDOWN: &str = r#"# mdview
 
 Your Markdown folder is your **personal knowledge base**. No import, server or proprietary notebook format.
 
-Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or press `Ctrl+N` / `Cmd+N` to start writing. **Shelf** lists pinned and recent paths on this device.
+Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or press `Ctrl+N` / `Cmd+N` to start writing. **Shelf** lists pinned and recent paths on this device. Launch without a path to reopen the last window. Only the selected note loads immediately. Turn this off under **Settings → General → Restore Session**.
 
 ## Working with notes
 
-- **Read · Split · Source**: a single standalone note opens without a tab bar. Choose **Split** in the title bar to see the source. Switch views without losing edits. Use the tabs to compare notes. The blue dot marks unsaved changes. Save explicitly with `Ctrl+S` / `Cmd+S`.
-- **Find connections**: search saved notes by name, text, tag or backlink. In **Text**, turn off **Aa** to ignore case. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with `Alt+Left` and `Alt+Right`.
+- **Read · Split · Source**: a single standalone note opens without a tab bar. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Unsaved notes show **M** in Files and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note.
+- **Find connections**: click the magnifier in Files to search names. Use its menu for Text, Tags or Backlinks. An empty Name or Text field keeps the folder tree visible. In **Text**, turn off **Aa** to ignore case. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with **View → Back / Forward** or `Alt+Left` and `Alt+Right`.
 - **Collect material**: paste text into a writable `.md` note. Open its folder as a library to paste screenshots or drop local images. Only referenced images go into `assets/` on save. Use the bottom-left table button in Split or Source for copied TSV cells.
 - **Recovery**: **File → Recovery** opens local drafts, revisions and Trash. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
 
@@ -243,7 +244,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 ## Highlights
 
 - **Light, Dark or System**: select **System** under **Options → Settings → Appearance** to follow your desktop. Toggling the theme manually pins a fixed palette.
-- **Browse a folder tree**: use **File → Open Folder…**, drop a directory or run `mdview ./docs`. Expand folders in place with live auto-refresh, switch between **Files** and **Outline** in the sidebar, and toggle **Show All Files** in **Options** or **Settings → General**.
+- **Browse a folder tree**: use **File → Open Folder…**, drop a directory or run `mdview ./docs`. Click the root to fold it. Unrelated open notes appear above the tree. Hidden and non-Markdown files are shown by default; select **Markdown Only** in **Settings → General** to filter them. Use the heading button on the right or **View → Jump to Heading** for chapters.
 - **Find in document**: press `Ctrl+F` / `Cmd+F`, then `Enter` or `Shift+Enter` to move between highlighted matches. Press `Esc` to close Find.
 - **Live reload**: saved notes refresh in place. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. Unsaved text is never silently merged. If sync software blocks a save, check the original and recovery files before trying a regular local copy.
 - **Virtualized rendering** via GPUI `ListState` with visible Zed-style scrollbars so multi-megabyte documents scroll smoothly.
@@ -329,7 +330,7 @@ flowchart LR
 ```
 "#;
 
-/// Single heading entry displayed in the Outline sidebar.
+/// Single heading entry in the chapter picker.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OutlineEntry {
     pub block_ix: usize,
@@ -726,7 +727,6 @@ pub struct MdViewApp {
     show_font_popover: bool,
     active_help_modal: Option<HelpModal>,
     show_sidebar: bool,
-    sidebar_tab: SidebarTab,
     folder: Option<FolderBrowser>,
     unsupported_file: Option<PathBuf>,
     show_settings: bool,
@@ -776,9 +776,14 @@ impl LoadedDocument {
 
 impl MdViewApp {
     /// Creates the root viewer entity, caching installed system fonts once and loading
-    /// either `initial_path` (asynchronously) or the library home.
-    pub fn new(initial_path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let config = AppConfig::load();
+    /// an explicit path, the last session or the library home.
+    pub(crate) fn new(
+        initial_path: Option<PathBuf>,
+        config: AppConfig,
+        session: Option<Session>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         bind_keys(cx, &config.keybindings);
         let system_mode = appearance_mode(window.appearance());
         let theme = Theme::for_mode(config.theme_mode.resolve(system_mode));
@@ -844,7 +849,6 @@ impl MdViewApp {
             show_font_popover: false,
             active_help_modal: None,
             show_sidebar: false,
-            sidebar_tab: SidebarTab::Outline,
             folder: None,
             unsupported_file: None,
             show_settings: false,
@@ -869,6 +873,8 @@ impl MdViewApp {
 
         if let Some(path) = initial_path {
             app.open_path(path, None, window, cx);
+        } else if let Some(session) = session {
+            app.resume_session(session, window, cx);
         }
 
         app
@@ -2055,6 +2061,7 @@ impl MdViewApp {
         let e_code_wrap = entity.clone();
         let e_render_math = entity.clone();
         let e_render_mermaid = entity.clone();
+        let e_restore_session = entity.clone();
         let e_show_all_files = entity.clone();
         let e_picker = entity.clone();
         let e_mono_all = entity.clone();
@@ -2118,6 +2125,11 @@ impl MdViewApp {
             on_toggle_render_mermaid: Rc::new(move |enabled, _window, cx| {
                 let _ =
                     e_render_mermaid.update(cx, |view, cx| view.set_render_mermaid(enabled, cx));
+            }),
+            on_toggle_restore_session: Rc::new(move |enabled, _window, cx| {
+                let _ = e_restore_session.update(cx, |view, cx| {
+                    view.set_restore_session(enabled, cx);
+                });
             }),
             on_toggle_show_all_files: Rc::new(move |enabled, _window, cx| {
                 let _ =
@@ -2393,6 +2405,13 @@ impl MdViewApp {
                 .items_center()
                 .gap(px(4.))
                 .mr(px(8.))
+                .when(reader.is_some() && !self.outline.is_empty(), |el| {
+                    el.child(
+                        action("reader-headings", Icon::List, "Jump to heading").on_click(
+                            cx.listener(|this, _, window, cx| this.show_headings(window, cx)),
+                        ),
+                    )
+                })
                 .when(reader.is_some_and(|r| r.can_split), |el| {
                     el.child(
                         action("standalone-split", Icon::Split, "Open split view")
@@ -2685,6 +2704,26 @@ impl MdViewApp {
                         self.theme,
                         cx.listener(|this, _, window, cx| this.find_in_note(window, cx)),
                     ))
+                    .children(
+                        [
+                            (true, "menu-back", KeyAction::Back),
+                            (false, "menu-forward", KeyAction::Forward),
+                        ]
+                        .map(|(back, id, action)| {
+                            menu_item(
+                                id,
+                                if back { "Back" } else { "Forward" },
+                                Some(kb.display(action)),
+                                false,
+                                self.workspace.can_travel(back),
+                                self.theme,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.dismiss_menus();
+                                    this.travel(back, window, cx);
+                                }),
+                            )
+                        }),
+                    )
                     .child(menu_item(
                         "menu-headings",
                         "Jump to Heading…",
@@ -3220,11 +3259,7 @@ impl MdViewApp {
 
     fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
-        let tab = self.active_sidebar_tab();
-        let (list, scroll) = match tab {
-            SidebarTab::Outline => (self.render_outline_list(cx), Some(&self.outline_scroll)),
-            SidebarTab::Files => self.render_folder_list(cx),
-        };
+        let (list, scroll) = self.render_folder_list(cx);
         let sidebar_width = AppConfig::clamp_sidebar_width(self.config.sidebar_width);
         let resize_handle = SidebarResizeHandle::new(
             "sidebar-resize-handle",
@@ -3256,12 +3291,11 @@ impl MdViewApp {
                             .items_center()
                             .border_b_1()
                             .border_color(hsla_from_rgb(chrome.border_subtle))
-                            .child(self.render_sidebar_tabs(cx)),
+                            .child(self.render_files_header(cx)),
                     )
-                    .when(tab == SidebarTab::Files, |el| {
-                        el.when_some(self.folder.as_ref(), |el, folder| {
-                            el.child(self.render_folder_toolbar(folder, cx))
-                        })
+                    .children(self.render_loose_notes(cx))
+                    .when_some(self.folder.as_ref(), |el, folder| {
+                        el.child(self.render_folder_toolbar(folder, cx))
                     })
                     .child(
                         div()
