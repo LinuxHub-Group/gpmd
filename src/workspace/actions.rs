@@ -371,6 +371,22 @@ impl MdViewApp {
         );
     }
 
+    pub(in crate::app) fn close_current(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_menus();
+        if self.loading || !self.can_navigate(cx) || self.home_visible() {
+            return;
+        }
+        if let Some(tab) = self.tab() {
+            self.request_close(tab.path.clone(), window, cx);
+        } else {
+            // Guide and unsupported-file previews are not editable tabs.
+            self.show_home(window, cx);
+            if let Some(next) = self.workspace.tabs.last() {
+                self.navigate(next.path.clone(), Navigation::AfterClose, window, cx);
+            }
+        }
+    }
+
     pub(in crate::app) fn request_close(
         &mut self,
         path: PathBuf,
@@ -438,7 +454,7 @@ impl MdViewApp {
         if self.current_path.as_deref() == Some(path) {
             // A failed read of the next note must not leave the closed note editable.
             self.workspace.preview_task = None;
-            self.open_welcome_guide(window, cx);
+            self.show_home(window, cx);
             if let Some(next) = self
                 .workspace
                 .tabs

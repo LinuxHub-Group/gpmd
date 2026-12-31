@@ -312,7 +312,8 @@ impl MdViewApp {
 
     pub(super) fn render_sidebar_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
-        let mut tabs = div().w_full().flex().items_center().min_w_0().gap(px(4.));
+        let show_labels = self.config.sidebar_width >= 205.;
+        let mut tabs = div().w_full().h(px(30.)).flex().gap(px(4.));
         for tab in [SidebarTab::Files, SidebarTab::Outline] {
             let active = self.active_sidebar_tab() == tab;
             let enabled = tab == SidebarTab::Files || !self.outline.is_empty();
@@ -320,28 +321,17 @@ impl MdViewApp {
                 SidebarTab::Files => ("files-tab", Icon::Folder, "Files"),
                 SidebarTab::Outline => ("outline-tab", Icon::ListTree, "Outline"),
             };
-            let color = if active {
-                chrome.text
-            } else {
-                chrome.text_muted
-            };
             tabs = tabs.child(
-                div()
-                    .id(id)
-                    .role(gpui::Role::Button)
-                    .aria_label(label)
+                controls::segment(self.theme, id, icon, label, active, !show_labels)
                     .tooltip(controls::tip(self.theme, label))
-                    .rounded(px(4.))
-                    .w(px(28.))
-                    .h(px(24.))
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .when(active, |el| el.bg(hsla_from_rgb(chrome.active_bg)))
+                    .flex_1()
+                    .min_w_0()
                     .when(!enabled, |el| el.opacity(0.5))
                     .when(enabled && !active, |el| {
                         el.cursor_pointer()
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(move |s| s.border_color(hsla_from_rgb(chrome.accent)))
                             .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 if this.library_input_focused(window, cx) {
@@ -350,49 +340,7 @@ impl MdViewApp {
                                 this.sidebar_tab = tab;
                                 cx.notify();
                             }))
-                    })
-                    .child(icon_svg(icon, 15., hsla_from_rgb(color))),
-            );
-        }
-        if self.active_sidebar_tab() == SidebarTab::Files {
-            tabs = tabs.child(div().flex_1());
-            if let Some(folder) = &self.folder {
-                let parent = folder.root.clone();
-                tabs = tabs
-                    .child(
-                        controls::button(self.theme, "library-new", Icon::Plus, "New note")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.request_new(parent.clone(), false, window, cx)
-                            })),
-                    )
-                    .child(
-                        controls::button(
-                            self.theme,
-                            "library-search",
-                            Icon::Search,
-                            "Search library: names, text, tags and backlinks",
-                        )
-                        .when(folder.panel.is_some(), |el| {
-                            el.bg(hsla_from_rgb(chrome.active_bg))
-                        })
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let mode = this
-                                .folder
-                                .as_ref()
-                                .and_then(|f| f.panel.as_ref())
-                                .map_or(Mode::Files, |p| p.mode);
-                            this.start_library_search(mode, window, cx);
-                        })),
-                    );
-            }
-            tabs = tabs.child(
-                controls::button(
-                    self.theme,
-                    "folder-switch",
-                    Icon::FolderOpen,
-                    "Open folder…",
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.prompt_open_folder(cx))),
+                    }),
             );
         }
         tabs.into_any_element()
@@ -467,7 +415,7 @@ impl MdViewApp {
                             return div()
                                 .id(("tree-hint", ix))
                                 .w_full()
-                                .h(px(24.))
+                                .h(px(30.))
                                 .flex()
                                 .items_center()
                                 .pl(px(7. + (*depth as f32 * 12.).min(max_indent)))
@@ -492,14 +440,12 @@ impl MdViewApp {
                     };
                     let selected = active.as_deref().is_some_and(|p| same_path(p, &path));
                     let name = controls::file_name(&path);
-                    let more = controls::more(theme, &app, &path, directory);
+                    let more = controls::more(theme, &app, &path, directory, selected);
                     let right_click = controls::right_click(&app, &path, directory);
                     let app = app.clone();
-                    div()
+                    controls::library_row(theme, selected)
                         .id(("tree-row", ix))
-                        .w_full()
-                        .h(px(24.))
-                        .rounded(px(4.))
+                        .h(px(30.))
                         .relative()
                         .children(
                             (0..depth)
@@ -515,22 +461,12 @@ impl MdViewApp {
                                 }),
                         )
                         .pl(px(3. + (depth as f32 * 12.).min(max_indent)))
-                        .flex()
-                        .items_center()
                         .gap(px(3.))
-                        .cursor_pointer()
-                        .text_size(px(12.5))
-                        .text_color(hsla_from_rgb(if directory || markdown {
-                            chrome.text
-                        } else {
-                            chrome.text_muted
-                        }))
-                        .when(selected, |el| {
-                            el.bg(hsla_from_rgb(chrome.active_bg))
-                                .text_color(hsla_from_rgb(chrome.accent))
-                                .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(13.))
+                        .when(!selected && !directory && !markdown, |el| {
+                            el.text_color(hsla_from_rgb(chrome.text_muted))
                         })
-                        .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+                        .when(selected, |el| el.font_weight(FontWeight::SEMIBOLD))
                         .on_mouse_down(MouseButton::Right, right_click)
                         .on_click(move |_, window, cx| {
                             let _ = app.update(cx, |view, cx| {

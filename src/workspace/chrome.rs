@@ -1,7 +1,9 @@
-//! The tab strip and document controls belong to the content column. The
-//! library and the native title bar stay put when switching reading modes.
+//! Reading and editing share one document bar. Global commands live in the
+//! title bar and the File / View menus, not in a second row of note tools.
 use super::*;
-use crate::app::folder::controls::{button, tip};
+use crate::app::folder::controls::{button, segment, tip};
+
+pub(in crate::app) const BAR_HEIGHT: f32 = 46.;
 
 impl MdViewApp {
     pub(in crate::app) fn source_focused(&self, window: &Window, cx: &App) -> bool {
@@ -40,7 +42,22 @@ impl MdViewApp {
         self.start_library_search(LibraryMode::Text, window, cx);
     }
 
-    fn tab_strip(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::app) fn show_headings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.outline.is_empty() {
+            self.present(dialogs::Dialog::Headings, window, cx);
+        }
+    }
+
+    pub(in crate::app) fn show_backlinks(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.search.editing = false;
+        self.start_library_search(LibraryMode::Backlinks, window, cx);
+    }
+
+    pub(in crate::app) fn home_visible(&self) -> bool {
+        self.current_path.is_none() && self.document.blocks.is_empty()
+    }
+
+    fn tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let c = self.theme.chrome;
         let mut tabs = div()
             .id("document-tabs")
@@ -50,84 +67,93 @@ impl MdViewApp {
             .min_w_0()
             .h_full()
             .flex()
-            .items_center();
+            .gap(px(3.))
+            .items_center()
+            .on_scroll(cx.listener(|this, ev: &gpui::ScrollEvent, _, cx| {
+                let scroll = &this.workspace.tab_scroll;
+                let delta = ev.delta.pixel_delta(px(46.));
+                if delta.x == px(0.) && scroll.max_offset().x > px(0.) {
+                    scroll.set_offset(point(
+                        (scroll.offset().x + delta.y).clamp(-scroll.max_offset().x, px(0.)),
+                        px(0.),
+                    ));
+                    cx.stop_propagation();
+                    cx.notify();
+                }
+            }));
         for (ix, tab) in self.workspace.tabs.iter().enumerate() {
             let active = Some(&tab.path) == self.current_path.as_ref();
-            let name = tab
-                .path
+            let path = tab.path.clone();
+            let closing = path.clone();
+            let name = path
                 .file_name()
                 .unwrap_or_default()
                 .to_string_lossy()
                 .into_owned();
-            let path = tab.path.clone();
-            let closing = path.clone();
             let fg = hsla_from_rgb(if active { c.text } else { c.text_muted });
+            let accent = hsla_from_rgb(c.accent);
+            let group = "note-tab";
             tabs = tabs.child(
                 div()
                     .id(("note-tab", ix))
-                    .h_full()
-                    .max_w(px(202.))
-                    .px(px(9.))
+                    .group(group)
+                    .max_w(px(204.))
+                    .h(px(30.))
+                    .pl(px(9.))
+                    .pr(px(5.))
                     .gap(px(7.))
                     .flex_none()
                     .flex()
                     .items_center()
+                    .rounded(px(6.))
                     .cursor_pointer()
-                    .bg(hsla_from_rgb(if active {
-                        c.panel_bg
-                    } else {
-                        c.titlebar_bg
-                    }))
-                    .border_r_1()
-                    .border_color(hsla_from_rgb(c.border_subtle))
-                    .relative()
-                    .when(active, |el| {
-                        el.child(
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
-                                .h(px(2.))
-                                .bg(hsla_from_rgb(c.accent)),
-                        )
-                    })
-                    .hover(move |s| s.bg(hsla_from_rgb(c.hover_bg)))
+                    .text_size(px(13.))
+                    .text_color(fg)
+                    .when_else(
+                        active,
+                        |el| el.bg(accent.opacity(0.1)).font_weight(FontWeight::SEMIBOLD),
+                        |el| el.hover(move |s| s.bg(hsla_from_rgb(c.hover_bg))),
+                    )
                     .tooltip(tip(self.theme, path.display().to_string()))
                     .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_path(path.clone(), None, window, cx)
+                        if active {
+                            this.set_view(this.view_mode(), window, cx);
+                        } else {
+                            this.open_path(path.clone(), None, window, cx);
+                        }
                     }))
                     .when_else(
                         tab.dirty,
+                        |el| el.child(div().size(px(7.)).rounded_full().bg(accent)),
                         |el| {
-                            el.child(
-                                div()
-                                    .size(px(7.))
-                                    .rounded_full()
-                                    .bg(hsla_from_rgb(c.accent)),
-                            )
+                            el.child(icon_svg(
+                                Icon::FileText,
+                                14.,
+                                if active { accent } else { fg },
+                            ))
                         },
-                        |el| el.child(icon_svg(Icon::FileText, 13., fg)),
                     )
-                    .child(
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(12.5))
-                            .text_color(fg)
-                            .child(name),
-                    )
+                    .child(div().min_w_0().truncate().child(name))
                     .child(
                         div()
                             .id("close-tab")
+                            .role(gpui::Role::Button)
+                            .aria_label("Close note")
                             .size(px(18.))
                             .flex_none()
                             .rounded(px(4.))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .hover(move |s| s.bg(hsla_from_rgb(c.active_bg)))
-                            .child(icon_svg(Icon::WindowClose, 10., fg))
+                            .when(!active, |el| {
+                                el.opacity(0.).group_hover(group, |s| s.opacity(1.))
+                            })
+                            .hover(move |s| s.bg(hsla_from_rgb(c.border_subtle)))
+                            .child(icon_svg(
+                                Icon::WindowClose,
+                                10.,
+                                hsla_from_rgb(c.text_muted),
+                            ))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
                                 this.request_close(closing.clone(), window, cx)
@@ -135,238 +161,234 @@ impl MdViewApp {
                     ),
             );
         }
-        div()
-            .w_full()
-            .h(px(34.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .bg(hsla_from_rgb(c.titlebar_bg))
-            .border_b_1()
-            .border_color(hsla_from_rgb(c.border_subtle))
-            .child(tabs)
-            .child(
-                div().px(px(6.)).child(
-                    button(self.theme, "new-tab", Icon::Plus, "Create a note").on_click(
-                        cx.listener(|this, _, window, cx| this.new_here(false, window, cx)),
-                    ),
-                ),
-            )
-            .into_any_element()
+        tabs.into_any_element()
     }
 
-    fn note_tools(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn view_switch(&self, compact: bool, cx: &mut Context<Self>) -> AnyElement {
         let c = self.theme.chrome;
-        let mode = self.view_mode();
-        let dirty = self.unsaved();
-        let has_note = self.tab().is_some();
-        let compact = width < 750.;
-        let toggle = |id: &'static str, label: &'static str, icon: Icon, view: View| {
-            let active = mode == view;
-            let color = hsla_from_rgb(if active { c.accent } else { c.text_muted });
-            div()
-                .id(id)
-                .h(px(26.))
-                .px(px(if compact { 6. } else { 10. }))
-                .gap(px(6.))
-                .flex_none()
-                .flex()
-                .items_center()
-                .rounded(px(5.))
-                .cursor_pointer()
-                .text_size(px(12.))
-                .text_color(color)
-                .when(active, |el| {
-                    el.bg(hsla_from_rgb(c.active_bg))
-                        .font_weight(FontWeight::SEMIBOLD)
-                })
-                .hover(move |s| s.bg(hsla_from_rgb(c.hover_bg)))
-                .tooltip(tip(self.theme, label))
-                .child(icon_svg(icon, 14., color))
-                .when(!compact, |el| el.child(label))
-                .on_click(cx.listener(move |this, _, window, cx| this.set_view(view, window, cx)))
-        };
-        let tool = |id, icon, hint| button(self.theme, id, icon, hint).size(px(26.));
-        let can_save = dirty && !self.workspace.busy && !self.loading;
-        let save_text = if self.tab().is_some_and(|t| t.conflict && t.dirty) {
-            "Save copy"
-        } else {
-            "Save"
-        };
-        let sep = || {
-            div()
-                .flex_none()
-                .h(px(16.))
-                .w(px(1.))
-                .mx(px(4.))
-                .bg(hsla_from_rgb(c.border_subtle))
-        };
-        div()
-            .id("note-tools")
+        let mut modes = div().flex_none().flex().items_center().gap(px(3.));
+        for (id, label, icon, mode) in [
+            ("preview-mode", "Read", Icon::Eye, View::Preview),
+            ("split-mode", "Split", Icon::Split, View::Split),
+            ("source-mode", "Source", Icon::Code, View::Source),
+        ] {
+            let active = mode == self.view_mode();
+            let hint = format!(
+                "{label} · Cycle views: {}",
+                self.config.keybindings.display(KeyAction::CycleView)
+            );
+            modes = modes.child(
+                segment(self.theme, id, icon, label, active, compact)
+                    .px(px(if compact { 6. } else { 9. }))
+                    .flex_none()
+                    .cursor_pointer()
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |s| s.border_color(hsla_from_rgb(c.accent)))
+                    .tooltip(tip(self.theme, hint))
+                    .when(!active, |el| {
+                        el.hover(move |s| s.bg(hsla_from_rgb(c.hover_bg)))
+                    })
+                    .on_click(
+                        cx.listener(move |this, _, window, cx| this.set_view(mode, window, cx)),
+                    ),
+            );
+        }
+        modes.into_any_element()
+    }
+
+    fn document_bar(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
+        let c = self.theme.chrome;
+        let tab = self.tab();
+        let compact = width
+            < if self.workspace.tabs.len() > 1 {
+                700.
+            } else {
+                555.
+            };
+        let pinned = self.is_pinned();
+        let tool = |id, icon, hint| button(self.theme, id, icon, hint).size(px(28.));
+        let mut bar = div()
             .w_full()
-            .h(px(40.))
+            .h(px(BAR_HEIGHT))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(2.))
-            .px(px(8.))
-            .overflow_x_scroll()
-            .bg(hsla_from_rgb(c.panel_bg))
+            .px(px(10.))
+            .gap(px(4.))
+            .bg(hsla_from_rgb(c.titlebar_bg))
             .border_b_1()
-            .border_color(hsla_from_rgb(c.border_subtle))
-            .child(
-                tool("nav-back", Icon::Back, "Back")
-                    .when(self.workspace.history.back.is_empty(), |el| {
-                        el.opacity(0.35)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.travel(true, window, cx))),
-            )
-            .child(
-                tool("nav-forward", Icon::Forward, "Forward")
-                    .when(self.workspace.history.forward.is_empty(), |el| {
-                        el.opacity(0.35)
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| this.travel(false, window, cx))),
-            )
-            .child(sep())
-            .child(
-                tool(
-                    "tools-shelf",
-                    Icon::Shelf,
-                    "Library shelf · pinned & recent",
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.open_shelf(window, cx))),
-            )
-            .when(has_note, |el| {
-                el.child(
-                    tool(
-                        "pin-current",
-                        Icon::Bookmark,
-                        if self.is_pinned() {
-                            "Unpin this note"
-                        } else {
-                            "Pin to library shelf"
-                        },
-                    )
-                    .when(self.is_pinned(), |el| el.bg(hsla_from_rgb(c.active_bg)))
-                    .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
-                )
-            })
-            .child(
-                tool("tools-search", Icon::Search, "Search in library")
-                    .on_click(cx.listener(|this, _, window, cx| this.search_library(window, cx))),
-            )
-            .child(
-                tool(
-                    "tools-history",
-                    Icon::History,
-                    "Recovery · drafts, revisions and trash",
-                )
-                .on_click(cx.listener(|this, _, window, cx| this.show_recovery(window, cx))),
-            )
-            .when(has_note && self.library_root().is_some(), |el| {
-                el.child(
-                    tool("tools-links", Icon::Link, "Show notes linking here").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.start_library_search(LibraryMode::Backlinks, window, cx)
-                        }),
-                    ),
-                )
-            })
-            .when(has_note && !self.outline.is_empty(), |el| {
-                el.child(
-                    tool("tools-outline", Icon::List, "Jump to heading").on_click(cx.listener(
-                        |this, _, window, cx| this.present(dialogs::Dialog::Headings, window, cx),
-                    )),
-                )
-            })
-            .when(!has_note, |el| {
-                el.child(sep())
-                    .child(
-                        tool("tools-folder", Icon::FolderOpen, "Open folder")
-                            .on_click(cx.listener(|this, _, _, cx| this.prompt_open_folder(cx))),
-                    )
-                    .child(tool("tools-new", Icon::Plus, "New note").on_click(
-                        cx.listener(|this, _, window, cx| this.new_here(false, window, cx)),
-                    ))
-            })
-            .child(div().flex_1().min_w(px(4.)))
-            .when(has_note, |el| {
-                el.when(self.writing(), |el| {
-                    el.when(self.tab().is_some_and(|t| t.read_only().is_none()), |el| {
-                        el.child(
-                            tool("source-image", Icon::Image, "Attach an image").on_click(
-                                cx.listener(|this, _, window, cx| this.pick_image(window, cx)),
-                            ),
+            .border_color(hsla_from_rgb(c.border_subtle));
+        if width >= 420.
+            && (!self.workspace.history.back.is_empty()
+                || !self.workspace.history.forward.is_empty())
+        {
+            for (back, id, icon, hint) in [
+                (true, "nav-back", Icon::Back, "Back"),
+                (false, "nav-forward", Icon::Forward, "Forward"),
+            ] {
+                let enabled = if back {
+                    !self.workspace.history.back.is_empty()
+                } else {
+                    !self.workspace.history.forward.is_empty()
+                };
+                bar = bar.child(tool(id, icon, hint).when_else(
+                    enabled,
+                    |el| {
+                        el.on_click(
+                            cx.listener(move |this, _, window, cx| this.travel(back, window, cx)),
                         )
-                        .child(
-                            tool(
-                                "source-table",
-                                Icon::Table,
-                                "Paste clipboard as Markdown table",
-                            )
-                            .on_click(
-                                cx.listener(|this, _, window, cx| this.paste_table(window, cx)),
-                            ),
-                        )
-                    })
-                    .child(
-                        tool("source-wrap", Icon::WrapText, "Wrap source lines")
-                            .when(self.tab().is_some_and(|t| t.wrap), |el| {
-                                el.bg(hsla_from_rgb(c.active_bg))
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(tab) = this.tab_mut() {
-                                    tab.wrap = !tab.wrap;
-                                }
-                                cx.notify();
-                            })),
-                    )
-                    .child(sep())
+                    },
+                    |el| el.opacity(0.35).cursor_default(),
+                ));
+            }
+        }
+        if tab.is_none() {
+            let title = self
+                .current_path
+                .as_ref()
+                .and_then(|p| p.file_name())
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "Welcome guide".into());
+            bar = bar
+                .when(!self.workspace.tabs.is_empty(), |el| {
+                    el.child(self.tabs(cx))
                 })
-                .child(toggle("preview-mode", "Read", Icon::Eye, View::Preview))
-                .child(toggle("split-mode", "Split", Icon::Split, View::Split))
-                .child(toggle("source-mode", "Source", Icon::Code, View::Source))
-                .child(sep())
                 .child(
                     div()
-                        .id("save-note")
-                        .flex_none()
-                        .h(px(26.))
-                        .rounded(px(5.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(8.))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(hsla_from_rgb(if can_save {
-                            c.accent
-                        } else {
-                            c.text_muted
-                        }))
-                        .when_else(
-                            can_save,
-                            |el| {
-                                el.bg(hsla_from_rgb(c.active_bg))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hsla_from_rgb(c.hover_bg)))
-                                    .on_click(
-                                        cx.listener(|this, _, window, cx| {
-                                            this.save_note(window, cx)
-                                        }),
-                                    )
-                            },
-                            |el| el.opacity(0.6),
-                        )
-                        .child(icon_svg(
-                            Icon::Save,
-                            14.,
-                            hsla_from_rgb(if can_save { c.accent } else { c.text_muted }),
-                        ))
-                        .child(save_text),
+                        .when(self.workspace.tabs.is_empty(), |el| el.flex_1())
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(title),
+                )
+                .child(
+                    tool("close-document", Icon::WindowClose, "Close").on_click(
+                        cx.listener(|this, _, window, cx| this.close_current(window, cx)),
+                    ),
+                );
+            return bar.into_any_element();
+        }
+        bar = bar.child(self.tabs(cx));
+        if width >= 480. {
+            bar = bar.child(
+                tool(
+                    "pin-current",
+                    Icon::Bookmark,
+                    if pinned {
+                        "Unpin from shelf"
+                    } else {
+                        "Pin to shelf"
+                    },
+                )
+                .when(pinned, |el| el.bg(hsla_from_rgb(c.accent).opacity(0.12)))
+                .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
+            );
+        }
+        if width >= 620.
+            && self.outline.len() >= 3
+            && !(self.show_sidebar && self.active_sidebar_tab() == SidebarTab::Outline)
+        {
+            bar = bar.child(
+                tool("tools-outline", Icon::List, "Jump to heading")
+                    .on_click(cx.listener(|this, _, window, cx| this.show_headings(window, cx))),
+            );
+        }
+        if tab.is_some_and(|t| t.base.text.len() <= MAX_EDITOR_BYTES) {
+            bar = bar.child(self.view_switch(compact, cx));
+        }
+        // The conflict banner owns Save copy. Don't offer the same action twice.
+        if tab.is_some_and(|t| t.dirty && !t.conflict) {
+            let color = hsla_from_rgb(c.window_bg);
+            bar = bar.child(
+                div()
+                    .id("save-note")
+                    .role(gpui::Role::Button)
+                    .aria_label("Save note")
+                    .ml(px(3.))
+                    .h(px(30.))
+                    .px(px(if compact { 8. } else { 12. }))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .rounded(px(6.))
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color)
+                    .bg(hsla_from_rgb(c.accent))
+                    .tooltip(tip(
+                        self.theme,
+                        format!(
+                            "Save · {}",
+                            self.config.keybindings.display(KeyAction::SaveNote)
+                        ),
+                    ))
+                    .when_else(
+                        !self.workspace.busy && !self.loading,
+                        |el| {
+                            el.cursor_pointer().hover(|s| s.opacity(0.87)).on_click(
+                                cx.listener(|this, _, window, cx| this.save_note(window, cx)),
+                            )
+                        },
+                        |el| el.opacity(0.6),
+                    )
+                    .child(icon_svg(Icon::Save, 14., color))
+                    .when(!compact, |el| el.child("Save")),
+            );
+        }
+        bar.into_any_element()
+    }
+
+    /// Editing commands occupy the existing status line, not another toolbar.
+    pub(in crate::app) fn editing_tools(&self, cx: &mut Context<Self>) -> AnyElement {
+        let c = self.theme.chrome;
+        let Some(tab) = self.tab() else {
+            return div().into_any_element();
+        };
+        div()
+            .flex()
+            .items_center()
+            .flex_none()
+            .gap(px(3.))
+            .when(tab.read_only().is_none(), |el| {
+                el.child(
+                    button(self.theme, "source-image", Icon::Image, "Attach an image")
+                        .on_click(cx.listener(|this, _, window, cx| this.pick_image(window, cx))),
+                )
+                .child(
+                    button(
+                        self.theme,
+                        "source-table",
+                        Icon::Table,
+                        "Paste clipboard as a Markdown table",
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.paste_table(window, cx))),
                 )
             })
+            .child(
+                button(
+                    self.theme,
+                    "source-wrap",
+                    Icon::WrapText,
+                    "Wrap source lines",
+                )
+                .when(tab.wrap, |el| el.bg(hsla_from_rgb(c.active_bg)))
+                .on_click(cx.listener(|this, _, _, cx| {
+                    if let Some(tab) = this.tab_mut() {
+                        tab.wrap = !tab.wrap;
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(
+                div()
+                    .ml(px(5.))
+                    .h(px(14.))
+                    .w(px(1.))
+                    .bg(hsla_from_rgb(c.border_subtle)),
+            )
             .into_any_element()
     }
 
@@ -381,9 +403,9 @@ impl MdViewApp {
             .or_else(|| tab.and_then(|t| t.backup_error.as_deref()))
             .or_else(|| {
                 if conflict {
-                    Some("The disk version changed. Your edits are safe in this tab.")
+                    Some("The file changed on disk. Your draft is still open.")
                 } else if recovered {
-                    Some("An earlier draft is available in Recovery.")
+                    Some("An earlier draft is available.")
                 } else {
                     tab.and_then(Tab::read_only)
                 }
@@ -395,7 +417,7 @@ impl MdViewApp {
             div()
                 .id(id)
                 .flex_none()
-                .text_size(px(12.))
+                .text_size(px(12.5))
                 .cursor_pointer()
                 .text_color(hsla_from_rgb(c.accent))
                 .hover(|s| s.underline())
@@ -409,8 +431,8 @@ impl MdViewApp {
             .flex_wrap()
             .gap(px(12.))
             .px(px(14.))
-            .py(px(7.))
-            .bg(hsla_from_rgb(c.active_bg))
+            .py(px(8.))
+            .bg(hsla_from_rgb(c.accent).opacity(0.08))
             .text_size(px(12.5))
             .child(div().flex_1().min_w(px(100.)).child(message.to_owned()))
             .when(conflict, |el| {
@@ -430,7 +452,7 @@ impl MdViewApp {
             })
             .when(recovered, |el| {
                 el.child(
-                    action("recover-draft", "Recovery").on_click(
+                    action("recover-draft", "Open recovery").on_click(
                         cx.listener(|this, _, window, cx| this.show_recovery(window, cx)),
                     ),
                 )
@@ -455,23 +477,36 @@ impl MdViewApp {
         self.style_source(cx);
         let width = f32::from(window.viewport_size().width)
             - if self.show_sidebar {
-                self.config.sidebar_width
+                self.config.sidebar_width + SIDEBAR_RESIZE_HANDLE_WIDTH
             } else {
                 0.
             };
         let mode = self.view_mode();
         let vertical = mode == View::Split && width < 700.;
-        div()
+        let column = div()
             .flex_1()
             .min_w_0()
             .h_full()
             .flex()
             .flex_col()
-            .overflow_hidden()
-            .when(!self.workspace.tabs.is_empty(), |el| {
-                el.child(self.tab_strip(cx))
-            })
-            .child(self.note_tools(width, cx))
+            .overflow_hidden();
+        if self.home_visible() {
+            return column
+                .when(!self.workspace.tabs.is_empty(), |el| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .h(px(BAR_HEIGHT))
+                            .flex_none()
+                            .child(self.tabs(cx)),
+                    )
+                })
+                .child(self.notice_strip(cx))
+                .child(self.render_home(window, cx))
+                .into_any_element();
+        }
+        column
+            .child(self.document_bar(width, cx))
             .child(self.notice_strip(cx))
             .child(
                 div()
@@ -497,11 +532,16 @@ impl MdViewApp {
                         },
                     )
                     .when(mode == View::Split, |el| {
-                        el.child(div().flex_none().bg(hsla_from_rgb(c.border)).when_else(
-                            vertical,
-                            |el| el.h(px(1.)).w_full(),
-                            |el| el.w(px(1.)).h_full(),
-                        ))
+                        el.child(
+                            div()
+                                .flex_none()
+                                .bg(hsla_from_rgb(c.border_subtle))
+                                .when_else(
+                                    vertical,
+                                    |el| el.h(px(1.)).w_full(),
+                                    |el| el.w(px(1.)).h_full(),
+                                ),
+                        )
                     })
                     .when(mode != View::Source, |el| {
                         el.child(self.render_document_canvas(cx))

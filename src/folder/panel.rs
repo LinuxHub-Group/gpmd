@@ -4,7 +4,7 @@
 use gpui::{AnyWindowHandle, Entity, Subscription};
 use mdview::catalog::{self, Results};
 
-use super::controls::{button, file_name, label, more, right_click, tip};
+use super::controls::{button, clipped, file_name, label, more, right_click, tip};
 use super::*;
 use crate::note_input::{InputEvent, NoteInput};
 
@@ -120,14 +120,10 @@ impl SearchPanel {
         Some((hit.path.clone(), hit.line))
     }
 
-    pub fn render_controls(&self, app: &MdViewApp, cx: &mut Context<MdViewApp>) -> AnyElement {
+    fn render_modes(&self, app: &MdViewApp, cx: &mut Context<MdViewApp>) -> AnyElement {
         let theme = app.theme;
         let chrome = theme.chrome;
-        let font = app.settings.effective_body_font(&app.config);
-        self.input.update(cx, |input, _| {
-            input.set_style(theme, font, 12.5, false, false)
-        });
-        let narrow = app.config.sidebar_width < 206.;
+        let narrow = app.config.sidebar_width < 205.;
         let mut modes = div().w_full().flex().items_center().justify_between();
         for (mode, name, hint) in [
             (Mode::Files, "Name", "Filter by filename or path"),
@@ -148,11 +144,11 @@ impl SearchPanel {
                     .tab_stop(true)
                     .focus_visible(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
                     .flex()
-                    .h(px(22.))
+                    .h(px(24.))
                     .min_w_0()
                     .items_center()
                     .justify_center()
-                    .px(px(if narrow { 3. } else { 6. }))
+                    .px(px(if narrow { 2. } else { 5. }))
                     .rounded(px(4.))
                     .cursor_pointer()
                     .text_size(px(if narrow { 10.5 } else { 11.5 }))
@@ -161,8 +157,8 @@ impl SearchPanel {
                     .overflow_hidden()
                     .text_color(hsla_from_rgb(chrome.text_muted))
                     .when(mode == self.mode, |el| {
-                        el.bg(hsla_from_rgb(chrome.active_bg))
-                            .text_color(hsla_from_rgb(chrome.text))
+                        el.bg(hsla_from_rgb(chrome.accent).opacity(0.11))
+                            .text_color(hsla_from_rgb(chrome.accent))
                     })
                     .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
                     .tooltip(tip(theme, hint))
@@ -172,7 +168,11 @@ impl SearchPanel {
                     .child(name),
             );
         }
-        let caption = self.results.as_ref().map(|results| {
+        modes.into_any_element()
+    }
+
+    pub(super) fn caption(&self) -> Option<String> {
+        self.results.as_ref().map(|results| {
             let count = results.hits.len();
             let mut text = if results.truncated {
                 format!("{count}+ matches")
@@ -185,64 +185,7 @@ impl SearchPanel {
                 text.push_str(&format!(" · {} skipped", results.skipped));
             }
             text
-        });
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .px(px(7.))
-            .pb(px(7.))
-            .gap(px(5.))
-            .child(modes)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(3.))
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .h(px(27.))
-                            .flex()
-                            .items_center()
-                            .px(px(5.))
-                            .rounded(px(5.))
-                            .bg(hsla_from_rgb(chrome.window_bg))
-                            .border_1()
-                            .border_color(hsla_from_rgb(chrome.accent))
-                            .overflow_hidden()
-                            .child(self.input.clone()),
-                    )
-                    .child(
-                        button(
-                            theme,
-                            "close-library-search",
-                            Icon::WindowClose,
-                            "Return to tree (Esc)",
-                        )
-                        .on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.close_library_search(window, cx)
-                            }),
-                        ),
-                    ),
-            )
-            .when_some(caption, |el, caption| {
-                el.child(
-                    div()
-                        .id("library-match-count")
-                        .w_full()
-                        .flex()
-                        .px(px(3.))
-                        .text_size(px(11.))
-                        .text_color(hsla_from_rgb(chrome.text_muted))
-                        .tooltip(tip(theme, caption.clone()))
-                        .child(label(caption)),
-                )
-            })
-            .into_any_element()
+        })
     }
 
     pub fn render_results(
@@ -271,6 +214,7 @@ impl SearchPanel {
                     let hit = &results.hits[ix];
                     let relative = hit.path.strip_prefix(&root).unwrap_or(&hit.path);
                     let title = file_name(&hit.path);
+                    let directory = relative.parent().filter(|dir| !dir.as_os_str().is_empty());
                     let line = hit.line;
                     let path = hit.path.clone();
                     let selected = active.as_deref().is_some_and(|p| same_path(p, &path))
@@ -281,20 +225,13 @@ impl SearchPanel {
                     } else {
                         format!("{}:{line}\n{detail}", relative.display())
                     };
-                    let more = more(theme, &app, &path, false);
+                    let more = more(theme, &app, &path, false, selected);
                     let right_click = right_click(&app, &path, false);
                     let app = app.clone();
-                    div()
+                    controls::library_row(theme, selected)
                         .id(("library-hit", ix))
-                        .w_full()
-                        .h(px(if show_excerpt { 62. } else { 46. }))
-                        .flex()
-                        .items_center()
-                        .pl(px(6.))
-                        .rounded(px(5.))
-                        .cursor_pointer()
-                        .when(selected, |el| el.bg(hsla_from_rgb(chrome.active_bg)))
-                        .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+                        .h(px(if show_excerpt { 50. } else { 32. }))
+                        .pl(px(7.))
                         .on_mouse_down(MouseButton::Right, right_click)
                         .on_click(move |_, window, cx| {
                             let _ = app.update(cx, |view, cx| {
@@ -308,6 +245,7 @@ impl SearchPanel {
                                 .min_w_0()
                                 .flex()
                                 .flex_col()
+                                .gap(px(2.))
                                 .tooltip(tip(theme, full))
                                 .child(
                                     div()
@@ -315,9 +253,16 @@ impl SearchPanel {
                                         .flex()
                                         .items_center()
                                         .gap(px(4.))
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .child(label(title))
+                                        .text_size(px(13.))
+                                        .child(label(title).font_weight(FontWeight::SEMIBOLD))
+                                        .when_some(directory, |el, dir| {
+                                            el.child(
+                                                clipped(file_name(dir))
+                                                    .max_w(gpui::relative(0.32))
+                                                    .text_size(px(11.))
+                                                    .text_color(hsla_from_rgb(chrome.text_muted)),
+                                            )
+                                        })
                                         .when(line > 0, |el| {
                                             el.child(
                                                 div()
@@ -333,18 +278,11 @@ impl SearchPanel {
                                         div()
                                             .w_full()
                                             .flex()
-                                            .text_size(px(11.5))
+                                            .text_size(px(12.))
+                                            .text_color(hsla_from_rgb(chrome.text_muted))
                                             .child(label(detail)),
                                     )
-                                })
-                                .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .text_size(px(11.))
-                                        .text_color(hsla_from_rgb(chrome.text_muted))
-                                        .child(label(relative.display().to_string())),
-                                ),
+                                }),
                         )
                         .child(more)
                 })
@@ -359,6 +297,100 @@ impl SearchPanel {
 }
 
 impl MdViewApp {
+    pub(super) fn render_library_search(
+        &self,
+        panel: Option<&SearchPanel>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let theme = self.theme;
+        let chrome = theme.chrome;
+        let field = div()
+            .id("library-search")
+            .w_full()
+            .h(px(30.))
+            .flex()
+            .items_center()
+            .pl(px(8.))
+            .gap(px(6.))
+            .rounded(px(6.))
+            .border_1()
+            .border_color(hsla_from_rgb(chrome.border))
+            .bg(hsla_from_rgb(chrome.window_bg))
+            .child(icon_svg(
+                Icon::Search,
+                14.,
+                hsla_from_rgb(chrome.text_muted),
+            ));
+        let Some(panel) = panel else {
+            let shortcut = self.config.keybindings.display(KeyAction::SearchLibrary);
+            return field
+                .role(gpui::Role::Button)
+                .aria_label("Search library")
+                .focusable()
+                .tab_stop(true)
+                .focus_visible(move |s| s.border_color(hsla_from_rgb(chrome.accent)))
+                .cursor(CursorStyle::IBeam)
+                .hover(move |s| s.border_color(hsla_from_rgb(chrome.accent)))
+                .tooltip(tip(theme, format!("Search library ({shortcut})")))
+                .on_click(cx.listener(|this, _, window, cx| this.search_library(window, cx)))
+                .pr(px(8.))
+                .text_size(px(12.5))
+                .text_color(hsla_from_rgb(chrome.text_muted))
+                .child(label("Search library".into()))
+                .when(self.config.sidebar_width >= 220., |el| {
+                    el.child(
+                        clipped(shortcut)
+                            .max_w(gpui::relative(0.4))
+                            .text_size(px(10.5)),
+                    )
+                })
+                .into_any_element();
+        };
+
+        let font = self.settings.effective_body_font(&self.config);
+        panel.input.update(cx, |input, _| {
+            input.set_style(theme, font, 13., false, false)
+        });
+        let focus = panel.input.focus_handle(cx);
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.))
+            .child(
+                field
+                    .pr(px(3.))
+                    .cursor(CursorStyle::IBeam)
+                    .border_color(hsla_from_rgb(chrome.accent))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        focus.focus(window, cx)
+                    })
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .h_full()
+                            .overflow_hidden()
+                            .child(panel.input.clone()),
+                    )
+                    .child(
+                        button(
+                            theme,
+                            "close-library-search",
+                            Icon::WindowClose,
+                            "Return to tree (Esc)",
+                        )
+                        .on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.close_library_search(window, cx)
+                            }),
+                        ),
+                    ),
+            )
+            .child(panel.render_modes(self, cx))
+            .into_any_element()
+    }
+
     pub fn library_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.show_sidebar
             && self.active_sidebar_tab() == SidebarTab::Files

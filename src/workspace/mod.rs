@@ -2,6 +2,7 @@
 //! readers, writers and the preview parser only receive owned, immutable snapshots.
 mod actions;
 mod chrome;
+pub(super) use chrome::BAR_HEIGHT;
 mod dialogs;
 mod drafts;
 mod shelf;
@@ -649,6 +650,12 @@ impl MdViewApp {
     }
 
     pub(super) fn find_in_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.home_visible() {
+            if self.folder.is_some() {
+                self.search_library(window, cx);
+            }
+            return;
+        }
         if self.view_mode() == View::Source {
             self.set_view(View::Split, window, cx);
         }

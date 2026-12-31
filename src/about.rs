@@ -22,7 +22,8 @@ pub const GITHUB_ISSUES_URL: &str = "https://github.com/Xakura/mdview/issues";
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Product description shown beneath the app name and version.
-const APP_DESCRIPTION: &str = "A native local Markdown knowledge base.";
+const APP_DESCRIPTION: &str =
+    "A native local Markdown knowledge base for reading and light editing.";
 
 /// GPUI version displayed in the About metadata card.
 pub const GPUI_VERSION: &str = "0.3.0";
@@ -117,7 +118,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     keys: vec![format!("{mod_key}+Shift+V")],
                 },
                 ShortcutRow {
-                    label: "For tab-separated cells, choose Paste table on the Source toolbar.",
+                    label: "Paste table: use the bottom-left table button in Split or Source.",
                     keys: Vec::new(),
                 },
             ],
@@ -758,7 +759,7 @@ mod tests {
             );
             assert!(source.rows.iter().any(|row| {
                 row.label.contains("Paste table")
-                    && row.label.contains("Source toolbar")
+                    && row.label.contains("bottom-left")
                     && row.keys.is_empty()
             }));
         }

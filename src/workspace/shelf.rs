@@ -1,5 +1,7 @@
 //! Path metadata only. One FIFO per application, one locked read/modify/replace
 //! per operation across processes. Never write a window's (possibly stale) copy.
+mod home;
+
 use super::*;
 use crate::app::folder::controls::tip;
 use serde::{Deserialize, Serialize};
@@ -355,6 +357,12 @@ struct SnapshotView {
     error: Option<String>,
 }
 
+#[derive(Clone, Copy)]
+enum OpenFrom {
+    Shelf,
+    Home,
+}
+
 #[derive(Default)]
 pub(in crate::app) struct Shelf {
     view: SnapshotView,
@@ -496,7 +504,32 @@ impl MdViewApp {
         }
     }
 
-    fn open_shelf_entry(&mut self, entry: Entry, window: &mut Window, cx: &mut Context<Self>) {
+    fn shelf_open_allowed(&self, from: OpenFrom) -> bool {
+        !self.loading
+            && !self.workspace.busy
+            && !self.show_settings
+            && self.active_help_modal.is_none()
+            && match from {
+                OpenFrom::Shelf => matches!(self.workspace.dialog, Some(dialogs::Dialog::Shelf)),
+                OpenFrom::Home => self.home_visible() && !self.modal(),
+            }
+    }
+
+    fn open_shelf_entry(
+        &mut self,
+        entry: Entry,
+        from: OpenFrom,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.shelf_open_allowed(from) {
+            return;
+        }
+        // A folder picker can change the library without starting a document load.
+        let root = self.library_root().map(Path::to_owned);
+        let generation = self.load_generation;
+        let epoch = self.workspace.epoch;
+        let focus = window.focused(cx);
         // Do not probe a history of potentially offline drives on startup or render.
         self.workspace.shelf.opening = Some(cx.spawn_in(window, async move |this, cx| {
             let (entry, result) = cx
@@ -507,17 +540,28 @@ impl MdViewApp {
                 })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
-                if !matches!(view.workspace.dialog, Some(dialogs::Dialog::Shelf)) {
+                if !view.shelf_open_allowed(from)
+                    || view.load_generation != generation
+                    || view.workspace.epoch != epoch
+                    || view.library_root() != root.as_deref()
+                    || window.focused(cx) != focus
+                    || !window.is_window_active()
+                {
                     return;
                 }
                 if let Err(err) = result {
-                    view.workspace.shelf.view.error = Some(format!(
-                        "Unavailable: {err}. Unpin or forget this path to remove it."
-                    ));
+                    let message =
+                        format!("Unavailable: {err}. Unpin or forget this path in Library Shelf.");
+                    match from {
+                        OpenFrom::Shelf => view.workspace.shelf.view.error = Some(message),
+                        OpenFrom::Home => view.error_banner = Some(message),
+                    }
                     cx.notify();
                     return;
                 }
-                view.dismiss_dialog(window, cx);
+                if matches!(from, OpenFrom::Shelf) {
+                    view.dismiss_dialog(window, cx);
+                }
                 view.open_path(entry.path, None, window, cx);
             });
         }));
@@ -543,15 +587,18 @@ impl MdViewApp {
                 .flex()
                 .items_center()
                 .cursor_pointer()
-                .text_size(px(12.))
-                .text_color(accent)
-                .hover(move |s| s.bg(hsla_from_rgb(c.hover_bg)))
+                .text_size(px(12.5))
+                .text_color(muted)
+                .hover(move |s| {
+                    s.bg(hsla_from_rgb(c.hover_bg))
+                        .text_color(hsla_from_rgb(c.text))
+                })
                 .child(text)
         };
         let mut panel = div()
             .w(px(680.))
             .max_w_full()
-            .p(px(18.))
+            .p(px(20.))
             .rounded(px(10.))
             .shadow(popup_shadows())
             .border_1()
@@ -565,16 +612,20 @@ impl MdViewApp {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(18.)).child("Library shelf"))
                     .child(
-                        button("close-shelf", "Close")
-                            .on_click(cx.listener(|this, _, window, cx| this.dismiss_dialog(window, cx))),
-                    ),
+                        div()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(18.))
+                            .child("Library shelf"),
+                    )
+                    .child(button("close-shelf", "Close").on_click(
+                        cx.listener(|this, _, window, cx| this.dismiss_dialog(window, cx)),
+                    )),
             )
-            .child(div().text_size(px(12.)).text_color(muted).child(format!(
-                "The shelf stores only paths on this device. Up to {PINS} pins and the last {RECENT} notes or folders."
-            )))
-            .when_some(view.error.clone(), |el, message| el.child(div().text_color(accent).text_size(px(12.)).child(message)));
+            .child(div().h(px(1.)).bg(hsla_from_rgb(c.border_subtle)))
+            .when_some(view.error.clone(), |el, message| {
+                el.child(div().text_color(accent).text_size(px(12.)).child(message))
+            });
         if let Some(entries) = &view.entries {
             let pins = entries.pins.len();
             let recent: Vec<_> = (0..entries.recent.len())
@@ -591,7 +642,7 @@ impl MdViewApp {
             } else {
                 let height = (f32::from(window.viewport_size().height) - 245.)
                     .clamp(60., 480.)
-                    .min(count as f32 * 56.);
+                    .min(count as f32 * 48.);
                 let rows = entries.clone();
                 panel = panel.child(
                     uniform_list(
@@ -607,6 +658,8 @@ impl MdViewApp {
                                         &rows.recent[recent[ix - pins]]
                                     };
                                     let path = entry.path.display().to_string();
+                                    let parent =
+                                        entry.path.parent().map(|dir| dir.display().to_string());
                                     let name = entry
                                         .path
                                         .file_name()
@@ -625,9 +678,7 @@ impl MdViewApp {
                                         .w_full()
                                         .flex()
                                         .items_center()
-                                        .h(px(56.))
-                                        .border_b_1()
-                                        .border_color(hsla_from_rgb(c.border_subtle))
+                                        .h(px(48.))
                                         .child(
                                             div()
                                                 .id("open")
@@ -641,33 +692,22 @@ impl MdViewApp {
                                                 .cursor_pointer()
                                                 .rounded(px(5.))
                                                 .hover(move |s| s.bg(hsla_from_rgb(c.hover_bg)))
-                                                .tooltip(tip(theme, path.clone()))
+                                                .tooltip(tip(theme, path))
                                                 .on_click(cx.listener(
                                                     move |this, _, window, cx| {
                                                         this.open_shelf_entry(
                                                             target.clone(),
+                                                            OpenFrom::Shelf,
                                                             window,
                                                             cx,
                                                         )
                                                     },
                                                 ))
-                                                .child(
-                                                    div()
-                                                        .w(px(46.))
-                                                        .flex_none()
-                                                        .text_size(px(10.5))
-                                                        .text_color(if pinned {
-                                                            accent
-                                                        } else {
-                                                            muted
-                                                        })
-                                                        .child(if pinned {
-                                                            "PINNED"
-                                                        } else {
-                                                            "RECENT"
-                                                        }),
-                                                )
-                                                .child(icon_svg(icon, 15., muted))
+                                                .child(icon_svg(
+                                                    icon,
+                                                    16.,
+                                                    if pinned { accent } else { muted },
+                                                ))
                                                 .child(
                                                     div()
                                                         .flex_1()
@@ -681,17 +721,20 @@ impl MdViewApp {
                                                                 .font_weight(FontWeight::MEDIUM)
                                                                 .child(name),
                                                         )
-                                                        .child(
-                                                            div()
-                                                                .truncate()
-                                                                .text_size(px(11.5))
-                                                                .text_color(muted)
-                                                                .child(path),
-                                                        ),
+                                                        .when_some(parent, |el, parent| {
+                                                            el.child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .text_size(px(12.))
+                                                                    .text_color(muted)
+                                                                    .child(parent),
+                                                            )
+                                                        }),
                                                 ),
                                         )
                                         .child(
                                             button("pin", if pinned { "Unpin" } else { "Pin" })
+                                                .when(pinned, |el| el.text_color(accent))
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.change_shelf(
                                                         Change::Pin(pin.clone(), !pinned),
@@ -701,14 +744,20 @@ impl MdViewApp {
                                         )
                                         .when(!pinned, |el| {
                                             let path = entry.path.clone();
-                                            el.child(button("forget", "Forget").on_click(
-                                                cx.listener(move |this, _, _, cx| {
+                                            el.child(
+                                                crate::app::folder::controls::button(
+                                                    theme,
+                                                    "forget",
+                                                    Icon::WindowClose,
+                                                    "Remove from recent",
+                                                )
+                                                .on_click(cx.listener(move |this, _, _, cx| {
                                                     this.change_shelf(
                                                         Change::Forget(path.clone()),
                                                         cx,
                                                     )
-                                                }),
-                                            ))
+                                                })),
+                                            )
                                         })
                                 })
                                 .collect()
@@ -731,7 +780,7 @@ impl MdViewApp {
                             div()
                                 .text_size(px(12.))
                                 .text_color(muted)
-                                .child("Keeps pins and files on disk."),
+                                .child("Pins and files are kept."),
                         ),
                 );
             }

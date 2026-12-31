@@ -5,8 +5,11 @@ use gpui::{anchored, deferred, AnyView, Div, Stateful};
 use super::*;
 
 pub(super) fn label(text: String) -> Div {
+    clipped(text).flex_1()
+}
+
+pub(super) fn clipped(text: String) -> Div {
     div()
-        .flex_1()
         .min_w_0()
         .overflow_hidden()
         .whitespace_nowrap()
@@ -48,6 +51,40 @@ pub(in crate::app) fn tip(
     move |_, cx| cx.new(|_| Tip(theme, text.clone())).into()
 }
 
+/// Shared treatment for the Files / Outline and Read / Split / Source switches.
+pub(in crate::app) fn segment(
+    theme: Theme,
+    id: &'static str,
+    icon: Icon,
+    label: &'static str,
+    active: bool,
+    compact: bool,
+) -> Stateful<Div> {
+    let c = theme.chrome;
+    let fg = hsla_from_rgb(if active { c.accent } else { c.text_muted });
+    div()
+        .id(id)
+        .role(gpui::Role::Button)
+        .aria_label(label)
+        .h(px(30.))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(transparent_black())
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(6.))
+        .text_size(px(12.5))
+        .text_color(fg)
+        .when(active, |el| {
+            el.bg(hsla_from_rgb(c.window_bg))
+                .border_color(hsla_from_rgb(c.border_subtle))
+                .font_weight(FontWeight::SEMIBOLD)
+        })
+        .child(icon_svg(icon, 14., fg))
+        .when(!compact, |el| el.child(label))
+}
+
 pub(in crate::app) fn button(
     theme: Theme,
     id: &'static str,
@@ -61,7 +98,7 @@ pub(in crate::app) fn button(
         .aria_label(hint)
         .focusable()
         .tab_stop(true)
-        .focus_visible(move |s| s.bg(hsla_from_rgb(chrome.active_bg)))
+        .focus_visible(move |s| s.opacity(1.).bg(hsla_from_rgb(chrome.active_bg)))
         .size(px(22.))
         .flex_none()
         .rounded(px(4.))
@@ -74,16 +111,40 @@ pub(in crate::app) fn button(
         .child(icon_svg(icon, 14., hsla_from_rgb(chrome.text_muted)))
 }
 
+pub(super) fn library_row(theme: Theme, selected: bool) -> Div {
+    let chrome = theme.chrome;
+    div()
+        .group("library-row")
+        .w_full()
+        .flex()
+        .items_center()
+        .rounded(px(5.))
+        .cursor_pointer()
+        .text_color(hsla_from_rgb(chrome.text))
+        .when(selected, |el| {
+            el.bg(hsla_from_rgb(chrome.accent).opacity(0.11))
+                .text_color(hsla_from_rgb(chrome.accent))
+        })
+        .when(!selected, |el| {
+            el.hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+        })
+}
+
 pub(super) fn more(
     theme: Theme,
     app: &WeakEntity<MdViewApp>,
     path: &Path,
     directory: bool,
+    always_visible: bool,
 ) -> Stateful<Div> {
     let app = app.clone();
     let path = path.to_owned();
     button(theme, "library-more", Icon::More, "More actions")
         .aria_label(format!("Actions for {}", file_name(&path)))
+        // Keep a stable hit target and tab stop even when the icon is faded out.
+        .when(!always_visible, |el| {
+            el.opacity(0.).group_hover("library-row", |s| s.opacity(1.))
+        })
         .on_click(move |event, window, cx| {
             cx.stop_propagation();
             let _ = app.update(cx, |view, cx| {
@@ -430,23 +491,70 @@ impl MdViewApp {
         let app = cx.weak_entity();
         let parent = folder.root.clone();
         let can_collapse = !folder.branches.is_empty() && folder.panel.is_none();
+        let caption = folder.panel.as_ref().and_then(SearchPanel::caption);
+        let show_name = caption.is_none() || self.config.sidebar_width >= 205.;
         let row = div()
             .id("library-root")
             .w_full()
-            .h(px(28.))
+            .h(px(34.))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(2.))
-            .px(px(7.))
+            .px(px(6.))
             .on_mouse_down(MouseButton::Right, right_click(&app, &folder.root, true))
             .child(
-                label(file_name(&folder.root).to_uppercase())
-                    .id("library-name")
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla_from_rgb(chrome.text_muted))
-                    .tooltip(tip(theme, folder.root.display().to_string())),
+                div()
+                    .id("folder-switch")
+                    .role(gpui::Role::Button)
+                    .aria_label("Open another folder")
+                    .focusable()
+                    .tab_stop(true)
+                    .focus_visible(move |s| s.bg(hsla_from_rgb(chrome.active_bg)))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .px(px(4.))
+                    .rounded(px(4.))
+                    .cursor_pointer()
+                    .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+                    .tooltip(tip(
+                        theme,
+                        format!("Open another folder…\n{}", folder.root.display()),
+                    ))
+                    .on_click(cx.listener(|this, _, _, cx| this.prompt_open_folder(cx)))
+                    .child(icon_svg(
+                        Icon::FolderOpen,
+                        14.,
+                        hsla_from_rgb(chrome.text_muted),
+                    ))
+                    .when(show_name, |el| {
+                        el.flex_1().min_w_0().child(
+                            label(file_name(&folder.root).to_uppercase())
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(hsla_from_rgb(chrome.text_muted)),
+                        )
+                    }),
+            )
+            .when_some(caption, |el, caption| {
+                el.child(
+                    clipped(caption.clone())
+                        .id("library-match-count")
+                        .when(show_name, |el| el.max_w(px(80.)))
+                        .when(!show_name, |el| el.flex_1())
+                        .text_size(px(11.))
+                        .text_color(hsla_from_rgb(chrome.text_muted))
+                        .tooltip(tip(theme, caption)),
+                )
+            })
+            .child(
+                button(theme, "library-new", Icon::Plus, "New note").on_click(cx.listener(
+                    move |this, _, window, cx| {
+                        this.request_new(parent.clone(), false, window, cx);
+                    },
+                )),
             )
             .when(can_collapse, |el| {
                 el.child(
@@ -459,22 +567,13 @@ impl MdViewApp {
                     .on_click(cx.listener(|this, _, _, cx| this.collapse_all_tree_dirs(cx))),
                 )
             })
-            .child(
-                button(
-                    theme,
-                    "library-new-folder",
-                    Icon::FolderPlus,
-                    "New folder here…",
+            .when(folder.watch_failed, |el| {
+                el.child(
+                    button(theme, "library-refresh", Icon::RotateCcw, "Refresh library")
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_library(cx))),
                 )
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    this.request_new(parent.clone(), true, window, cx);
-                })),
-            )
-            .child(
-                button(theme, "library-refresh", Icon::RotateCcw, "Refresh library")
-                    .on_click(cx.listener(|this, _, _, cx| this.refresh_library(cx))),
-            )
-            .child(more(theme, &app, &folder.root, true));
+            })
+            .child(more(theme, &app, &folder.root, true, true));
         div()
             .w_full()
             .flex_none()
@@ -482,6 +581,13 @@ impl MdViewApp {
             .flex_col()
             .border_b_1()
             .border_color(hsla_from_rgb(chrome.border_subtle))
+            .child(
+                div()
+                    .w_full()
+                    .px(px(8.))
+                    .pt(px(8.))
+                    .child(self.render_library_search(folder.panel.as_ref(), cx)),
+            )
             .child(row)
             .when(folder.watch_failed, |el| {
                 el.child(
@@ -492,9 +598,6 @@ impl MdViewApp {
                         .text_color(hsla_from_rgb(chrome.text_muted))
                         .child("Live updates unavailable. Refresh to retry."),
                 )
-            })
-            .when_some(folder.panel.as_ref(), |el, panel| {
-                el.child(panel.render_controls(self, cx))
             })
             .when_some(folder.menu.as_ref(), |el, menu| {
                 el.child(self.render_library_menu(menu, cx))

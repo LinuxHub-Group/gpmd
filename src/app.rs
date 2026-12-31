@@ -223,19 +223,19 @@ pub fn bind_keys(cx: &mut App, keybindings: &Keybindings) {
     cx.bind_keys(bindings);
 }
 
-/// Built-in GitHub README welcome document shown when `mdview` is opened with no file argument.
+/// Built-in showcase available from Home and Help → Welcome Guide.
 pub const WELCOME_MARKDOWN: &str = r#"# mdview
 
 Your Markdown folder is your **personal knowledge base**. No import, server or proprietary notebook format.
 
-Choose **File → Open Folder** or drop a folder here. Open a note to read it, or press `Ctrl+N` / `Cmd+N` to start writing. The **Library shelf** keeps pinned and recent paths on this device.
+Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or press `Ctrl+N` / `Cmd+N` to start writing. **Shelf** lists pinned and recent paths on this device.
 
 ## Working with notes
 
 - **Read · Split · Source**: switch views without losing edits. Use the tabs to compare notes. The blue dot marks unsaved changes. Save explicitly with `Ctrl+S` / `Cmd+S`.
 - **Find connections**: search saved notes by name, exact text, tag or backlink. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with `Alt+Left` and `Alt+Right`.
-- **Collect material**: paste text or a screenshot into a writable `.md` note. In an open library, linked images go into `assets/` on save. Use the table button for copied TSV cells.
-- **Recovery**: the clock button opens local drafts, revisions and Trash. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
+- **Collect material**: paste text or a screenshot into a writable `.md` note. In an open library, linked images go into `assets/` on save. Use the bottom-left table button in Split or Source for copied TSV cells.
+- **Recovery**: **File → Recovery** opens local drafts, revisions and Trash. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
 
 [Keyboard Shortcuts](#keyboard-shortcuts) · [Syntax Highlighting](#syntax-highlighting) · [Tables & Lists](#tables--lists)
 
@@ -244,11 +244,11 @@ Choose **File → Open Folder** or drop a folder here. Open a note to read it, o
 ## Highlights
 
 - **Light, Dark or System**: select **System** under **Options → Settings → Appearance** to follow your desktop. Toggling the theme manually pins a fixed palette.
-- **Browse a folder tree**: use **File → Open Folder…**, drop a directory or run `mdview ./docs`. Expand folders in place with live auto-refresh, switch between **Files** and **Outline** via sidebar icons, and toggle **Show All Files** in **Options** or **Settings → General**.
+- **Browse a folder tree**: use **File → Open Folder…**, drop a directory or run `mdview ./docs`. Expand folders in place with live auto-refresh, switch between **Files** and **Outline** in the sidebar, and toggle **Show All Files** in **Options** or **Settings → General**.
 - **Find in document**: press `Ctrl+F` / `Cmd+F`, then `Enter` or `Shift+Enter` to move between highlighted matches. Press `Esc` to close Find.
 - **Live reload**: saved notes refresh in place. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. Unsaved text is never silently merged.
 - **Virtualized rendering** via GPUI `ListState` with visible Zed-style scrollbars so multi-megabyte documents scroll smoothly.
-- **External editor handoff**: open the active file in your preferred editor from the titlebar Edit button or `Ctrl+E` / `Cmd+E`.
+- **External editor handoff**: open the active file in your preferred editor via **File → Edit in External Editor** or `Ctrl+E` / `Cmd+E`.
 - **Real text selection & copy**: drag to select, double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
 - **On-demand syntax highlighting** with horizontal scrolling and per-block or global soft-wrap (`Alt+Z`).
 - **Custom typography, reading width & shortcuts**: configure fonts, theme, external editor, and custom keybindings in **Options → Settings** (`Ctrl+,` / `Cmd+,`).
@@ -370,7 +370,7 @@ const fn mod_key_label() -> &'static str {
 }
 
 const TITLEBAR_HEIGHT: f32 = 36.;
-const STATUS_BAR_HEIGHT: f32 = 24.;
+const STATUS_BAR_HEIGHT: f32 = 28.;
 const TITLEBAR_GAP: f32 = 4.;
 const SIDEBAR_TOGGLE_WIDTH: f32 = 28.;
 const FILE_MENU_WIDTH: f32 = 42.;
@@ -777,7 +777,7 @@ impl LoadedDocument {
 
 impl MdViewApp {
     /// Creates the root viewer entity, caching installed system fonts once and loading
-    /// either `initial_path` (asynchronously) or the built-in showcase document.
+    /// either `initial_path` (asynchronously) or the library home.
     pub fn new(initial_path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = AppConfig::load();
         bind_keys(cx, &config.keybindings);
@@ -802,14 +802,11 @@ impl MdViewApp {
         let mut settings = SettingsState::from_font_names(font_names);
         settings.sync_editor_command(&config.editor_command);
 
-        let initial_doc = if initial_path.is_some() {
-            Document {
-                blocks: Vec::new(),
-                title: None,
-                stats: Default::default(),
-            }
-        } else {
-            markdown::parse(WELCOME_MARKDOWN)
+        // Parse the showcase only when requested, not on every startup.
+        let initial_doc = Document {
+            blocks: Vec::new(),
+            title: None,
+            stats: Default::default(),
         };
 
         let estimated_item_height =
@@ -878,8 +875,7 @@ impl MdViewApp {
         app
     }
 
-    /// Returns `true` when this window is still displaying the built-in Welcome showcase
-    /// (no file loaded and no load currently in progress).
+    /// Whether an idle home or guide window can receive an OS file-open event.
     pub fn is_showing_welcome(&self) -> bool {
         self.current_path.is_none() && self.folder.is_none() && !self.loading
     }
@@ -969,8 +965,8 @@ impl MdViewApp {
                 view.style_source(cx);
                 match result {
                     Ok(OpenOutcome::Folder) => {
-                        if view.current_path.is_none() && view.document.blocks.is_empty() {
-                            view.open_welcome_guide(window, cx);
+                        if view.current_path.is_none() && !view.home_visible() {
+                            view.show_home(window, cx);
                         }
                         view.status_notice = None;
                         view.open_folder(path, cx);
@@ -1891,6 +1887,14 @@ impl MdViewApp {
 
     /// Loads the built-in Welcome Guide showcase document and resets scroll/path state.
     pub fn open_welcome_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_builtin(WELCOME_MARKDOWN, window, cx);
+    }
+
+    fn show_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_builtin("", window, cx);
+    }
+
+    fn show_builtin(&mut self, source: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.remember_position(cx);
         self.focus_handle.focus(window, cx);
         self.load_generation = self.load_generation.wrapping_add(1);
@@ -1901,23 +1905,10 @@ impl MdViewApp {
         self.active_help_modal = None;
         self.close_settings_quiet();
         self.status_notice = None;
-        let doc = markdown::parse(WELCOME_MARKDOWN);
-        let (outline, heading_anchors) = build_outline(&doc);
-        let estimated_item_height =
-            doc.estimate_mean_block_height(self.config.font_size, self.config.content_max_width);
-        self.apply_loaded_document(
-            LoadedDocument {
-                doc,
-                outline,
-                heading_anchors,
-                estimated_item_height,
-                lines: Vec::new(),
-            },
-            None,
-            None,
-            window,
-            cx,
-        );
+        let loaded =
+            LoadedDocument::parse(source, self.config.font_size, self.config.content_max_width);
+        self.apply_loaded_document(loaded, None, None, window, cx);
+        self.library_file_changed(cx);
         cx.notify();
     }
 
@@ -2183,22 +2174,15 @@ impl MdViewApp {
         let is_macos = cfg!(target_os = "macos");
         let left_pad = if is_macos { 72. } else { 10. };
 
-        let (file_name, parent_hint) = match &self.current_path {
-            Some(path) => {
-                let name = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("Untitled")
-                    .to_string();
-                let parent = path
-                    .parent()
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .map(|s| s.to_string());
-                (name, parent)
-            }
-            None => ("Welcome".to_string(), Some("Showcase".to_string())),
-        };
+        // The file name is already in the active tab.
+        let parent_hint = self
+            .current_path
+            .as_deref()
+            .and_then(Path::parent)
+            .filter(|dir| !self.show_sidebar || self.library_root() != Some(*dir))
+            .and_then(Path::file_name)
+            .map(|name| name.to_string_lossy().into_owned());
+        let wide = f32::from(window.viewport_size().width) > 760.;
 
         let file_active = self.open_menu == Some(TopMenu::File);
         let view_active = self.open_menu == Some(TopMenu::View);
@@ -2362,7 +2346,7 @@ impl MdViewApp {
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla_from_rgb(chrome.text))
-                    .child(file_name),
+                    .child("mdview"),
             )
             .when_some(parent_hint, |el, parent| {
                 el.child(
@@ -2387,50 +2371,55 @@ impl MdViewApp {
                 )
             });
 
-        let edit_fg = if has_file {
-            hsla_from_rgb(chrome.text_muted)
-        } else {
-            hsla_from_rgb(chrome.text_muted).opacity(0.4)
-        };
-        let mut edit_icon_el = icon_svg(Icon::Edit, 16., edit_fg);
-        if has_file {
-            edit_icon_el = edit_icon_el.group_hover("titlebar-edit-btn", move |s| {
-                s.text_color(hsla_from_rgb(chrome.text))
-            });
-        }
-
         let decorations = window.window_decorations();
         let inner_radii = inner_corner_radii(client_corner_radii(decorations));
         let show_window_controls =
             cfg!(target_os = "windows") || matches!(decorations, Decorations::Client { .. });
 
-        let mut edit_btn = div()
-            .id("titlebar-edit-btn")
-            .group("titlebar-edit-btn")
-            .w(px(28.))
-            .h(px(24.))
-            .mr(px(if show_window_controls { 6. } else { 10. }))
-            .rounded(px(4.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(edit_icon_el);
-
-        if has_file {
-            edit_btn = edit_btn
-                .cursor_pointer()
-                .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.edit_current_file(cx);
-                }));
-        }
-
-        let mut right_controls = div()
-            .flex_shrink_0()
-            .h_full()
-            .flex()
-            .items_center()
-            .child(edit_btn);
+        let action =
+            |id, icon, hint| folder::controls::button(self.theme, id, icon, hint).size(px(26.));
+        let mut right_controls = div().flex_shrink_0().h_full().flex().items_center().child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(4.))
+                .mr(px(8.))
+                .when(!self.show_sidebar && !self.home_visible(), |el| {
+                    el.child(
+                        action("global-search", Icon::Search, "Search library").on_click(
+                            cx.listener(|this, _, window, cx| this.search_library(window, cx)),
+                        ),
+                    )
+                })
+                .when(!self.home_visible(), |el| {
+                    el.child(
+                        action(
+                            "global-shelf",
+                            Icon::Shelf,
+                            "Library shelf · pinned and recent",
+                        )
+                        .when(wide, |el| {
+                            el.w_auto()
+                                .gap(px(6.))
+                                .px(px(7.))
+                                .text_size(px(12.5))
+                                .text_color(hsla_from_rgb(chrome.text))
+                                .child("Shelf")
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| this.open_shelf(window, cx))),
+                    )
+                })
+                .when(has_file && wide, |el| {
+                    el.child(
+                        action(
+                            "titlebar-edit-btn",
+                            Icon::ExternalLink,
+                            "Edit on-disk file in external editor",
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.edit_current_file(cx))),
+                    )
+                }),
+        );
 
         if show_window_controls {
             right_controls = right_controls
@@ -2510,7 +2499,12 @@ impl MdViewApp {
         );
 
         let mut panel = div()
-            .id("top-menu-dropdown")
+            .id(("top-menu-dropdown", menu as usize))
+            .max_h(px((content_h
+                - TITLEBAR_HEIGHT
+                - 2. * POPUP_VIEWPORT_MARGIN)
+                .max(1.)))
+            .overflow_y_scroll()
             .absolute()
             .top(px(TITLEBAR_HEIGHT + 1.))
             .left(px(anchor_x))
@@ -2603,14 +2597,9 @@ impl MdViewApp {
                         "Close Note",
                         Some(kb.display(KeyAction::CloseNote)),
                         false,
-                        has_file,
+                        !self.home_visible(),
                         self.theme,
-                        cx.listener(|this, _, window, cx| {
-                            this.dismiss_menus();
-                            if let Some(path) = this.current_path.clone() {
-                                this.request_close(path, window, cx);
-                            }
-                        }),
+                        cx.listener(|this, _, window, cx| this.close_current(window, cx)),
                     ))
                     .child(menu_item(
                         "file-recovery",
@@ -2658,7 +2647,7 @@ impl MdViewApp {
                     ));
             }
             TopMenu::View => {
-                let is_md = self.unsupported_file.is_none();
+                let is_md = self.unsupported_file.is_none() && !self.home_visible();
                 panel = panel
                     .child(menu_item(
                         "menu-view-find",
@@ -2668,6 +2657,27 @@ impl MdViewApp {
                         is_md,
                         self.theme,
                         cx.listener(|this, _, window, cx| this.find_in_note(window, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-headings",
+                        "Jump to Heading…",
+                        None,
+                        false,
+                        !self.outline.is_empty(),
+                        self.theme,
+                        cx.listener(|this, _, window, cx| this.show_headings(window, cx)),
+                    ))
+                    .child(menu_item(
+                        "menu-backlinks",
+                        "Backlinks",
+                        None,
+                        false,
+                        is_md
+                            && self.current_path.as_deref().is_some_and(|p| {
+                                self.library_root().is_some_and(|r| p.starts_with(r))
+                            }),
+                        self.theme,
+                        cx.listener(|this, _, window, cx| this.show_backlinks(window, cx)),
                     ))
                     .child(menu_separator(self.theme))
                     .child(menu_item(
@@ -3208,11 +3218,11 @@ impl MdViewApp {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .bg(hsla_from_rgb(chrome.panel_bg))
+                    .bg(hsla_from_rgb(chrome.titlebar_bg))
                     .child(
                         div()
                             .w_full()
-                            .h(px(34.))
+                            .h(px(workspace::BAR_HEIGHT))
                             .flex_shrink_0()
                             .px(px(8.))
                             .flex()
@@ -3258,7 +3268,12 @@ impl MdViewApp {
     fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
         let inner_radii = inner_corner_radii(client_corner_radii(window.window_decorations()));
-        let (stats_text, progress_text) = if let Some(path) = &self.unsupported_file {
+        let home = self.home_visible();
+        let editing = self.writing();
+        let width = f32::from(window.viewport_size().width);
+        let (stats_text, progress_text) = if home {
+            (String::new(), None)
+        } else if let Some(path) = &self.unsupported_file {
             let ext_hint = path
                 .extension()
                 .and_then(|e| e.to_str())
@@ -3270,8 +3285,8 @@ impl MdViewApp {
             let size_label = format_byte_size(stats.byte_len);
             (
                 format!(
-                    "{} · {} lines · {} words · {} blocks",
-                    size_label, stats.line_count, stats.word_count, stats.block_count
+                    "{} words · {} lines · {}",
+                    stats.word_count, stats.line_count, size_label
                 ),
                 self.scroll_progress_percent().map(|pct| format!("{pct}%")),
             )
@@ -3346,26 +3361,32 @@ impl MdViewApp {
             .bg(hsla_from_rgb(chrome.titlebar_bg))
             .border_t_1()
             .border_color(hsla_from_rgb(chrome.border))
-            .text_size(px(11.))
+            .text_size(px(12.))
             .text_color(hsla_from_rgb(chrome.text_muted))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(12.))
+                    .gap(px(10.))
                     .min_w_0()
-                    .child(div().flex_shrink_0().child(stats_text))
-                    .when_some(self.status_notice.as_ref(), |el, notice| {
-                        el.child(
-                            div()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .text_color(hsla_from_rgb(chrome.accent))
-                                .child(notice.clone()),
-                        )
-                    }),
+                    .flex_1()
+                    .when(editing, |el| el.child(self.editing_tools(cx)))
+                    .when_else(
+                        self.status_notice.is_some(),
+                        |el| {
+                            let notice = self.status_notice.clone().unwrap_or_default();
+                            el.child(
+                                div()
+                                    .id("status-message")
+                                    .min_w_0()
+                                    .truncate()
+                                    .tooltip(folder::controls::tip(self.theme, notice.clone()))
+                                    .text_color(hsla_from_rgb(chrome.accent))
+                                    .child(notice),
+                            )
+                        },
+                        |el| el.child(div().min_w_0().truncate().child(stats_text)),
+                    ),
             )
             .child(
                 div()
@@ -3373,15 +3394,31 @@ impl MdViewApp {
                     .flex()
                     .items_center()
                     .gap(px(4.))
-                    .when_some(progress_text, |el, pct| {
-                        el.child(div().px(px(3.)).child(pct)).child("·")
+                    .when(!editing && width >= 640., |el| {
+                        el.when_some(progress_text, |el, pct| {
+                            el.child(div().px(px(5.)).child(pct))
+                        })
                     })
-                    .child(wrap_btn)
-                    .child("·")
-                    .child(width_btn)
-                    .child("·")
-                    .child(font_btn)
-                    .child("·")
+                    .when(
+                        !home && !editing && self.unsupported_file.is_none() && width >= 600.,
+                        |el| {
+                            el.child(
+                                wrap_btn.tooltip(folder::controls::tip(
+                                    self.theme,
+                                    "Toggle code wrapping",
+                                )),
+                            )
+                            .child(
+                                width_btn.tooltip(folder::controls::tip(
+                                    self.theme,
+                                    "Reading column width",
+                                )),
+                            )
+                        },
+                    )
+                    .when(!home, |el| {
+                        el.child(font_btn.tooltip(folder::controls::tip(self.theme, "Font size")))
+                    })
                     .child(theme_btn),
             )
             .into_any_element()
@@ -3828,6 +3865,26 @@ impl Render for MdViewApp {
                 this.search_key_down(event, cx);
                 return;
             }
+            // The root initially owns focus. A handler on the home page or
+            // toolbar itself would never see the first Tab from the reader.
+            let mods = event.keystroke.modifiers;
+            if event.keystroke.key == "tab"
+                && !mods.control
+                && !mods.platform
+                && !mods.alt
+                && !this.show_settings
+                && this.active_help_modal.is_none()
+                && this.open_menu.is_none()
+                && this.context_menu.is_none()
+            {
+                if mods.shift {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+                cx.stop_propagation();
+                return;
+            }
             if !this.show_settings || !this.settings.captures_keyboard() {
                 return;
             }
@@ -3866,11 +3923,7 @@ impl Render for MdViewApp {
         .on_action(cx.listener(|this, _: &NewNote, window, cx| this.new_here(false, window, cx)))
         .on_action(cx.listener(|this, _: &NewFolder, window, cx| this.new_here(true, window, cx)))
         .on_action(cx.listener(|this, _: &SaveNote, window, cx| this.save_note(window, cx)))
-        .on_action(cx.listener(|this, _: &CloseNote, window, cx| {
-            if let Some(path) = this.current_path.clone() {
-                this.request_close(path, window, cx);
-            }
-        }))
+        .on_action(cx.listener(|this, _: &CloseNote, window, cx| this.close_current(window, cx)))
         .on_action(
             cx.listener(|this, _: &SearchLibrary, window, cx| this.search_library(window, cx)),
         )
@@ -4230,9 +4283,9 @@ fn status_bar_button(
     let chrome = theme.chrome;
     div()
         .id(id)
-        .h(px(18.))
-        .px(px(5.))
-        .rounded(px(3.))
+        .h(px(22.))
+        .px(px(6.))
+        .rounded(px(4.))
         .flex()
         .items_center()
         .justify_center()
@@ -4354,6 +4407,7 @@ fn menu_item(
 
     let mut row = div()
         .id(id)
+        .flex_none()
         .mx(px(4.))
         .px(px(8.))
         .py(px(5.))
@@ -4406,6 +4460,7 @@ fn menu_item(
 
 fn menu_separator(theme: Theme) -> AnyElement {
     div()
+        .flex_none()
         .w_full()
         .my(px(4.))
         .h(px(1.))

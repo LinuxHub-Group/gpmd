@@ -156,7 +156,7 @@ impl MdViewApp {
                 match intent {
                     Intent::Rename => detail.push_str("\nLinks to the old name will not be rewritten."),
                     Intent::Copy => detail.push_str("\nThe original and its draft will stay open."),
-                    Intent::Note => detail.push_str("\nEnter a name. The .md extension is added automatically."),
+                    Intent::Note => detail.push_str("\nThe .md extension is added automatically."),
                     _=>{}
                 }
                 (title,detail,verb)
@@ -165,7 +165,10 @@ impl MdViewApp {
             Dialog::Close(path)=>("Close unsaved note?",format!("Keep your changes to {} as a local draft, or discard them. Neither option changes the original file.",file_name(path)),"Keep draft"),
             Dialog::Reload=>("Discard changes and reload?","Replace your unsaved edits with the disk version. This cannot be undone.".into(),"Discard & reload"),
             Dialog::Exit(_)=>{let count=self.workspace.tabs.iter().filter(|tab|tab.dirty).count(); ("Keep changes before closing?",format!("Unsaved notes: {count}. Keep them as local drafts in Recovery without modifying the originals, or cancel to save manually."),"Keep drafts & close")},
-            Dialog::Recovery{root,records} => ("Recovery",format!("{}\n{} local records · Restoring creates a new .md file, never replaces a note.",root.display(),records.len()),""),
+            Dialog::Recovery{root,records} => {
+                let hint = if records.is_empty() { "No drafts, history or trashed notes here." } else { "Restore creates a new file. Originals stay unchanged." };
+                ("Recovery", format!("{}\n{hint}",root.display()), "")
+            },
             Dialog::Disk(_)=>("Current disk version","Read only · Your unsaved edits are still in the original tab.".to_string(),""),
             Dialog::Forget(record)=>("Permanently discard this draft?",format!("The local backup of {} and any staged images in this backup will be removed. This cannot be undone.",file_name(&record.path)),"Discard draft"),
         };
@@ -175,21 +178,29 @@ impl MdViewApp {
         let button = move |id: &'static str, name: &'static str, primary: bool| {
             div()
                 .id(id)
+                .role(gpui::Role::Button)
+                .aria_label(name)
+                .flex_none()
                 .h(px(30.))
                 .px(px(12.))
                 .flex()
                 .items_center()
-                .rounded(px(5.))
+                .rounded(px(6.))
                 .cursor_pointer()
                 .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
-                .bg(hsla_from_rgb(if primary {
-                    c.active_bg
-                } else {
-                    c.titlebar_bg
-                }))
-                .text_color(hsla_from_rgb(if primary { c.accent } else { c.text }))
-                .hover(move |s| s.bg(hsla_from_rgb(c.hover_bg)))
+                .when_else(
+                    primary,
+                    |el| {
+                        el.bg(hsla_from_rgb(c.accent))
+                            .text_color(hsla_from_rgb(c.window_bg))
+                            .hover(|s| s.opacity(0.87))
+                    },
+                    |el| {
+                        el.text_color(hsla_from_rgb(c.text))
+                            .hover(move |s| s.bg(hsla_from_rgb(c.hover_bg)))
+                    },
+                )
                 .child(name)
         };
         let mut panel = div()
@@ -207,7 +218,7 @@ impl MdViewApp {
             .child(
                 div()
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_size(px(17.))
+                    .text_size(px(18.))
                     .child(title),
             )
             .child(
@@ -249,6 +260,7 @@ impl MdViewApp {
             Dialog::Recovery { root, records } if !records.is_empty() => {
                 let root = root.clone();
                 let count = records.len();
+                let theme = self.theme;
                 let records = records.clone();
                 panel = panel.child(
                     uniform_list(
@@ -275,24 +287,37 @@ impl MdViewApp {
                                     div()
                                         .id(("recovery-item", ix))
                                         .w_full()
-                                        .h(px(46.))
+                                        .h(px(48.))
                                         .flex()
                                         .items_center()
                                         .gap(px(8.))
                                         .border_b_1()
                                         .border_color(hsla_from_rgb(c.border_subtle))
-                                        .text_size(px(12.))
                                         .child(
                                             div()
-                                                .w(px(58.))
-                                                .text_color(hsla_from_rgb(c.accent))
-                                                .child(rec.kind.to_string()),
-                                        )
-                                        .child(div().min_w_0().flex_1().truncate().child(path))
-                                        .child(
-                                            div()
-                                                .text_color(hsla_from_rgb(c.text_muted))
-                                                .child(ago),
+                                                .id("recovery-path")
+                                                .flex_1()
+                                                .min_w_0()
+                                                .flex()
+                                                .flex_col()
+                                                .tooltip(crate::app::folder::controls::tip(
+                                                    theme,
+                                                    path.clone(),
+                                                ))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .truncate()
+                                                        .child(path),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(12.))
+                                                        .truncate()
+                                                        .text_color(hsla_from_rgb(c.text_muted))
+                                                        .child(format!("{} · {ago}", rec.kind)),
+                                                ),
                                         )
                                         .when(rec.kind == vault::Kind::Draft, |el| {
                                             let target = rec.clone();
@@ -306,22 +331,26 @@ impl MdViewApp {
                                                 }),
                                             ))
                                         })
-                                        .child(button("restore", "Restore copy", true).on_click(
-                                            cx.listener(move |this, _, window, cx| {
-                                                this.restore_record(
-                                                    dir.clone(),
-                                                    rec.clone(),
-                                                    window,
-                                                    cx,
-                                                )
-                                            }),
-                                        ))
+                                        .child(
+                                            button("restore", "Restore copy", false)
+                                                .text_color(hsla_from_rgb(c.accent))
+                                                .on_click(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        this.restore_record(
+                                                            dir.clone(),
+                                                            rec.clone(),
+                                                            window,
+                                                            cx,
+                                                        )
+                                                    },
+                                                )),
+                                        )
                                 })
                                 .collect()
                         }),
                     )
                     .w_full()
-                    .h(px(h.min(count as f32 * 46.))),
+                    .h(px(h.min(count as f32 * 48.))),
                 );
             }
             _ => {}
@@ -331,6 +360,7 @@ impl MdViewApp {
                 .flex()
                 .items_center()
                 .justify_end()
+                .flex_wrap()
                 .gap(px(8.))
                 .mt(px(4.))
                 .when_some(
