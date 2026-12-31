@@ -42,7 +42,8 @@ jobs:
           - { platform: Linux, os: ubuntu-24.04 }
           - { platform: Linux ARM64, os: ubuntu-24.04-arm }
           - { platform: Windows, os: windows-latest }
-          - { platform: macOS, os: macos-latest }
+          # Match the release runner; macos-latest can queue indefinitely.
+          - { platform: macOS, os: macos-15 }
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
     steps:
