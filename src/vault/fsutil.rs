@@ -94,19 +94,6 @@ fn real(path: &Path) -> Result<Metadata> {
     Ok(meta)
 }
 
-// Linux's ARM and PowerPC ABIs predate the generic open(2) flag values.
-#[cfg(target_os = "linux")]
-const LEGACY_FLAGS: bool = cfg!(any(
-    target_arch = "arm",
-    target_arch = "aarch64",
-    target_arch = "powerpc",
-    target_arch = "powerpc64"
-));
-#[cfg(target_os = "linux")]
-const O_DIRECTORY: i32 = if LEGACY_FLAGS { 0x4000 } else { 0x10000 };
-#[cfg(target_os = "linux")]
-const O_NOFOLLOW: i32 = if LEGACY_FLAGS { 0x8000 } else { 0x20000 };
-
 #[cfg(target_os = "linux")]
 fn fd_path(file: &File) -> PathBuf {
     use std::os::fd::AsRawFd;
@@ -121,8 +108,7 @@ fn open_directory(path: &Path) -> Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
     let mut handle = File::open("/")?;
     let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(0o10000000 | O_DIRECTORY | O_NOFOLLOW); // O_PATH
+    opts.read(true).custom_flags(crate::file_flags::DIRECTORY);
     for part in path.components() {
         if let Component::Normal(name) = part {
             handle = opts.open(fd_path(&handle).join(name))?;
@@ -270,12 +256,12 @@ fn open_regular(path: &Path, writable: bool, _preview: bool) -> Result<File> {
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(O_NOFOLLOW | 0o4000); // O_NONBLOCK
+        opts.custom_flags(crate::file_flags::REGULAR);
     }
     #[cfg(target_os = "macos")]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(0x20000000 | 0x0100 | 0x0004); // O_NOFOLLOW_ANY | O_NOFOLLOW | O_NONBLOCK
+        opts.custom_flags(crate::file_flags::REGULAR | libc::O_NOFOLLOW_ANY);
     }
     #[cfg(windows)]
     {

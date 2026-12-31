@@ -173,11 +173,7 @@ mod storage {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            #[cfg(target_os = "linux")]
-            opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
-            #[cfg(target_os = "macos")]
-            opts.custom_flags(0x0100 | 0x0004);
+            opts.mode(0o600).custom_flags(mdview::file_flags::REGULAR);
         }
         #[cfg(windows)]
         {
@@ -202,8 +198,7 @@ mod storage {
         let location = |file: &File| PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
         let mut handle = File::open("/")?;
         let mut opts = OpenOptions::new();
-        opts.read(true)
-            .custom_flags(0o10000000 | 0o200000 | 0o400000); // O_PATH | O_DIRECTORY | O_NOFOLLOW
+        opts.read(true).custom_flags(mdview::file_flags::DIRECTORY);
         for part in dir.components() {
             let std::path::Component::Normal(name) = part else {
                 continue;
