@@ -9,7 +9,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use crate::keybindings::{KeyAction, Keybindings};
-use crate::theme::ThemeMode;
+use crate::theme::{ThemeMode, ThemePreference};
 
 /// Default body font size in logical pixels.
 pub const DEFAULT_FONT_SIZE: f32 = 15.0;
@@ -35,8 +35,8 @@ pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
 /// Persistent viewer preferences.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
-    /// Active light or dark theme.
-    pub theme_mode: ThemeMode,
+    /// Fixed light/dark palette or follow the system appearance.
+    pub theme_mode: ThemePreference,
     /// User-chosen prose font family; empty means system sans-serif default.
     pub body_font: String,
     /// User-chosen monospace font family; empty means system monospace default.
@@ -55,6 +55,8 @@ pub struct AppConfig {
     pub render_math: bool,
     /// Whether Mermaid diagrams are rendered when Phase 2 support is active.
     pub render_mermaid: bool,
+    /// Whether the Files sidebar shows non-Markdown and hidden (dot-prefixed) entries.
+    pub show_all_files: bool,
     /// User-customized keyboard shortcut overrides persisted under `[keybindings]`.
     pub keybindings: Keybindings,
 }
@@ -62,7 +64,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
-            theme_mode: ThemeMode::Dark,
+            theme_mode: ThemePreference::Fixed(ThemeMode::Dark),
             body_font: String::new(),
             mono_font: String::new(),
             font_size: DEFAULT_FONT_SIZE,
@@ -72,6 +74,7 @@ impl Default for AppConfig {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             render_math: true,
             render_mermaid: true,
+            show_all_files: false,
             keybindings: Keybindings::default(),
         }
     }
@@ -256,6 +259,7 @@ impl AppConfig {
         push_float_key(&mut out, "sidebar_width", sidebar_width);
         push_bool_key(&mut out, "render_math", self.render_math);
         push_bool_key(&mut out, "render_mermaid", self.render_mermaid);
+        push_bool_key(&mut out, "show_all_files", self.show_all_files);
 
         if !self.keybindings.overrides().is_empty() {
             out.push_str("\n[keybindings]\n");
@@ -307,7 +311,7 @@ impl AppConfig {
                 Section::Root => match key {
                     "theme_mode" => {
                         if let Some(s) = parse_toml_string(val) {
-                            if let Some(mode) = ThemeMode::parse(&s) {
+                            if let Some(mode) = ThemePreference::parse(&s) {
                                 cfg.theme_mode = mode;
                             }
                         }
@@ -358,6 +362,11 @@ impl AppConfig {
                     "render_mermaid" => {
                         if let Some(parsed) = parse_toml_bool(val) {
                             cfg.render_mermaid = parsed;
+                        }
+                    }
+                    "show_all_files" => {
+                        if let Some(parsed) = parse_toml_bool(val) {
+                            cfg.show_all_files = parsed;
                         }
                     }
                     _ => {}
@@ -485,7 +494,7 @@ mod tests {
             .unwrap();
 
         let cfg = AppConfig {
-            theme_mode: ThemeMode::Light,
+            theme_mode: ThemePreference::Fixed(ThemeMode::Light),
             body_font: "Inter \"Display\"".to_string(),
             mono_font: "JetBrains Mono\\NF".to_string(),
             font_size: 17.5,
@@ -495,12 +504,43 @@ mod tests {
             sidebar_width: 280.0,
             render_math: false,
             render_mermaid: false,
+            show_all_files: true,
             keybindings,
         };
         let serialized = cfg.to_toml();
         assert!(serialized.contains("[keybindings]"));
         let parsed = AppConfig::from_toml(&serialized);
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn theme_preferences_roundtrip_without_saving_resolved_appearance() {
+        for (name, preference) in [
+            ("light", ThemePreference::Fixed(ThemeMode::Light)),
+            ("dark", ThemePreference::Fixed(ThemeMode::Dark)),
+            ("system", ThemePreference::System),
+        ] {
+            let cfg = AppConfig::from_toml(&format!("theme_mode = \"{}\"", name.to_uppercase()));
+            assert_eq!(cfg.theme_mode, preference);
+            let saved = cfg.to_toml();
+            assert!(saved.contains(&format!("theme_mode = \"{name}\"\n")));
+            assert_eq!(AppConfig::from_toml(&saved), cfg);
+        }
+    }
+
+    #[test]
+    fn missing_or_invalid_theme_keeps_dark_default() {
+        for input in [
+            "",
+            "font_size = 16",
+            "theme_mode = \"sepia\"",
+            "theme_mode = ",
+        ] {
+            assert_eq!(
+                AppConfig::from_toml(input).theme_mode,
+                ThemePreference::Fixed(ThemeMode::Dark)
+            );
+        }
     }
 
     #[test]
@@ -513,7 +553,7 @@ mod tests {
             font_size = 16.0
         "#;
         let parsed = AppConfig::from_toml(v01);
-        assert_eq!(parsed.theme_mode, ThemeMode::Light);
+        assert_eq!(parsed.theme_mode, ThemePreference::Fixed(ThemeMode::Light));
         assert_eq!(parsed.body_font, "Inter");
         assert_eq!(parsed.mono_font, "JetBrains Mono");
         assert_eq!(parsed.font_size, 16.0);
@@ -551,7 +591,7 @@ mod tests {
             theme_mode = "dark"
         "#;
         let parsed = AppConfig::from_toml(raw);
-        assert_eq!(parsed.theme_mode, ThemeMode::Light);
+        assert_eq!(parsed.theme_mode, ThemePreference::Fixed(ThemeMode::Light));
         assert_eq!(parsed.body_font, "IBM Plex Sans");
         assert_eq!(parsed.mono_font, "");
         assert_eq!(parsed.font_size, MAX_FONT_SIZE);
@@ -613,7 +653,7 @@ mod tests {
             .unwrap();
 
         let cfg = AppConfig {
-            theme_mode: ThemeMode::Light,
+            theme_mode: ThemePreference::System,
             body_font: "SF Pro Text".to_string(),
             mono_font: "Fira Code".to_string(),
             font_size: 16.0,
@@ -623,6 +663,7 @@ mod tests {
             sidebar_width: 310.0,
             render_math: true,
             render_mermaid: false,
+            show_all_files: true,
             keybindings,
         };
         cfg.save_to(&path).expect("save_to should succeed");

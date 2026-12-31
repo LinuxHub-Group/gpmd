@@ -306,6 +306,44 @@ pub fn open_in_external_editor(editor_command: &str, file_path: &Path) -> Result
     Ok(plan.display_name)
 }
 
+/// Launches a non-Markdown file non-blockingly using the OS default application.
+///
+/// Only call this for unsupported (non-Markdown) files so `mdview` can never self-launch
+/// into an infinite loop when registered as the default `.md` handler.
+pub fn open_with_system_app(file_path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    let mut cmd = {
+        let mut c = Command::new("open");
+        c.arg(file_path);
+        c
+    };
+
+    #[cfg(target_os = "windows")]
+    let mut cmd = {
+        use std::os::windows::process::CommandExt;
+        let mut c = Command::new("rundll32.exe");
+        c.arg("shell32.dll,ShellExec_RunDLL")
+            .arg(file_path)
+            .creation_flags(CREATE_NO_WINDOW);
+        c
+    };
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    let mut cmd = {
+        let mut c = Command::new("xdg-open");
+        c.arg(file_path);
+        c
+    };
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+
+    cmd.spawn()
+        .map(|_| ())
+        .map_err(|err| format!("Failed to open with default app: {err}"))
+}
+
 /// Returns `true` if `program` is a known GUI editor safe to launch from `$VISUAL`/`$EDITOR`
 /// without a terminal and without risking a self-launch loop via `mdview` or `xdg-open`.
 pub fn is_safe_gui_env_editor(program: &str) -> bool {

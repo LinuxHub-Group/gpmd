@@ -767,53 +767,12 @@ impl Element for VerticalScrollbar {
 // 4. HintedList (keeps ListState uniform height hints intact across frame 1 & resize)
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct ListHintInner {
-    seeded_generation: u64,
-    seeded_width: Option<Pixels>,
-}
-
-/// Tracks whether GPUI's [`ListState`] has been seeded with estimated off-screen item heights
-/// for the current `(layout_generation, viewport_width)`.
-///
-/// GPUI 0.3.0's `List::prepaint` resets all unmeasured items' `size_hint` back to `None` (`0px`)
-/// on the very first frame (`last_layout_bounds == None`) and whenever the viewport width changes.
-/// Pairing [`List`] with [`HintedList`] re-seeds estimated heights immediately after `List::prepaint`
-/// (before [`ListScrollbar`] paints in the same frame), keeping the scrollbar thumb accurate,
-/// fast wheel flings unclamped, and drag-to-bottom smooth across 10,000+ blocks.
-#[derive(Clone, Default)]
-pub struct ListHintTracker(Rc<RefCell<ListHintInner>>);
-
-impl ListHintTracker {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Forces a re-seed on the next prepaint pass (call after document switch or layout reset).
-    pub fn invalidate(&self) {
-        let mut inner = self.0.borrow_mut();
-        inner.seeded_width = None;
-    }
-
-    fn needs_seed(&self, generation: u64, width: Pixels) -> bool {
-        let inner = self.0.borrow();
-        inner.seeded_generation != generation || inner.seeded_width != Some(width)
-    }
-
-    fn mark_seeded(&self, generation: u64, width: Pixels) {
-        let mut inner = self.0.borrow_mut();
-        inner.seeded_generation = generation;
-        inner.seeded_width = Some(width);
-    }
-}
-
-/// Thin wrapper around GPUI's [`List`] that re-applies uniform height hints to unmeasured
-/// off-screen items whenever the document layout generation or viewport width changes.
+/// GPUI 0.3 clears height hints on first prepaint and when the list width changes.
+/// Restore them before the scrollbar paints. `reset_with_uniform_height` already seeds
+/// new documents and `remeasure` retains hints, so neither needs another O(n) tree rebuild.
 pub struct HintedList {
     inner: List,
     list_state: ListState,
-    tracker: ListHintTracker,
-    generation: u64,
     estimated_item_height: Pixels,
 }
 
@@ -821,15 +780,11 @@ impl HintedList {
     pub fn new(
         inner: List,
         list_state: ListState,
-        tracker: ListHintTracker,
-        generation: u64,
         estimated_item_height: Pixels,
     ) -> Self {
         Self {
             inner,
             list_state,
-            tracker,
-            generation,
             estimated_item_height,
         }
     }
@@ -866,19 +821,20 @@ impl Element for HintedList {
         window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        // The document list has no horizontal padding: its width is its item width.
+        let previous_width = self.list_state.viewport_bounds().size.width;
         let prepaint = self
             .inner
             .prepaint(id, inspector_id, bounds, request_layout, window, cx);
 
         if self.list_state.item_count() > 0
             && self.estimated_item_height > Pixels::ZERO
-            && self.tracker.needs_seed(self.generation, bounds.size.width)
+            && previous_width != bounds.size.width
         {
             let _ = self
                 .list_state
                 .clone()
                 .with_uniform_item_height(self.estimated_item_height);
-            self.tracker.mark_seeded(self.generation, bounds.size.width);
         }
 
         prepaint
@@ -963,17 +919,13 @@ mod tests {
     }
 
     #[test]
-    fn list_hint_tracker_tracks_generation_and_width_changes() {
-        let tracker = ListHintTracker::new();
-        assert!(tracker.needs_seed(1, px(1060.0)));
-        tracker.mark_seeded(1, px(1060.0));
-        assert!(!tracker.needs_seed(1, px(1060.0)));
-        // Resizing width triggers re-seeding
-        assert!(tracker.needs_seed(1, px(900.0)));
-        // Bumping layout generation triggers re-seeding
-        assert!(tracker.needs_seed(2, px(1060.0)));
-        // Explicit invalidation triggers re-seeding
-        tracker.invalidate();
-        assert!(tracker.needs_seed(1, px(1060.0)));
+    fn reset_and_remeasure_preserve_offscreen_height_hints() {
+        let list = ListState::new(0, gpui::ListAlignment::Top, px(480.));
+        list.reset_with_uniform_height(10_000, px(40.));
+        assert_eq!(list.max_offset_for_scrollbar().y, px(400_000.));
+        list.remeasure();
+        assert_eq!(list.max_offset_for_scrollbar().y, px(400_000.));
+        list.reset_with_uniform_height(10_000, px(60.));
+        assert_eq!(list.max_offset_for_scrollbar().y, px(600_000.));
     }
 }

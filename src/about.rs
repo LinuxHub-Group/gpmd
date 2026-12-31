@@ -136,6 +136,14 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             title: "SELECTION & OVERLAYS",
             rows: vec![
                 ShortcutRow {
+                    label: KeyAction::Find.label(),
+                    keys: action_keys(KeyAction::Find, None),
+                },
+                ShortcutRow {
+                    label: "Next / previous match in Find",
+                    keys: vec!["Enter".into(), "Shift+Enter".into()],
+                },
+                ShortcutRow {
                     label: "Copy selected text",
                     keys: vec![format!("{mod_key}+C")],
                 },
@@ -234,7 +242,7 @@ pub fn render_about_modal(
             div()
                 .text_size(px(12.5))
                 .text_color(hsla_from_rgb(chrome.text_muted))
-                .child("Lightweight, read-only, Zed-styled Markdown viewer."),
+                .child("Read-only Markdown viewer with folders, Find and live reload."),
         )
         .child(
             div()
@@ -680,14 +688,16 @@ mod tests {
             .iter()
             .flat_map(|g| g.rows.iter().map(|r| r.label))
             .collect();
-        assert_eq!(labels.len(), 17);
+        assert_eq!(labels.len(), 19);
         for expected in [
             "Open Markdown file",
             "Edit in external editor",
             "Reload current file",
+            "Find in document",
+            "Next / previous match in Find",
             "Open Settings",
             "Quit mdview",
-            "Toggle Outline sidebar",
+            "Toggle sidebar",
             "Toggle Light / Dark theme",
             "Toggle code line wrap",
             "Zoom in",
@@ -714,6 +724,7 @@ mod tests {
             .collect();
         assert!(linux_keys.iter().any(|k| k == "Ctrl+O"));
         assert!(linux_keys.iter().any(|k| k == "Ctrl+E"));
+        assert!(linux_keys.iter().any(|k| k == "Ctrl+F"));
         assert!(!linux_keys.iter().any(|k| k.contains("Cmd")));
 
         let mac_keys: Vec<String> = shortcut_groups(&kb, true)
@@ -723,6 +734,7 @@ mod tests {
             .collect();
         assert!(mac_keys.iter().any(|k| k == "Cmd+O"));
         assert!(mac_keys.iter().any(|k| k == "Cmd+E"));
+        assert!(mac_keys.iter().any(|k| k == "Cmd+F"));
         assert!(!mac_keys.iter().any(|k| k.contains("Ctrl")));
 
         kb.set(KeyAction::EditFile, "ctrl-shift-e", false).unwrap();

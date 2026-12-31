@@ -157,19 +157,19 @@ jobs:
           path: dist/*
 
   build-macos:
-    name: Build macOS (arm64 + x86_64)
+    name: Build macOS (arm64)
     if: github.event_name == 'push' || inputs.platform == 'all' || inputs.platform == 'macos'
-    runs-on: macos-15-intel
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-apple-darwin,aarch64-apple-darwin
+          targets: aarch64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: macos-x86_64
+          key: macos-aarch64
 
       - name: Extract version
         run: |
@@ -180,24 +180,14 @@ jobs:
           fi
           echo "APP_VERSION=${APP_VERSION}" >> "${GITHUB_ENV}"
 
-      - name: Build macOS x86_64
-        run: cargo build --release --target x86_64-apple-darwin
-
-      - name: Build macOS aarch64 (cross-compile)
+      - name: Build macOS aarch64
         run: cargo build --release --target aarch64-apple-darwin
 
       - name: Package macOS artifacts
         run: |
           set -euo pipefail
           mkdir -p dist
-          tar -czf "dist/mdview-macos-x86_64.tar.gz" -C "target/x86_64-apple-darwin/release" mdview -C "${GITHUB_WORKSPACE}" README.md LICENSE
           tar -czf "dist/mdview-macos-aarch64.tar.gz" -C "target/aarch64-apple-darwin/release" mdview -C "${GITHUB_WORKSPACE}" README.md LICENSE
-          bash packaging/macos/package.sh \
-            --binary "target/x86_64-apple-darwin/release/mdview" \
-            --arch x86_64 \
-            --version "${APP_VERSION}" \
-            --out-dir dist \
-            --format both
           bash packaging/macos/package.sh \
             --binary "target/aarch64-apple-darwin/release/mdview" \
             --arch aarch64 \
@@ -225,5 +215,6 @@ jobs:
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
           files: artifacts/*

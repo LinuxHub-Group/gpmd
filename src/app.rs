@@ -1,5 +1,5 @@
 //! Main GPUI application view (`MdViewApp`), actions, keybindings, async file loader,
-//! frameless Zed-style titlebar & categorized menus, outline sidebar, scrollbars,
+//! frameless Zed-style titlebar & categorized menus, Files / Outline sidebar, scrollbars,
 //! text selection, Settings modal integration, and welcome showcase document.
 
 use std::cell::RefCell;
@@ -17,7 +17,7 @@ use gpui::{
     Hsla, InspectorElementId, KeyBinding, KeyBindingContextPredicate, KeyDownEvent, LayoutId,
     Length, ListAlignment, ListOffset, ListState, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PathPromptOptions, Pixels, Point, ResizeEdge, SharedString, Size, Style, Task,
-    Tiling, UniformListScrollHandle, WeakEntity, Window, WindowControlArea,
+    Tiling, UniformListScrollHandle, WeakEntity, Window, WindowAppearance, WindowControlArea,
 };
 use mdview::config::{
     AppConfig, DEFAULT_FONT_SIZE, DEFAULT_SIDEBAR_WIDTH, MAX_FONT_SIZE, MIN_FONT_SIZE,
@@ -25,7 +25,7 @@ use mdview::config::{
 use mdview::editor::{open_in_external_editor, validate_editor_command};
 use mdview::keybindings::{keystroke_has_primary_modifier, KeyAction, Keybindings};
 use mdview::markdown::{self, plain_text, Block, Document};
-use mdview::theme::{Rgb, Theme, ThemeMode};
+use mdview::theme::{Rgb, Theme, ThemeMode, ThemePreference};
 
 use crate::about::{
     render_about_modal, render_shortcuts_modal, HelpModal, GITHUB_ISSUES_URL, GITHUB_REPO_URL,
@@ -37,18 +37,27 @@ use crate::render::{
     InlineRenderCache, RenderContext,
 };
 use crate::scrollbar::{
-    HintedList, ListHintTracker, ListScrollbar, ScrollbarPalette, VerticalScrollbar,
-    SCROLLBAR_TRACK_SIZE,
+    HintedList, ListScrollbar, ScrollbarPalette, VerticalScrollbar, SCROLLBAR_TRACK_SIZE,
 };
 use crate::selectable_text::{SelectionChangeHandler, TextSelection};
 use crate::settings::{
     render_settings_modal, EditorTestFeedback, SettingsCallbacks, SettingsKeyOutcome,
     SettingsKeyboardMode, SettingsState, SettingsTab,
 };
+use crate::watch::FileWatch;
+
+#[path = "folder.rs"]
+mod folder;
+use folder::{FolderBrowser, SidebarTab};
+
+#[path = "search.rs"]
+mod search;
+pub(crate) use search::SearchHighlights;
 
 actions!(
     mdview,
     [
+        Find,
         OpenFile,
         EditFile,
         ReloadFile,
@@ -73,6 +82,7 @@ actions!(
 
 fn boxed_action_for(action: KeyAction) -> Box<dyn Action> {
     match action {
+        KeyAction::Find => Box::new(Find),
         KeyAction::OpenFile => Box::new(OpenFile),
         KeyAction::EditFile => Box::new(EditFile),
         KeyAction::ReloadFile => Box::new(ReloadFile),
@@ -91,9 +101,8 @@ fn boxed_action_for(action: KeyAction) -> Box<dyn Action> {
 
 /// Clears and dynamically binds all keyboard shortcuts for `mdview` from `keybindings`.
 ///
-/// Scopes bindings to `"MdView"` (plus `"MdView || SettingsSearch"` for modifier-qualified
-/// Settings/Quit shortcuts) so typing inside the Settings custom editor field or live-recording
-/// shortcuts never triggers document or global actions.
+/// Keep plain navigation keys scoped to the viewer. Allow only selected modified
+/// shortcuts while typing in Find or filtering fonts, never during shortcut recording.
 pub fn bind_keys(cx: &mut App, keybindings: &Keybindings) {
     cx.clear_key_bindings();
 
@@ -102,22 +111,31 @@ pub fn bind_keys(cx: &mut App, keybindings: &Keybindings) {
         KeyBindingContextPredicate::parse("MdView").expect("valid MdView key context"),
     ));
     let mdview_or_search_ctx = Some(Rc::new(
-        KeyBindingContextPredicate::parse("MdView || SettingsSearch")
-            .expect("valid MdView || SettingsSearch key context"),
+        KeyBindingContextPredicate::parse("MdView || SettingsSearch || DocumentFind")
+            .expect("valid viewer and search key contexts"),
     ));
 
+    let find_ctx = Some(Rc::new(
+        KeyBindingContextPredicate::parse("MdView || DocumentFind")
+            .expect("valid document find context"),
+    ));
     let mut bindings = Vec::with_capacity(32);
-    let mut push = |keystroke: &str,
-                    action: Box<dyn Action>,
-                    ctx: Option<Rc<KeyBindingContextPredicate>>| {
-        if let Ok(binding) = KeyBinding::load(keystroke, action, ctx, false, None, cx) {
-            bindings.push(binding);
-        }
-    };
+    let mut push =
+        |keystroke: &str, action: Box<dyn Action>, ctx: Option<Rc<KeyBindingContextPredicate>>| {
+            if let Ok(binding) = KeyBinding::load(keystroke, action, ctx, false, None, cx) {
+                bindings.push(binding);
+            }
+        };
 
     for &action in KeyAction::ALL {
         let keystroke = keybindings.binding(action, is_macos);
-        let ctx = if matches!(action, KeyAction::Quit | KeyAction::ToggleSettings)
+        let ctx = if matches!(
+            action,
+            KeyAction::Find | KeyAction::OpenFile | KeyAction::ReloadFile
+        ) && keystroke_has_primary_modifier(keystroke)
+        {
+            find_ctx.clone()
+        } else if matches!(action, KeyAction::Quit | KeyAction::ToggleSettings)
             && keystroke_has_primary_modifier(keystroke)
         {
             mdview_or_search_ctx.clone()
@@ -182,7 +200,10 @@ Jump directly to [Keyboard Shortcuts](#keyboard-shortcuts), [Syntax Highlighting
 
 ## Highlights
 
-- **GitHub README aesthetic** in crisp Light and Dark modes, paired with a frameless Zed-style titlebar and categorized menus.
+- **Light, Dark or System**: select **System** under **Options → Settings → Appearance** to follow your desktop. Toggling the theme manually pins a fixed palette.
+- **Browse a folder tree**: use **File → Open Folder…**, drop a directory or run `mdview ./docs`. Expand folders in place with live auto-refresh, switch between **Files** and **Outline** via sidebar icons, and toggle **Show All Files** in **Options** or **Settings → General**.
+- **Find in document**: press `Ctrl+F` / `Cmd+F`, then `Enter` or `Shift+Enter` to move between highlighted matches. Press `Esc` to close Find.
+- **Live reload**: save the active file in your editor and the viewer refreshes at the same reading position. Use `Ctrl+R` / `Cmd+R` if your filesystem does not deliver events.
 - **Virtualized rendering** via GPUI `ListState` with visible Zed-style scrollbars so multi-megabyte documents scroll smoothly.
 - **External editor handoff**: open the active file in your preferred editor from the titlebar Edit button or `Ctrl+E` / `Cmd+E`.
 - **Real text selection & copy**: drag to select, double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
@@ -233,9 +254,11 @@ Inline styles support **bold**, *italic*, ~~strikethrough~~, `inline_code()`, an
 | Open Markdown file | `Ctrl+O` | `Cmd+O` |
 | Edit in external editor | `Ctrl+E` | `Cmd+E` |
 | Reload current file | `Ctrl+R` | `Cmd+R` |
+| Find in document | `Ctrl+F` | `Cmd+F` |
+| Next / previous match in Find | `Enter` / `Shift+Enter` | `Enter` / `Shift+Enter` |
 | Copy selected text | `Ctrl+C` | `Cmd+C` |
 | Toggle code line wrap | `Alt+Z` | `Alt+Z` |
-| Toggle Outline sidebar | `Ctrl+Shift+O` | `Cmd+Shift+O` |
+| Toggle sidebar | `Ctrl+Shift+O` | `Cmd+Shift+O` |
 | Toggle Light / Dark theme | `Ctrl+Shift+T` | `Cmd+Shift+T` |
 | Open Settings modal | `Ctrl+,` | `Cmd+,` |
 | Zoom In / Out / Reset | `Ctrl+=` / `Ctrl+-` / `Ctrl+0` | `Cmd+=` / `Cmd+-` / `Cmd+0` |
@@ -264,7 +287,6 @@ pub struct OutlineEntry {
     pub block_ix: usize,
     pub level: u8,
     pub title: String,
-    pub id: String,
 }
 
 /// Classification of a clicked Markdown link destination.
@@ -283,6 +305,7 @@ pub enum LinkTarget {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum TopMenu {
     File,
+    View,
     Options,
     Help,
 }
@@ -302,6 +325,7 @@ const STATUS_BAR_HEIGHT: f32 = 24.;
 const TITLEBAR_GAP: f32 = 4.;
 const SIDEBAR_TOGGLE_WIDTH: f32 = 28.;
 const FILE_MENU_WIDTH: f32 = 42.;
+const VIEW_MENU_WIDTH: f32 = 46.;
 const OPTIONS_MENU_WIDTH: f32 = 60.;
 const HELP_MENU_WIDTH: f32 = 44.;
 const WIN_CTRL_WIDTH: f32 = 46.;
@@ -595,9 +619,11 @@ fn next_content_width_preset(current: f32) -> f32 {
 const fn menu_anchor_x(menu: TopMenu, is_macos: bool) -> f32 {
     let left_pad = if is_macos { 72. } else { 10. };
     let file_x = left_pad + SIDEBAR_TOGGLE_WIDTH + TITLEBAR_GAP;
-    let options_x = file_x + FILE_MENU_WIDTH + TITLEBAR_GAP;
+    let view_x = file_x + FILE_MENU_WIDTH + TITLEBAR_GAP;
+    let options_x = view_x + VIEW_MENU_WIDTH + TITLEBAR_GAP;
     match menu {
         TopMenu::File => file_x,
+        TopMenu::View => view_x,
         TopMenu::Options => options_x,
         TopMenu::Help => options_x + OPTIONS_MENU_WIDTH + TITLEBAR_GAP,
     }
@@ -616,22 +642,29 @@ fn clamp_popup_position(
     (x.clamp(min_x, max_x), y.clamp(min_y, max_y))
 }
 
+fn appearance_mode(appearance: WindowAppearance) -> ThemeMode {
+    match appearance {
+        WindowAppearance::Light | WindowAppearance::VibrantLight => ThemeMode::Light,
+        WindowAppearance::Dark | WindowAppearance::VibrantDark => ThemeMode::Dark,
+    }
+}
+
 /// Root GPUI view for `mdview`.
 pub struct MdViewApp {
     config: AppConfig,
     theme: Theme,
+    system_mode: ThemeMode,
     document: Arc<Document>,
     current_path: Option<PathBuf>,
     outline: Arc<Vec<OutlineEntry>>,
     heading_anchors: HashMap<String, usize>,
     list_state: ListState,
-    list_hint_tracker: ListHintTracker,
-    layout_generation: u64,
     estimated_item_height: f32,
     outline_scroll: UniformListScrollHandle,
     highlight_cache: Rc<RefCell<HighlightCache>>,
     inline_cache: Rc<RefCell<InlineRenderCache>>,
     text_selection: TextSelection,
+    search: search::SearchState,
     code_scroll_handles: Rc<RefCell<CodeScrollHandleCache>>,
     code_wrap_overrides: Rc<RefCell<HashMap<usize, bool>>>,
     rich_render_cache: Rc<RefCell<RichRenderCache>>,
@@ -639,10 +672,14 @@ pub struct MdViewApp {
     image_path_cache: Rc<RefCell<ImagePathCache>>,
     settings: SettingsState,
     open_menu: Option<TopMenu>,
+    menu_opened_by_hover: Option<TopMenu>,
     context_menu: Option<Point<Pixels>>,
     show_font_popover: bool,
     active_help_modal: Option<HelpModal>,
-    show_outline: bool,
+    show_sidebar: bool,
+    sidebar_tab: SidebarTab,
+    folder: Option<FolderBrowser>,
+    unsupported_file: Option<PathBuf>,
     show_settings: bool,
     loading: bool,
     load_generation: u64,
@@ -654,6 +691,7 @@ pub struct MdViewApp {
     error_banner: Option<String>,
     focus_handle: FocusHandle,
     _load_task: Option<Task<()>>,
+    watch_task: Option<Task<()>>,
     _notice_task: Option<Task<()>>,
     _copy_feedback_task: Option<Task<()>>,
 }
@@ -666,13 +704,50 @@ struct LoadedDocument {
     lossy_utf8: bool,
 }
 
+impl LoadedDocument {
+    fn read(path: &Path, font_size: f32, max_width: f32) -> std::io::Result<Self> {
+        let bytes = std::fs::read(path)?;
+        let (raw, lossy_utf8) = match String::from_utf8(bytes) {
+            Ok(s) => (s, false),
+            Err(err) => (String::from_utf8_lossy(err.as_bytes()).into_owned(), true),
+        };
+        let doc = markdown::parse(&raw);
+        drop(raw);
+        let (outline, heading_anchors) = build_outline(&doc);
+        let estimated_item_height = doc.estimate_mean_block_height(font_size, max_width);
+        Ok(Self {
+            doc,
+            outline,
+            heading_anchors,
+            estimated_item_height,
+            lossy_utf8,
+        })
+    }
+}
+
 impl MdViewApp {
     /// Creates the root viewer entity, caching installed system fonts once and loading
     /// either `initial_path` (asynchronously) or the built-in showcase document.
     pub fn new(initial_path: Option<PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let config = AppConfig::load();
         bind_keys(cx, &config.keybindings);
-        let theme = Theme::for_mode(config.theme_mode);
+        let system_mode = appearance_mode(window.appearance());
+        let theme = Theme::for_mode(config.theme_mode.resolve(system_mode));
+        cx.observe_window_appearance(window, |this, window, cx| {
+            let mode = appearance_mode(window.appearance());
+            if this.system_mode == mode {
+                return;
+            }
+            this.system_mode = mode;
+            if this.config.theme_mode == ThemePreference::System {
+                this.theme = Theme::for_mode(mode);
+                cx.notify();
+            } else if this.show_settings && this.settings.active_tab() == SettingsTab::Appearance {
+                // Refresh just the System preview; never persist a window appearance change.
+                cx.notify();
+            }
+        })
+        .detach();
         let font_names = window.text_system().all_font_names();
         let mut settings = SettingsState::from_font_names(font_names);
         settings.sync_editor_command(&config.editor_command);
@@ -698,18 +773,18 @@ impl MdViewApp {
         let mut app = Self {
             config,
             theme,
+            system_mode,
             document: Arc::new(initial_doc),
             current_path: None,
             outline: Arc::new(outline),
             heading_anchors,
             list_state,
-            list_hint_tracker: ListHintTracker::new(),
-            layout_generation: 1,
             estimated_item_height,
             outline_scroll: UniformListScrollHandle::new(),
             highlight_cache: Rc::new(RefCell::new(HighlightCache::new())),
             inline_cache: Rc::new(RefCell::new(InlineRenderCache::new())),
             text_selection: TextSelection::new(),
+            search: search::SearchState::default(),
             code_scroll_handles: Rc::new(RefCell::new(CodeScrollHandleCache::new())),
             code_wrap_overrides: Rc::new(RefCell::new(HashMap::new())),
             rich_render_cache: Rc::new(RefCell::new(RichRenderCache::new())),
@@ -717,10 +792,14 @@ impl MdViewApp {
             image_path_cache: Rc::new(RefCell::new(ImagePathCache::new())),
             settings,
             open_menu: None,
+            menu_opened_by_hover: None,
             context_menu: None,
             show_font_popover: false,
             active_help_modal: None,
-            show_outline: false,
+            show_sidebar: false,
+            sidebar_tab: SidebarTab::Outline,
+            folder: None,
+            unsupported_file: None,
             show_settings: false,
             loading: false,
             load_generation: 0,
@@ -732,6 +811,7 @@ impl MdViewApp {
             error_banner: None,
             focus_handle,
             _load_task: None,
+            watch_task: None,
             _notice_task: None,
             _copy_feedback_task: None,
         };
@@ -748,7 +828,7 @@ impl MdViewApp {
     /// Returns `true` when this window is still displaying the built-in Welcome showcase
     /// (no file loaded and no load currently in progress).
     pub fn is_showing_welcome(&self) -> bool {
-        self.current_path.is_none() && !self.loading
+        self.current_path.is_none() && self.folder.is_none() && !self.loading
     }
 
     /// Opens, parses, and builds the heading outline of a Markdown file entirely on the
@@ -778,31 +858,31 @@ impl MdViewApp {
         let font_size = self.config.font_size;
         let max_width = self.config.content_max_width;
         let task = cx.spawn_in(window, async move |this, cx| {
+            enum OpenOutcome {
+                Folder,
+                Unsupported,
+                Markdown(Box<LoadedDocument>, notify::Result<FileWatch>),
+            }
+
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    let bytes = std::fs::read(&path_for_bg)?;
-                    let (raw, lossy_utf8) = match String::from_utf8(bytes) {
-                        Ok(s) => (s, false),
-                        Err(err) => (
-                            String::from_utf8_lossy(err.as_bytes()).into_owned(),
-                            true,
-                        ),
-                    };
-                    let doc = markdown::parse(&raw);
-                    // Free the raw source buffer immediately before building outline metadata
-                    // to keep peak RAM as low as possible on multi-megabyte documents.
-                    drop(raw);
-                    let (outline, heading_anchors) = build_outline(&doc);
-                    let estimated_item_height =
-                        doc.estimate_mean_block_height(font_size, max_width);
-                    Ok::<LoadedDocument, std::io::Error>(LoadedDocument {
-                        doc,
-                        outline,
-                        heading_anchors,
-                        estimated_item_height,
-                        lossy_utf8,
-                    })
+                    let metadata = std::fs::metadata(&path_for_bg)?;
+                    if metadata.is_dir() {
+                        return Ok(OpenOutcome::Folder);
+                    }
+                    if !metadata.is_file() {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "Not a regular file",
+                        ));
+                    }
+                    if !folder::is_markdown(&path_for_bg) {
+                        return Ok(OpenOutcome::Unsupported);
+                    }
+                    let watch = FileWatch::new(&path_for_bg);
+                    LoadedDocument::read(&path_for_bg, font_size, max_width)
+                        .map(|loaded| OpenOutcome::Markdown(Box::new(loaded), watch))
                 })
                 .await;
 
@@ -812,9 +892,32 @@ impl MdViewApp {
                 }
                 view.loading = false;
                 match result {
-                    Ok(loaded) => {
+                    Ok(OpenOutcome::Folder) => {
+                        if view.current_path.is_none() && view.document.blocks.is_empty() {
+                            view.open_welcome_guide(window, cx);
+                        }
+                        view.status_notice = None;
+                        view.open_folder(path, cx);
+                    }
+                    Ok(OpenOutcome::Unsupported) => {
+                        view.show_unsupported_file(path, window, cx);
+                    }
+                    Ok(OpenOutcome::Markdown(loaded, watch)) => {
                         let lossy = loaded.lossy_utf8;
-                        view.apply_loaded_document(loaded, Some(path), anchor.as_deref(), window, cx);
+                        view.apply_loaded_document(
+                            *loaded,
+                            Some(path.clone()),
+                            anchor.as_deref(),
+                            window,
+                            cx,
+                        );
+                        view.watch_task = match watch {
+                            Ok(watch) => Some(view.watch_file(path, watch, window, cx)),
+                            Err(err) => {
+                                view.error_banner = Some(format!("Live reload unavailable: {err}"));
+                                None
+                            }
+                        };
                         if lossy {
                             view.set_transient_notice(
                                 "Opened with non-UTF-8 characters replaced",
@@ -837,6 +940,126 @@ impl MdViewApp {
         self._load_task = Some(task);
     }
 
+    /// The task owns the native watch. Replacing it cancels both the subscription
+    /// and any pending reload; changes during parsing coalesce into one more read.
+    fn watch_file(
+        &self,
+        path: PathBuf,
+        watch: FileWatch,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<()> {
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                if let Err(err) = watch.changed(cx.background_executor()).await {
+                    let _ = this.update(cx, |view, cx| {
+                        view.error_banner = Some(format!(
+                            "Live reload stopped: {err}. Reload manually to retry."
+                        ));
+                        cx.notify();
+                    });
+                    break;
+                }
+                let Ok((font_size, max_width)) = this.read_with(cx, |view, _| {
+                    (view.config.font_size, view.config.content_max_width)
+                }) else {
+                    break;
+                };
+                let target = path.clone();
+                let mut result = cx
+                    .background_executor()
+                    .spawn(async move { LoadedDocument::read(&target, font_size, max_width) })
+                    .await;
+                // Editors on Windows (or atomic-save races) can briefly hold an exclusive lock
+                // or unlink the file mid-save; retry once before surfacing an error banner.
+                if result.is_err() {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(180))
+                        .await;
+                    let target = path.clone();
+                    result = cx
+                        .background_executor()
+                        .spawn(async move { LoadedDocument::read(&target, font_size, max_width) })
+                        .await;
+                }
+                let _ = this.update_in(cx, |view, window, cx| {
+                    // Never supersede a user-initiated navigation or dismiss its UI.
+                    if view.current_path.as_ref() != Some(&path) || view.loading {
+                        return;
+                    }
+                    match result {
+                        Ok(loaded) => {
+                            let lossy = loaded.lossy_utf8;
+                            view.apply_loaded_document(
+                                loaded,
+                                Some(path.clone()),
+                                None,
+                                window,
+                                cx,
+                            );
+                            if lossy {
+                                view.set_transient_notice(
+                                    "Reloaded with non-UTF-8 characters replaced",
+                                    cx,
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            // Keep the last good document and continue watching for recreation.
+                            view.error_banner =
+                                Some(format!("Could not reload {}: {err}", path.display()));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+        })
+    }
+
+    fn show_unsupported_file(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.watch_task = None;
+        self.text_selection.clear();
+        self.search = search::SearchState::default();
+        self.error_banner = None;
+        self.status_notice = None;
+        self.outline = Arc::new(Vec::new());
+        self.heading_anchors.clear();
+        self.current_path = Some(path.clone());
+        self.unsupported_file = Some(path);
+        self.update_window_title(window);
+        cx.notify();
+    }
+
+    fn open_unsupported_externally(&mut self, cx: &mut Context<Self>) {
+        let Some(path) = self.unsupported_file.clone() else {
+            return;
+        };
+        let label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("file")
+            .to_string();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { mdview::editor::open_with_system_app(&path) })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                match result {
+                    Ok(()) => view.set_transient_notice(format!("Opened {label} externally"), cx),
+                    Err(err) => view.error_banner = Some(err),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     fn apply_loaded_document(
         &mut self,
         loaded: LoadedDocument,
@@ -847,13 +1070,19 @@ impl MdViewApp {
     ) {
         let block_count = loaded.doc.blocks.len();
         let estimated_h = loaded.estimated_item_height;
+        let same_doc = path.is_some() && path == self.current_path && self.unsupported_file.is_none();
+        let previous_scroll = same_doc.then(|| self.list_state.logical_scroll_top());
 
         self.highlight_cache.borrow_mut().clear();
         self.inline_cache.borrow_mut().clear();
         self.text_selection.clear();
         self.code_scroll_handles.borrow_mut().clear();
         self.code_wrap_overrides.borrow_mut().clear();
-        self.rich_render_cache.borrow_mut().clear();
+        if same_doc {
+            self.rich_render_cache.borrow_mut().clear_pending();
+        } else {
+            self.rich_render_cache.borrow_mut().clear();
+        }
         self.rich_source_overrides.borrow_mut().clear();
         self.image_path_cache.borrow_mut().clear();
         self.outline_scroll
@@ -864,10 +1093,9 @@ impl MdViewApp {
         self.copied_code_group = None;
         self.copied_rich_block = None;
         self.error_banner = None;
+        self.unsupported_file = None;
         self.current_path = path;
         self.estimated_item_height = estimated_h;
-        self.layout_generation = self.layout_generation.wrapping_add(1);
-        self.list_hint_tracker.invalidate();
 
         let old_outline = std::mem::replace(&mut self.outline, Arc::new(loaded.outline));
         let old_anchors = std::mem::replace(&mut self.heading_anchors, loaded.heading_anchors);
@@ -885,8 +1113,10 @@ impl MdViewApp {
         self.list_state
             .reset_with_uniform_height(block_count, px(estimated_h));
 
-        if self.outline.is_empty() {
-            self.show_outline = false;
+        if same_doc && self.search.open {
+            self.run_search(false, cx);
+        } else {
+            self.search = search::SearchState::default();
         }
 
         if let Some(target_anchor) = anchor {
@@ -896,6 +1126,9 @@ impl MdViewApp {
                     offset_in_item: px(0.),
                 });
             }
+        } else if let Some(mut offset) = previous_scroll {
+            offset.item_ix = offset.item_ix.min(block_count.saturating_sub(1));
+            self.list_state.scroll_to(offset);
         } else {
             self.list_state.scroll_to(ListOffset {
                 item_ix: 0,
@@ -906,15 +1139,21 @@ impl MdViewApp {
         self.update_window_title(window);
     }
 
-    /// Recomputes estimated block heights and asks GPUI's `ListState` to remeasure items while
-    /// preserving the current reading position (called after zoom, column width, font, or wrap changes).
+    /// Only font size and column width affect the off-screen estimate. For other
+    /// rendering options remeasure without scanning the document text again.
     fn invalidate_document_layout(&mut self) {
         self.estimated_item_height = self
             .document
             .estimate_mean_block_height(self.config.font_size, self.config.content_max_width);
-        self.layout_generation = self.layout_generation.wrapping_add(1);
-        self.list_hint_tracker.invalidate();
-        self.list_state.remeasure();
+        let count = self.document.blocks.len();
+        if count == 0 {
+            return;
+        }
+        let mut scroll_top = self.list_state.logical_scroll_top();
+        scroll_top.item_ix = scroll_top.item_ix.min(count.saturating_sub(1));
+        self.list_state
+            .reset_with_uniform_height(count, px(self.estimated_item_height));
+        self.list_state.scroll_to(scroll_top);
     }
 
     fn update_window_title(&self, window: &mut Window) {
@@ -1087,6 +1326,7 @@ impl MdViewApp {
             overrides.insert(block_ix);
         }
         drop(overrides);
+        self.run_search(false, cx);
         self.list_state.remeasure_items(block_ix..(block_ix + 1));
         cx.notify();
     }
@@ -1113,7 +1353,7 @@ impl MdViewApp {
         font_size: f32,
         cx: &mut Context<Self>,
     ) {
-        let doc_gen = self.load_generation;
+        let document = Arc::downgrade(&self.document);
         let theme = self.theme;
         let kind = key.kind;
 
@@ -1126,7 +1366,7 @@ impl MdViewApp {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if view.load_generation != doc_gen {
+                if !document.ptr_eq(&Arc::downgrade(&view.document)) {
                     return;
                 }
                 match result.and_then(|raster| raster.into_render_image()) {
@@ -1160,7 +1400,8 @@ impl MdViewApp {
         }
         self.config.render_math = enabled;
         self.rich_source_overrides.borrow_mut().clear();
-        self.invalidate_document_layout();
+        self.run_search(false, cx);
+        self.list_state.remeasure();
         self.persist_config();
         self.set_transient_notice(
             if enabled {
@@ -1180,7 +1421,8 @@ impl MdViewApp {
         }
         self.config.render_mermaid = enabled;
         self.rich_source_overrides.borrow_mut().clear();
-        self.invalidate_document_layout();
+        self.run_search(false, cx);
+        self.list_state.remeasure();
         self.persist_config();
         self.set_transient_notice(
             if enabled {
@@ -1191,6 +1433,31 @@ impl MdViewApp {
             cx,
         );
         cx.notify();
+    }
+
+    /// Shows or hides non-Markdown and hidden (dot-prefixed) entries in the Files sidebar.
+    pub fn set_show_all_files(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.config.show_all_files == enabled {
+            return;
+        }
+        self.config.show_all_files = enabled;
+        self.refresh_folder_filter();
+        self.persist_config();
+        self.set_transient_notice(
+            if enabled {
+                "Showing all files in sidebar"
+            } else {
+                "Showing Markdown files only"
+            },
+            cx,
+        );
+        cx.notify();
+    }
+
+    /// Toggles `show_all_files` from the Options menu.
+    pub fn toggle_show_all_files(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_menus();
+        self.set_show_all_files(!self.config.show_all_files, cx);
     }
 
     /// Toggles soft-wrap for a single code block (all chunks sharing `group_id`) without mutating
@@ -1240,7 +1507,7 @@ impl MdViewApp {
         }
         self.config.code_wrap = wrap;
         self.code_wrap_overrides.borrow_mut().clear();
-        self.invalidate_document_layout();
+        self.list_state.remeasure();
         self.set_transient_notice(
             if wrap {
                 "Code line wrapping enabled"
@@ -1261,15 +1528,15 @@ impl MdViewApp {
 
     pub fn toggle_theme(&mut self, cx: &mut Context<Self>) {
         self.dismiss_menus();
-        self.set_theme_mode(self.config.theme_mode.toggle(), cx);
+        self.set_theme_mode(ThemePreference::Fixed(self.theme.mode.toggle()), cx);
     }
 
-    pub fn set_theme_mode(&mut self, mode: ThemeMode, cx: &mut Context<Self>) {
-        if self.config.theme_mode == mode {
+    fn set_theme_mode(&mut self, preference: ThemePreference, cx: &mut Context<Self>) {
+        if self.config.theme_mode == preference {
             return;
         }
-        self.config.theme_mode = mode;
-        self.theme = Theme::for_mode(mode);
+        self.config.theme_mode = preference;
+        self.theme = Theme::for_mode(preference.resolve(self.system_mode));
         self.persist_config();
         cx.notify();
     }
@@ -1299,7 +1566,7 @@ impl MdViewApp {
             return;
         }
         self.config.body_font = font;
-        self.invalidate_document_layout();
+        self.list_state.remeasure();
         self.persist_config();
         cx.notify();
     }
@@ -1309,7 +1576,7 @@ impl MdViewApp {
             return;
         }
         self.config.mono_font = font;
-        self.invalidate_document_layout();
+        self.list_state.remeasure();
         self.persist_config();
         cx.notify();
     }
@@ -1349,12 +1616,14 @@ impl MdViewApp {
 
     fn dismiss_menus(&mut self) {
         self.open_menu = None;
+        self.menu_opened_by_hover = None;
         self.context_menu = None;
         self.show_font_popover = false;
     }
 
     fn dismiss_dropdowns_only(&mut self) {
         self.open_menu = None;
+        self.menu_opened_by_hover = None;
         self.context_menu = None;
     }
 
@@ -1378,13 +1647,31 @@ impl MdViewApp {
         self.context_menu = None;
         self.show_font_popover = false;
         if self.open_menu == Some(menu) {
+            // If hovering across the titlebar just switched to this menu, keep it open on the
+            // click that naturally follows instead of toggling it right back off.
+            if self.menu_opened_by_hover.take() == Some(menu) {
+                return;
+            }
             self.open_menu = None;
         } else {
+            self.menu_opened_by_hover = None;
             self.active_help_modal = None;
             self.close_settings_quiet();
             self.open_menu = Some(menu);
         }
         cx.notify();
+    }
+
+    fn hover_top_menu(&mut self, menu: TopMenu, hovered: bool, cx: &mut Context<Self>) {
+        if hovered {
+            if self.open_menu.is_some() && self.open_menu != Some(menu) {
+                self.open_menu = Some(menu);
+                self.menu_opened_by_hover = Some(menu);
+                cx.notify();
+            }
+        } else if self.menu_opened_by_hover == Some(menu) {
+            self.menu_opened_by_hover = None;
+        }
     }
 
     /// Launches the currently open file in the configured (or Auto) external text editor.
@@ -1505,7 +1792,7 @@ impl MdViewApp {
         cx.notify();
     }
 
-    /// Resets the outline sidebar width back to `DEFAULT_SIDEBAR_WIDTH` and persists once.
+    /// Resets the sidebar width back to `DEFAULT_SIDEBAR_WIDTH` and persists once.
     fn reset_sidebar_width(&mut self, cx: &mut Context<Self>) {
         if (self.config.sidebar_width - DEFAULT_SIDEBAR_WIDTH).abs() > 0.25 {
             self.config.set_sidebar_width(DEFAULT_SIDEBAR_WIDTH);
@@ -1547,6 +1834,7 @@ impl MdViewApp {
         self.load_generation = self.load_generation.wrapping_add(1);
         self.loading = false;
         self._load_task = None;
+        self.watch_task = None;
         self.dismiss_menus();
         self.active_help_modal = None;
         self.close_settings_quiet();
@@ -1586,6 +1874,7 @@ impl MdViewApp {
 
     fn open_context_menu(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
         self.open_menu = None;
+        self.menu_opened_by_hover = None;
         self.show_font_popover = false;
         self.active_help_modal = None;
         self.close_settings_quiet();
@@ -1615,10 +1904,7 @@ impl MdViewApp {
 
     pub fn toggle_outline(&mut self, cx: &mut Context<Self>) {
         self.dismiss_menus();
-        if self.outline.is_empty() {
-            return;
-        }
-        self.show_outline = !self.show_outline;
+        self.show_sidebar = !self.show_sidebar;
         cx.notify();
     }
 
@@ -1626,10 +1912,12 @@ impl MdViewApp {
     /// 1. Settings text input / shortcut recording (handled earlier via `on_key_down`)
     /// 2. Context menu, top-bar menu dropdown, status-bar font popover, or Help modal
     /// 3. Settings modal
-    /// 4. Active text selection
-    /// 5. Error banner
+    /// 4. Document search
+    /// 5. Active text selection
+    /// 6. Error banner
     pub fn close_drawers(&mut self, cx: &mut Context<Self>) {
         let closed_font_popover = std::mem::take(&mut self.show_font_popover);
+        self.menu_opened_by_hover = None;
         if self.context_menu.take().is_some()
             || self.open_menu.take().is_some()
             || closed_font_popover
@@ -1638,6 +1926,8 @@ impl MdViewApp {
             cx.notify();
         } else if self.show_settings {
             self.close_settings(cx);
+        } else if self.search.open {
+            self.close_search(cx);
         } else if self.text_selection.clear() || self.error_banner.take().is_some() {
             cx.notify();
         }
@@ -1698,6 +1988,7 @@ impl MdViewApp {
         let e_code_wrap = entity.clone();
         let e_render_math = entity.clone();
         let e_render_mermaid = entity.clone();
+        let e_show_all_files = entity.clone();
         let e_picker = entity.clone();
         let e_mono_all = entity.clone();
         let e_clear_search = entity.clone();
@@ -1759,6 +2050,10 @@ impl MdViewApp {
             on_toggle_render_mermaid: Rc::new(move |enabled, _window, cx| {
                 let _ = e_render_mermaid
                     .update(cx, |view, cx| view.set_render_mermaid(enabled, cx));
+            }),
+            on_toggle_show_all_files: Rc::new(move |enabled, _window, cx| {
+                let _ = e_show_all_files
+                    .update(cx, |view, cx| view.set_show_all_files(enabled, cx));
             }),
             on_open_font_picker: Rc::new(move |target, _window, cx| {
                 let _ = e_picker.update(cx, |view, cx| {
@@ -1828,12 +2123,11 @@ impl MdViewApp {
         };
 
         let file_active = self.open_menu == Some(TopMenu::File);
+        let view_active = self.open_menu == Some(TopMenu::View);
         let options_active = self.open_menu == Some(TopMenu::Options);
         let help_active = self.open_menu == Some(TopMenu::Help);
-        let has_outline = !self.outline.is_empty();
-        let outline_active = self.show_outline && has_outline;
         let has_file = self.current_path.is_some();
-        let sidebar_icon = if outline_active {
+        let sidebar_icon = if self.show_sidebar {
             Icon::PanelLeftOpen
         } else {
             Icon::PanelLeft
@@ -1844,22 +2138,17 @@ impl MdViewApp {
             Icon::WindowMaximize
         };
 
-        let sidebar_fg = if !has_outline {
-            hsla_from_rgb(chrome.text_muted).opacity(0.45)
-        } else if outline_active {
+        let sidebar_fg = if self.show_sidebar {
             hsla_from_rgb(chrome.text)
         } else {
             hsla_from_rgb(chrome.text_muted)
         };
-        let mut sidebar_icon_el = icon_svg(sidebar_icon, 16., sidebar_fg);
-        if has_outline {
-            sidebar_icon_el =
-                sidebar_icon_el.group_hover("titlebar-sidebar-toggle", move |s| {
-                    s.text_color(hsla_from_rgb(chrome.text))
-                });
-        }
+        let sidebar_icon_el = icon_svg(sidebar_icon, 16., sidebar_fg)
+            .group_hover("titlebar-sidebar-toggle", move |s| {
+                s.text_color(hsla_from_rgb(chrome.text))
+            });
 
-        let mut sidebar_btn = div()
+        let sidebar_btn = div()
             .id("titlebar-sidebar-toggle")
             .group("titlebar-sidebar-toggle")
             .w(px(SIDEBAR_TOGGLE_WIDTH))
@@ -1869,21 +2158,19 @@ impl MdViewApp {
             .flex()
             .items_center()
             .justify_center()
-            .bg(hsla_from_rgb(if outline_active {
+            .bg(hsla_from_rgb(if self.show_sidebar {
                 chrome.active_bg
             } else {
                 chrome.titlebar_bg
             }))
-            .child(sidebar_icon_el);
-
-        if has_outline {
-            sidebar_btn = sidebar_btn
-                .cursor_pointer()
-                .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.toggle_outline(cx);
-                }));
-        }
+            .child(sidebar_icon_el)
+            .cursor_pointer()
+            .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.dismiss_menus();
+                this.show_sidebar = !this.show_sidebar;
+                cx.notify();
+            }));
 
         let file_btn = menu_bar_button(
             "menu-btn-file",
@@ -1896,10 +2183,21 @@ impl MdViewApp {
             }),
         )
         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-            if *hovered && this.open_menu.is_some() && this.open_menu != Some(TopMenu::File) {
-                this.open_menu = Some(TopMenu::File);
-                cx.notify();
-            }
+            this.hover_top_menu(TopMenu::File, *hovered, cx);
+        }));
+
+        let view_btn = menu_bar_button(
+            "menu-btn-view",
+            "View",
+            Some(VIEW_MENU_WIDTH),
+            view_active,
+            self.theme,
+            cx.listener(|this, _, _, cx| {
+                this.toggle_top_menu(TopMenu::View, cx);
+            }),
+        )
+        .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+            this.hover_top_menu(TopMenu::View, *hovered, cx);
         }));
 
         let options_btn = menu_bar_button(
@@ -1913,10 +2211,7 @@ impl MdViewApp {
             }),
         )
         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-            if *hovered && this.open_menu.is_some() && this.open_menu != Some(TopMenu::Options) {
-                this.open_menu = Some(TopMenu::Options);
-                cx.notify();
-            }
+            this.hover_top_menu(TopMenu::Options, *hovered, cx);
         }));
 
         let help_btn = menu_bar_button(
@@ -1930,10 +2225,7 @@ impl MdViewApp {
             }),
         )
         .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
-            if *hovered && this.open_menu.is_some() && this.open_menu != Some(TopMenu::Help) {
-                this.open_menu = Some(TopMenu::Help);
-                cx.notify();
-            }
+            this.hover_top_menu(TopMenu::Help, *hovered, cx);
         }));
 
         let left_controls = div()
@@ -1945,6 +2237,7 @@ impl MdViewApp {
             .gap(px(TITLEBAR_GAP))
             .child(sidebar_btn)
             .child(file_btn)
+            .child(view_btn)
             .child(options_btn)
             .child(help_btn);
 
@@ -1963,6 +2256,7 @@ impl MdViewApp {
                 MouseButton::Left,
                 cx.listener(|this, ev: &MouseDownEvent, window, cx| {
                     let closed_popover = std::mem::take(&mut this.show_font_popover);
+                    this.menu_opened_by_hover = None;
                     if this.open_menu.take().is_some()
                         || this.context_menu.take().is_some()
                         || closed_popover
@@ -2169,6 +2463,18 @@ impl MdViewApp {
                         }),
                     ))
                     .child(menu_item(
+                        "menu-file-open-folder",
+                        "Open Folder…",
+                        None,
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.prompt_open_folder(cx);
+                        }),
+                    ))
+                    .child(menu_separator(self.theme))
+                    .child(menu_item(
                         "menu-file-edit",
                         "Edit in External Editor",
                         Some(kb.display(KeyAction::EditFile)),
@@ -2184,7 +2490,7 @@ impl MdViewApp {
                         "Reload",
                         Some(kb.display(KeyAction::ReloadFile)),
                         false,
-                        has_file,
+                        has_file && self.unsupported_file.is_none(),
                         self.theme,
                         cx.listener(|this, _, window, cx| {
                             this.reload_current_file(window, cx);
@@ -2204,26 +2510,32 @@ impl MdViewApp {
                         }),
                     ));
             }
-            TopMenu::Options => {
-                let has_outline = !self.outline.is_empty();
-                let theme_switch_label = match self.config.theme_mode {
-                    ThemeMode::Dark => "Switch to Light Theme",
-                    ThemeMode::Light => "Switch to Dark Theme",
-                };
+            TopMenu::View => {
+                let is_md = self.unsupported_file.is_none();
                 panel = panel
                     .child(menu_item(
-                        "menu-options-outline",
-                        "Outline Sidebar",
+                        "menu-view-find",
+                        "Find in Document…",
+                        Some(kb.display(KeyAction::Find)),
+                        false,
+                        is_md,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| this.open_search(cx)),
+                    ))
+                    .child(menu_separator(self.theme))
+                    .child(menu_item(
+                        "menu-view-sidebar",
+                        "Sidebar",
                         Some(kb.display(KeyAction::ToggleOutline)),
-                        self.show_outline && has_outline,
-                        has_outline,
+                        self.show_sidebar,
+                        true,
                         self.theme,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_outline(cx);
                         }),
                     ))
                     .child(menu_item(
-                        "menu-options-code-wrap",
+                        "menu-view-code-wrap",
                         "Wrap Code Lines",
                         Some(kb.display(KeyAction::ToggleCodeWrap)),
                         self.config.code_wrap,
@@ -2235,19 +2547,7 @@ impl MdViewApp {
                     ))
                     .child(menu_separator(self.theme))
                     .child(menu_item(
-                        "menu-options-theme",
-                        theme_switch_label,
-                        Some(kb.display(KeyAction::ToggleTheme)),
-                        false,
-                        true,
-                        self.theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.toggle_theme(cx);
-                        }),
-                    ))
-                    .child(menu_separator(self.theme))
-                    .child(menu_item(
-                        "menu-options-zoom-in",
+                        "menu-view-zoom-in",
                         "Zoom In",
                         Some(kb.display(KeyAction::ZoomIn)),
                         false,
@@ -2258,7 +2558,7 @@ impl MdViewApp {
                         }),
                     ))
                     .child(menu_item(
-                        "menu-options-zoom-out",
+                        "menu-view-zoom-out",
                         "Zoom Out",
                         Some(kb.display(KeyAction::ZoomOut)),
                         false,
@@ -2269,7 +2569,7 @@ impl MdViewApp {
                         }),
                     ))
                     .child(menu_item(
-                        "menu-options-reset-zoom",
+                        "menu-view-reset-zoom",
                         "Reset Zoom",
                         Some(kb.display(KeyAction::ResetZoom)),
                         false,
@@ -2280,14 +2580,43 @@ impl MdViewApp {
                         }),
                     ))
                     .child(menu_item(
-                        "menu-options-top",
+                        "menu-view-top",
                         "Scroll to Top",
                         Some(kb.display(KeyAction::ScrollToTop)),
+                        false,
+                        is_md,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.scroll_to_top(cx);
+                        }),
+                    ));
+            }
+            TopMenu::Options => {
+                let theme_switch_label = match self.theme.mode {
+                    ThemeMode::Dark => "Switch to Light Theme",
+                    ThemeMode::Light => "Switch to Dark Theme",
+                };
+                panel = panel
+                    .child(menu_item(
+                        "menu-options-theme",
+                        theme_switch_label,
+                        Some(kb.display(KeyAction::ToggleTheme)),
                         false,
                         true,
                         self.theme,
                         cx.listener(|this, _, _, cx| {
-                            this.scroll_to_top(cx);
+                            this.toggle_theme(cx);
+                        }),
+                    ))
+                    .child(menu_item(
+                        "menu-options-show-all-files",
+                        "Show All Files in Sidebar",
+                        None,
+                        self.config.show_all_files,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.toggle_show_all_files(cx);
                         }),
                     ))
                     .child(menu_separator(self.theme))
@@ -2387,6 +2716,7 @@ impl MdViewApp {
                         MouseButton::Left,
                         cx.listener(|this, _, _, cx| {
                             this.open_menu = None;
+                            this.menu_opened_by_hover = None;
                             cx.notify();
                         }),
                     )
@@ -2394,6 +2724,7 @@ impl MdViewApp {
                         MouseButton::Right,
                         cx.listener(|this, _, _, cx| {
                             this.open_menu = None;
+                            this.menu_opened_by_hover = None;
                             cx.notify();
                         }),
                     ),
@@ -2430,8 +2761,7 @@ impl MdViewApp {
 
         let has_selection = self.text_selection.has_selection();
         let has_file = self.current_path.is_some();
-        let has_outline = !self.outline.is_empty();
-        let theme_switch_label = match self.config.theme_mode {
+        let theme_switch_label = match self.theme.mode {
             ThemeMode::Dark => "Switch to Light Theme",
             ThemeMode::Light => "Switch to Dark Theme",
         };
@@ -2506,11 +2836,11 @@ impl MdViewApp {
             ))
             .child(menu_separator(self.theme))
             .child(menu_item(
-                "ctx-outline",
-                "Outline Sidebar",
+                "ctx-sidebar",
+                "Sidebar",
                 Some(kb.display(KeyAction::ToggleOutline)),
-                self.show_outline && has_outline,
-                has_outline,
+                self.show_sidebar,
+                true,
                 self.theme,
                 cx.listener(|this, _, _, cx| {
                     this.toggle_outline(cx);
@@ -2617,95 +2947,100 @@ impl MdViewApp {
         if max_offset <= 1.0 {
             return None;
         }
-        let scroll_pos = (-f32::from(self.list_state.scroll_px_offset_for_scrollbar().y))
-            .clamp(0.0, max_offset);
-        let pct = ((scroll_pos / max_offset) * 100.0).round().clamp(0.0, 100.0) as u8;
+        let scroll_pos =
+            (-f32::from(self.list_state.scroll_px_offset_for_scrollbar().y)).clamp(0.0, max_offset);
+        let pct = ((scroll_pos / max_offset) * 100.0)
+            .round()
+            .clamp(0.0, 100.0) as u8;
         Some(pct)
     }
 
-    fn render_outline_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_outline_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
         let count = self.outline.len();
         let outline = Arc::clone(&self.outline);
         let active_ix = self.active_outline_index();
         let app_weak = cx.entity().downgrade();
 
-        let outline_list = uniform_list(
-            "doc-outline-list",
-            count,
-            move |range, _window, _cx| {
-                let mut items = Vec::with_capacity(range.len());
-                for ix in range {
-                    let Some(entry) = outline.get(ix) else {
-                        continue;
-                    };
-                    let indent = f32::from(entry.level.saturating_sub(1)) * 12.;
-                    let block_ix = entry.block_ix;
-                    let is_top = entry.level <= 2;
-                    let is_active = active_ix == Some(ix);
-                    let app_for_click = app_weak.clone();
+        uniform_list("doc-outline-list", count, move |range, _window, _cx| {
+            let mut items = Vec::with_capacity(range.len());
+            for ix in range {
+                let Some(entry) = outline.get(ix) else {
+                    continue;
+                };
+                let indent = f32::from(entry.level.saturating_sub(1)) * 12.;
+                let block_ix = entry.block_ix;
+                let is_top = entry.level <= 2;
+                let is_active = active_ix == Some(ix);
+                let app_for_click = app_weak.clone();
 
-                    items.push(
-                        div()
-                            .id(SharedString::from(format!("outline-item-{ix}")))
-                            .w_full()
-                            .h(px(28.))
-                            .pl(px(10. + indent))
-                            .pr(px(8.))
-                            .rounded(px(4.))
-                            .flex()
-                            .items_center()
-                            .cursor_pointer()
-                            .bg(hsla_from_rgb(if is_active {
-                                chrome.active_bg
-                            } else {
-                                chrome.panel_bg
-                            }))
-                            .hover(move |s| {
-                                s.bg(hsla_from_rgb(chrome.hover_bg))
-                                    .text_color(hsla_from_rgb(chrome.text))
-                            })
-                            .on_click(move |_, _, cx| {
-                                let _ = app_for_click.update(cx, |view, cx| {
-                                    view.jump_to_block(block_ix, cx);
-                                });
-                            })
-                            .child(
-                                div()
-                                    .w_full()
-                                    .overflow_hidden()
-                                    .whitespace_nowrap()
-                                    .text_ellipsis()
-                                    .text_size(px(if is_top { 13. } else { 12.5 }))
-                                    .font_weight(if entry.level == 1 || is_active {
-                                        FontWeight::SEMIBOLD
-                                    } else {
-                                        FontWeight::NORMAL
-                                    })
-                                    .text_color(hsla_from_rgb(if is_active {
-                                        chrome.accent
-                                    } else if is_top {
-                                        chrome.text
-                                    } else {
-                                        chrome.text_muted
-                                    }))
-                                    .child(entry.title.clone()),
-                            ),
-                    );
-                }
-                items
-            },
-        )
+                items.push(
+                    div()
+                        .id(SharedString::from(format!("outline-item-{ix}")))
+                        .w_full()
+                        .h(px(28.))
+                        .pl(px(10. + indent))
+                        .pr(px(8.))
+                        .rounded(px(4.))
+                        .flex()
+                        .items_center()
+                        .cursor_pointer()
+                        .bg(hsla_from_rgb(if is_active {
+                            chrome.active_bg
+                        } else {
+                            chrome.panel_bg
+                        }))
+                        .hover(move |s| {
+                            s.bg(hsla_from_rgb(chrome.hover_bg))
+                                .text_color(hsla_from_rgb(chrome.text))
+                        })
+                        .on_click(move |_, _, cx| {
+                            let _ = app_for_click.update(cx, |view, cx| {
+                                view.jump_to_block(block_ix, cx);
+                            });
+                        })
+                        .child(
+                            div()
+                                .w_full()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_ellipsis()
+                                .text_size(px(if is_top { 13. } else { 12.5 }))
+                                .font_weight(if entry.level == 1 || is_active {
+                                    FontWeight::SEMIBOLD
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(hsla_from_rgb(if is_active {
+                                    chrome.accent
+                                } else if is_top {
+                                    chrome.text
+                                } else {
+                                    chrome.text_muted
+                                }))
+                                .child(entry.title.clone()),
+                        ),
+                );
+            }
+            items
+        })
         .size_full()
         .p(px(6.))
         .pr(px(SCROLLBAR_TRACK_SIZE + 4.))
-        .track_scroll(&self.outline_scroll);
+        .track_scroll(&self.outline_scroll)
+        .into_any_element()
+    }
 
-        let base_outline_scroll = self.outline_scroll.0.borrow().base_handle.clone();
-
+    fn render_sidebar(&self, cx: &mut Context<Self>) -> AnyElement {
+        let chrome = self.theme.chrome;
+        let tab = self.active_sidebar_tab();
+        let (list, scroll) = match tab {
+            SidebarTab::Outline => (self.render_outline_list(cx), Some(&self.outline_scroll)),
+            SidebarTab::Files => self.render_folder_list(cx),
+        };
         let sidebar_width = AppConfig::clamp_sidebar_width(self.config.sidebar_width);
         let resize_handle = SidebarResizeHandle::new(
-            "outline-sidebar-resize-handle",
+            "sidebar-resize-handle",
             cx.entity().downgrade(),
             sidebar_width,
             hsla_from_rgb(chrome.border),
@@ -2729,47 +3064,18 @@ impl MdViewApp {
                             .w_full()
                             .h(px(34.))
                             .flex_shrink_0()
-                            .px(px(12.))
+                            .px(px(8.))
                             .flex()
                             .items_center()
-                            .justify_between()
                             .border_b_1()
                             .border_color(hsla_from_rgb(chrome.border_subtle))
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(hsla_from_rgb(chrome.text_muted))
-                                    .child(format!("Outline ({count})")),
-                            )
-                            .child(
-                                div()
-                                    .id("outline-close-btn")
-                                    .group("outline-close-btn")
-                                    .w(px(22.))
-                                    .h(px(22.))
-                                    .rounded(px(4.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.show_outline = false;
-                                        cx.notify();
-                                    }))
-                                    .child(
-                                        icon_svg(
-                                            Icon::WindowClose,
-                                            10.,
-                                            hsla_from_rgb(chrome.text_muted),
-                                        )
-                                        .group_hover("outline-close-btn", move |s| {
-                                            s.text_color(hsla_from_rgb(chrome.text))
-                                        }),
-                                    ),
-                            ),
+                            .child(self.render_sidebar_tabs(cx)),
                     )
+                    .when(tab == SidebarTab::Files, |el| {
+                        el.when_some(self.folder.as_ref(), |el, folder| {
+                            el.child(self.render_folder_toolbar(folder, cx))
+                        })
+                    })
                     .child(
                         div()
                             .relative()
@@ -2777,20 +3083,22 @@ impl MdViewApp {
                             .min_h_0()
                             .w_full()
                             .overflow_hidden()
-                            .child(outline_list)
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .right_0()
-                                    .bottom_0()
-                                    .w(px(SCROLLBAR_TRACK_SIZE))
-                                    .child(VerticalScrollbar::new(
-                                        "outline-vertical-scrollbar",
-                                        base_outline_scroll,
-                                        ScrollbarPalette::from_chrome(&chrome),
-                                    )),
-                            ),
+                            .child(list)
+                            .when_some(scroll, |el, scroll| {
+                                el.child(
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .right_0()
+                                        .bottom_0()
+                                        .w(px(SCROLLBAR_TRACK_SIZE))
+                                        .child(VerticalScrollbar::new(
+                                            "sidebar-vertical-scrollbar",
+                                            scroll.0.borrow().base_handle.clone(),
+                                            ScrollbarPalette::from_chrome(&chrome),
+                                        )),
+                                )
+                            }),
                     ),
             )
             .child(resize_handle)
@@ -2800,16 +3108,31 @@ impl MdViewApp {
     fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
         let inner_radii = inner_corner_radii(client_corner_radii(window.window_decorations()));
-        let stats = &self.document.stats;
-        let size_label = format_byte_size(stats.byte_len);
-        let stats_text = format!(
-            "{} · {} lines · {} words · {} blocks",
-            size_label, stats.line_count, stats.word_count, stats.block_count
-        );
-        let progress_text = self.scroll_progress_percent().map(|pct| format!("{pct}%"));
+        let (stats_text, progress_text) = if let Some(path) = &self.unsupported_file {
+            let ext_hint = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!("Unsupported file (.{e})"))
+                .unwrap_or_else(|| "Unsupported file".to_string());
+            (ext_hint, None)
+        } else {
+            let stats = &self.document.stats;
+            let size_label = format_byte_size(stats.byte_len);
+            (
+                format!(
+                    "{} · {} lines · {} words · {} blocks",
+                    size_label, stats.line_count, stats.word_count, stats.block_count
+                ),
+                self.scroll_progress_percent().map(|pct| format!("{pct}%")),
+            )
+        };
         let theme_name = match self.config.theme_mode {
-            ThemeMode::Dark => "GitHub Dark",
-            ThemeMode::Light => "GitHub Light",
+            ThemePreference::Fixed(ThemeMode::Dark) => "GitHub Dark",
+            ThemePreference::Fixed(ThemeMode::Light) => "GitHub Light",
+            ThemePreference::System => match self.theme.mode {
+                ThemeMode::Dark => "System Dark",
+                ThemeMode::Light => "System Light",
+            },
         };
         let wrap_label = if self.config.code_wrap {
             "Wrap"
@@ -3101,6 +3424,7 @@ impl MdViewApp {
             highlight_cache: Rc::clone(&self.highlight_cache),
             inline_cache: Rc::clone(&self.inline_cache),
             text_selection: self.text_selection.clone(),
+            search: self.search.highlights(self.theme.mode, app_weak.clone()),
             on_selection_change,
             code_scroll_handles: Rc::clone(&self.code_scroll_handles),
             code_wrap_overrides: Rc::clone(&self.code_wrap_overrides),
@@ -3110,7 +3434,102 @@ impl MdViewApp {
             app: app_weak,
         };
 
-        let viewport: AnyElement = if doc.blocks.is_empty() && !self.loading {
+        let viewport: AnyElement = if let Some(path) = self.unsupported_file.as_ref() {
+            let file_name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string_lossy().into_owned());
+            let ext_badge = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| format!(".{}", e.to_ascii_lowercase()));
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .px(px(24.))
+                .child(
+                    div()
+                        .max_w(px(380.))
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(12.))
+                        .child(
+                            div()
+                                .w(px(56.))
+                                .h(px(56.))
+                                .rounded(px(12.))
+                                .bg(hsla_from_rgb(chrome.panel_bg))
+                                .border_1()
+                                .border_color(hsla_from_rgb(chrome.border_subtle))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .child(icon_svg(Icon::File, 26., hsla_from_rgb(chrome.text_muted))),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(4.))
+                                .child(
+                                    div()
+                                        .max_w_full()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(16.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(hsla_from_rgb(chrome.text))
+                                        .child(file_name),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(hsla_from_rgb(chrome.text_muted))
+                                        .child(match ext_badge {
+                                            Some(ext) => format!(
+                                                "{ext} files aren't supported — mdview only renders Markdown."
+                                            ),
+                                            None => "This file type isn't supported — mdview only renders Markdown.".to_string(),
+                                        }),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("open-unsupported-externally")
+                                .mt(px(4.))
+                                .px(px(14.))
+                                .py(px(7.))
+                                .rounded(px(6.))
+                                .flex()
+                                .items_center()
+                                .gap(px(7.))
+                                .bg(hsla_from_rgb(chrome.accent))
+                                .text_color(hsla_from_rgb(Rgb::new(0xFFFFFF)))
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .hover(|s| s.opacity(0.9))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.open_unsupported_externally(cx);
+                                }))
+                                .child(icon_svg(
+                                    Icon::ExternalLink,
+                                    14.,
+                                    hsla_from_rgb(Rgb::new(0xFFFFFF)),
+                                ))
+                                .child("Open with Default App"),
+                        ),
+                )
+                .into_any_element()
+        } else if doc.blocks.is_empty() && !self.loading {
             div()
                 .size_full()
                 .flex()
@@ -3135,8 +3554,6 @@ impl MdViewApp {
                 .child(HintedList::new(
                     list_el,
                     self.list_state.clone(),
-                    self.list_hint_tracker.clone(),
-                    self.layout_generation,
                     px(self.estimated_item_height),
                 ))
                 .child(
@@ -3229,6 +3646,9 @@ impl MdViewApp {
                         ),
                 )
             })
+            .when(self.search.open && self.unsupported_file.is_none(), |el| {
+                el.child(self.render_search(cx))
+            })
             .child(div().flex_1().min_h_0().w_full().child(viewport))
             .into_any_element()
     }
@@ -3250,6 +3670,8 @@ impl Render for MdViewApp {
                 SettingsKeyboardMode::EditorInput => "SettingsInput",
                 SettingsKeyboardMode::RecordingShortcut => "SettingsRecord",
             }
+        } else if self.editing_search() {
+            "DocumentFind"
         } else {
             "MdView"
         };
@@ -3273,11 +3695,14 @@ impl Render for MdViewApp {
         )
         .on_drop(cx.listener(Self::handle_drop))
         .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+            if this.editing_search() {
+                this.search_key_down(event, cx);
+                return;
+            }
             if !this.show_settings || !this.settings.captures_keyboard() {
                 return;
             }
-            let wants_paste = this.settings.keyboard_mode()
-                == SettingsKeyboardMode::EditorInput
+            let wants_paste = this.settings.keyboard_mode() == SettingsKeyboardMode::EditorInput
                 && (event.keystroke.modifiers.control || event.keystroke.modifiers.platform)
                 && !event.keystroke.modifiers.alt
                 && event.keystroke.key.eq_ignore_ascii_case("v");
@@ -3309,6 +3734,7 @@ impl Render for MdViewApp {
                 }
             }
         }))
+        .on_action(cx.listener(|this, _: &Find, _, cx| this.open_search(cx)))
         .on_action(cx.listener(|this, _: &OpenFile, window, cx| {
             this.prompt_open_file(window, cx);
         }))
@@ -3370,9 +3796,7 @@ impl Render for MdViewApp {
                 .min_h_0()
                 .w_full()
                 .flex()
-                .when(self.show_outline && !self.outline.is_empty(), |el| {
-                    el.child(self.render_outline_sidebar(cx))
-                })
+                .when(self.show_sidebar, |el| el.child(self.render_sidebar(cx)))
                 .child(self.render_document_canvas(cx)),
         )
         .child(self.render_status_bar(window, cx))
@@ -3411,6 +3835,7 @@ impl Render for MdViewApp {
                 &self.settings,
                 &self.config,
                 self.theme,
+                self.system_mode,
                 callbacks,
             ))
         });
@@ -3432,7 +3857,7 @@ struct SidebarDragState {
     inner: Rc<RefCell<SidebarDragInner>>,
 }
 
-/// 5px vertical drag divider along the Outline sidebar's right edge.
+/// 5px vertical drag divider along the shared sidebar's right edge.
 ///
 /// Uses GPUI window-level mouse listeners (matching `scrollbar.rs`) so fast drags stay smooth
 /// outside the 5px strip, double-click resets width to `230px`, and `config.toml` is persisted
@@ -3883,15 +4308,13 @@ pub fn build_outline(doc: &Document) -> (Vec<OutlineEntry>, HashMap<String, usiz
     for (block_ix, block) in doc.blocks.iter().enumerate() {
         if let Block::Heading { level, spans, id } = block {
             let title = plain_text(spans);
-            let id_str = id.to_string();
-            if !id_str.is_empty() {
-                anchors.entry(id_str.clone()).or_insert(block_ix);
+            if !id.is_empty() {
+                anchors.entry(id.to_string()).or_insert(block_ix);
             }
             entries.push(OutlineEntry {
                 block_ix,
                 level: *level,
                 title,
-                id: id_str,
             });
         }
     }
@@ -3960,6 +4383,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn window_appearance_includes_vibrant_variants() {
+        assert_eq!(appearance_mode(WindowAppearance::Light), ThemeMode::Light);
+        assert_eq!(
+            appearance_mode(WindowAppearance::VibrantLight),
+            ThemeMode::Light
+        );
+        assert_eq!(appearance_mode(WindowAppearance::Dark), ThemeMode::Dark);
+        assert_eq!(
+            appearance_mode(WindowAppearance::VibrantDark),
+            ThemeMode::Dark
+        );
+    }
+
+    #[test]
     fn welcome_markdown_parses_rich_showcase() {
         let doc = markdown::parse(WELCOME_MARKDOWN);
         assert!(doc.stats.heading_count >= 4);
@@ -4007,15 +4444,18 @@ mod tests {
     }
 
     #[test]
-    fn menu_anchor_x_aligns_file_options_and_help() {
+    fn menu_anchor_x_aligns_file_view_options_and_help() {
         let file = menu_anchor_x(TopMenu::File, false);
+        let view = menu_anchor_x(TopMenu::View, false);
         let options = menu_anchor_x(TopMenu::Options, false);
         let help = menu_anchor_x(TopMenu::Help, false);
         assert_eq!(file, 10. + SIDEBAR_TOGGLE_WIDTH + TITLEBAR_GAP);
-        assert_eq!(options, file + FILE_MENU_WIDTH + TITLEBAR_GAP);
+        assert_eq!(view, file + FILE_MENU_WIDTH + TITLEBAR_GAP);
+        assert_eq!(options, view + VIEW_MENU_WIDTH + TITLEBAR_GAP);
         assert_eq!(help, options + OPTIONS_MENU_WIDTH + TITLEBAR_GAP);
 
         assert_eq!(menu_anchor_x(TopMenu::File, true) - file, 62.);
+        assert_eq!(menu_anchor_x(TopMenu::View, true) - view, 62.);
         assert_eq!(menu_anchor_x(TopMenu::Options, true) - options, 62.);
         assert_eq!(menu_anchor_x(TopMenu::Help, true) - help, 62.);
     }
