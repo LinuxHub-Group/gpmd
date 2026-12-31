@@ -490,25 +490,88 @@ impl Viewport {
             size((row.x(range.end) - x + extra).max(px(1.5)), self.height),
         )
     }
-    pub fn rectangles(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+    fn fragments(
+        &self,
+        range: Range<usize>,
+        upstream: bool,
+    ) -> impl Iterator<Item = Bounds<Pixels>> + '_ {
         let caret = Caret {
             byte: range.start,
-            upstream: self.upstream,
+            upstream,
         };
+        let query = range.clone();
         self.rows
             .iter()
             .enumerate()
-            .filter(|(_, row)| {
-                if range.is_empty() {
+            .filter(move |(_, row)| {
+                if query.is_empty() {
                     row.contains(caret)
                 } else {
-                    range.end > row.start()
-                        && (range.start < row.end()
-                            || (range.start == row.end() && !row.soft_end()))
+                    query.end > row.start()
+                        && (query.start < row.end()
+                            || (query.start == row.end() && !row.soft_end()))
                 }
             })
-            .map(|(i, _)| self.rect(i, &range))
+            .map(move |(i, _)| self.rect(i, &range))
+    }
+    fn rectangles(&self, range: Range<usize>) -> Vec<Bounds<Pixels>> {
+        self.fragments(range, self.upstream).collect()
+    }
+
+    // Native queries can arrive between a preedit/scroll/resize and paint.
+    pub fn ensure_layout(
+        &mut self,
+        bounds: Option<Bounds<Pixels>>,
+        doc: &Buffer,
+        style: &Style,
+        system: &WindowTextSystem,
+    ) {
+        let bounds = bounds.unwrap_or(self.bounds);
+        if !bounds.is_empty()
+            && (self.reveal || self.rows.is_empty() || self.pending != 0 || self.bounds != bounds)
+        {
+            self.layout(bounds, doc, style, system);
+        }
+    }
+
+    pub fn native_selection(&self, units: Range<usize>, doc: &Buffer) -> Vec<Bounds<Pixels>> {
+        let range = doc.bytes(units);
+        let clip = self.area.intersect(&self.bounds);
+        let upstream = self.upstream && range.start == doc.sel.head;
+        self.fragments(range, upstream)
+            .map(|rect| rect.intersect(&clip))
+            .filter(|rect| !rect.is_empty())
             .collect()
+    }
+
+    pub fn native_bounds(&self, units: Range<usize>, doc: &Buffer) -> Option<Bounds<Pixels>> {
+        let mut range = doc.bytes(units);
+        let clip = self.area.intersect(&self.bounds);
+        if clip.is_empty() {
+            return None;
+        }
+        // GPUI probes empty UTF-16 ranges backwards from the caret to find
+        // the first preedit glyph on its visual line. At a soft break use
+        // upstream affinity only for the actual caret, not unrelated probes.
+        let upstream = self.upstream && range.start == doc.sel.head;
+        let composing = doc
+            .marked
+            .as_ref()
+            .is_some_and(|mark| range.start >= mark.start && range.start <= mark.end);
+        if composing && range.is_empty() && range.start < self.rows.first()?.start() {
+            let start = self.rows[0].start();
+            range = start..start;
+        }
+        let caret = range.is_empty();
+        let mut rect = self.fragments(range, upstream).next()?;
+        if composing && caret {
+            // A long unwrapped preedit can start left of the scrolled pane.
+            rect.origin.x = rect
+                .left()
+                .clamp(clip.left(), (clip.right() - px(1.5)).max(clip.left()));
+        }
+        let rect = rect.intersect(&clip);
+        (!rect.is_empty()).then_some(rect)
     }
 
     pub fn layout(
@@ -668,10 +731,18 @@ impl Viewport {
                     .paint(origin, self.height, TextAlign::Left, None, window, cx);
             }
             if let Some(marked) = &doc.marked {
-                for mut bounds in self.rectangles(marked.clone()) {
-                    bounds.origin.y = bounds.bottom() - px(2.);
-                    bounds.size.height = px(1.);
-                    window.paint_quad(fill(bounds, rgb(chrome.accent.hex())));
+                // The IME's selected conversion clause gets a thicker line.
+                // Keep both strokes inside the same row mask as the text.
+                let clause = marked.start.max(selection.start)..marked.end.min(selection.end);
+                for (range, thickness) in [(marked.clone(), px(1.)), (clause, px(2.))] {
+                    if range.is_empty() {
+                        continue;
+                    }
+                    for mut bounds in self.fragments(range, false) {
+                        bounds.origin.y = bounds.bottom() - px(1.) - thickness;
+                        bounds.size.height = thickness;
+                        window.paint_quad(fill(bounds, rgb(chrome.accent.hex())));
+                    }
                 }
             }
             if focused && selection.is_empty() {
@@ -690,7 +761,7 @@ impl Style {
     fn run(&self, len: usize) -> TextRun {
         TextRun {
             len,
-            font: font(self.font.clone()),
+            font: input_font(self.font.clone(), cfg!(target_os = "windows")),
             color: rgb(self.theme.chrome.text.hex()).into(),
             background_color: None,
             underline: None,
@@ -699,9 +770,50 @@ impl Style {
     }
 }
 
+fn input_font(family: gpui::SharedString, windows: bool) -> gpui::Font {
+    let mut face = font(family);
+    if windows {
+        // Keep the chosen code font for Latin text; don't leave CJK fallback
+        // entirely to DirectWrite. Reuse the list across all shaped rows.
+        static FALLBACKS: std::sync::OnceLock<gpui::FontFallbacks> = std::sync::OnceLock::new();
+        if face.family.as_ref() == ".SystemUIFont" || face.family.is_empty() {
+            face.family = "Microsoft YaHei UI".into();
+        }
+        face.fallbacks = Some(
+            FALLBACKS
+                .get_or_init(|| {
+                    gpui::FontFallbacks::from_fonts(vec![
+                        "Microsoft YaHei UI".into(),
+                        "Yu Gothic UI".into(),
+                        "Malgun Gothic".into(),
+                        "Microsoft JhengHei UI".into(),
+                    ])
+                })
+                .clone(),
+        );
+    }
+    face
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_fallback_keeps_explicit_monospace_family() {
+        let ui = input_font(".SystemUIFont".into(), true);
+        assert_eq!(ui.family.as_ref(), "Microsoft YaHei UI");
+        let code = input_font("Consolas".into(), true);
+        assert_eq!(code.family.as_ref(), "Consolas");
+        assert_eq!(
+            code.fallbacks.unwrap().fallback_list()[0],
+            "Microsoft YaHei UI"
+        );
+        assert_eq!(
+            input_font(".SystemUIFont".into(), false),
+            gpui::Font::default()
+        );
+    }
 
     #[test]
     fn tab_expansion_round_trips_document_offsets() {
@@ -738,6 +850,59 @@ mod tests {
         assert_eq!(bar.fraction(pt, grab), 0.5);
         assert_eq!(bar.fraction(point(px(1.), px(-5.)), grab), 0.);
         assert_eq!(bar.fraction(point(px(1.), px(120.)), grab), 1.);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn candidate_tracks_utf16_preedit_wrap_scroll_and_resize_before_paint() {
+        let system = WindowTextSystem::new(std::sync::Arc::new(gpui::TextSystem::new(
+            gpui_platform::current_platform(true).text_system(),
+        )));
+        let mut style = Style {
+            theme: mdview::theme::Theme::light(),
+            font: ".SystemUIFont".into(),
+            size: 14.,
+            multiline: true,
+            wrap: true,
+            read_only: false,
+        };
+        let mut doc = Buffer::new("前🙂\n\t".into());
+        let mut view = Viewport::default();
+        let mut bounds = Bounds::new(point(px(45.), px(30.)), size(px(220.), px(110.)));
+        view.layout(bounds, &doc, &style, &system);
+        doc.preedit(Some(5..5), &"拼音 a 日本語 한글 🙂 ".repeat(15), None, true);
+        view.invalidate();
+        let marked = doc.units(doc.marked.clone().unwrap());
+        let selection = gpui::UTF16Selection {
+            range: doc.units(doc.sel.range()),
+            reversed: false,
+        };
+        let candidate = |view: &Viewport| {
+            gpui::PlatformInputHandler::compute_ime_candidate_bounds(
+                Some(marked.clone()),
+                &selection,
+                |range| view.native_bounds(range, &doc),
+            )
+            .unwrap()
+        };
+        view.ensure_layout(Some(bounds), &doc, &style, &system);
+        let caret = view.native_bounds(selection.range.clone(), &doc).unwrap();
+        let anchor = candidate(&view);
+        assert_eq!(anchor.top(), caret.top());
+        assert_eq!(anchor.left(), view.area.left());
+        assert_eq!(
+            view.native_hit(caret.origin, &doc),
+            Some(selection.range.end)
+        );
+        assert!(view.native_selection(marked.clone(), &doc).len() > 1);
+        style.wrap = false;
+        view.restyle(&doc);
+        view.ensure_layout(Some(bounds), &doc, &style, &system);
+        assert!(view.x > px(0.));
+        assert_eq!(candidate(&view).left(), view.area.left());
+        bounds.origin.x += px(20.);
+        view.ensure_layout(Some(bounds), &doc, &style, &system);
+        assert_eq!(candidate(&view).left(), anchor.left() + px(20.));
     }
 
     // Linux's headless platform supplies the real desktop text shaper without

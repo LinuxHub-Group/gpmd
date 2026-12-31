@@ -217,6 +217,23 @@ impl Buffer {
     pub fn bytes(&self, range: Range<usize>) -> Range<usize> {
         self.byte(range.start)..self.byte(range.end.max(range.start))
     }
+    pub fn select_utf16(&mut self, range: Range<usize>) {
+        let sel = Selection {
+            anchor: self.byte(range.start),
+            head: self.byte(range.end),
+        };
+        // A system selection inside the preedit is not a commit. Moving out
+        // must retire the mark or the next insertion will replace stale text.
+        if self
+            .marked
+            .as_ref()
+            .is_some_and(|mark| sel.range().start >= mark.start && sel.range().end <= mark.end)
+        {
+            self.sel = sel;
+        } else {
+            self.select(sel);
+        }
+    }
     pub fn target(&self, explicit: Option<Range<usize>>) -> Range<usize> {
         explicit
             .map(|range| self.bytes(range))
@@ -282,7 +299,8 @@ impl Buffer {
 
     pub fn unmark(&mut self) {
         self.marked = None;
-        if let Some(edit) = self.history.composition.take() {
+        if let Some(mut edit) = self.history.composition.take() {
+            edit.after = self.sel;
             self.history.push(edit, false);
         }
     }
@@ -290,6 +308,83 @@ impl Buffer {
         self.unmark();
         self.history.typed = None;
         self.sel = sel;
+    }
+
+    pub fn preedit(
+        &mut self,
+        range: Option<Range<usize>>,
+        raw: &str,
+        selection: Option<Range<usize>>,
+        multiline: bool,
+    ) -> bool {
+        let range = self.target(range);
+        if raw.is_empty() {
+            // An empty preedit is not a request to erase a normal selection.
+            return self.marked.as_ref() == Some(&range) && self.cancel_preedit();
+        }
+        let text = clean(raw, multiline);
+        // The replacement range is document-relative, the selection is
+        // relative to the *incoming* string (before CRLF normalization).
+        let offset = |units| {
+            let end = byte_at(raw, units);
+            range.start + end - raw[..end].matches("\r\n").count()
+        };
+        let after = selection.map_or_else(
+            || Selection::caret(range.start + text.len()),
+            |sel| Selection {
+                anchor: offset(sel.start),
+                head: offset(sel.end),
+            },
+        );
+        self.replace(range, &text, after, true, false)
+    }
+
+    fn cancel_preedit(&mut self) -> bool {
+        let Some(edit) = self.history.composition.take() else {
+            return false;
+        };
+        self.marked = None;
+        self.sel = edit.before;
+        let changed = edit.inserted != edit.removed;
+        if changed {
+            self.splice(edit.at..edit.at + edit.inserted.len(), &edit.removed);
+        }
+        changed
+    }
+
+    // Only for key events delivered to the field with a mark still active.
+    // Normally the platform consumes these and sends preedit/commit callbacks.
+    // Some(false) means the key was handled without changing document text.
+    pub fn composition_key(&mut self, key: &str) -> Option<bool> {
+        let mark = self.marked.clone()?;
+        match key {
+            "enter" | "return" => {
+                self.sel = Selection::caret(mark.end);
+                self.unmark();
+                Some(false)
+            }
+            "escape" => Some(self.cancel_preedit()),
+            "backspace" | "delete" => {
+                let mut remove = self.sel.range();
+                if remove.is_empty() {
+                    if key == "backspace" {
+                        remove.start = self.adjacent(remove.start, false, false).max(mark.start);
+                    } else {
+                        remove.end = self.adjacent(remove.end, true, false).min(mark.end);
+                    }
+                }
+                if remove.is_empty() || remove.start < mark.start || remove.end > mark.end {
+                    return Some(false);
+                }
+                if remove == mark {
+                    return Some(self.cancel_preedit());
+                }
+                let mut text = self.text[mark.clone()].to_owned();
+                text.replace_range(remove.start - mark.start..remove.end - mark.start, "");
+                Some(self.replace(mark, &text, Selection::caret(remove.start), true, false))
+            }
+            _ => None,
+        }
     }
 
     // Keep all preedit updates and the final IME commit in one undo unit.
@@ -352,6 +447,11 @@ impl Buffer {
     }
 
     pub fn insert(&mut self, range: Range<usize>, text: &str, typing: bool) -> bool {
+        // GPUI's Linux backends also signal cancellation by replacing the
+        // entire marked range with an empty string, without an unmark call.
+        if typing && text.is_empty() && self.marked.as_ref() == Some(&range) {
+            return self.cancel_preedit();
+        }
         let after = Selection::caret(range.start + text.len());
         self.replace(range, text, after, false, typing)
     }
@@ -446,13 +546,7 @@ mod tests {
         let mut doc = Buffer::new("A🙂Z".into());
         let original = Selection { anchor: 5, head: 1 };
         doc.select(original);
-        let range = doc.target(Some(1..3));
-        let text = "é🙂";
-        let after = Selection {
-            anchor: 1 + byte_at(text, 1),
-            head: 1 + byte_at(text, 3),
-        };
-        doc.replace(range, text, after, true, false);
+        doc.preedit(Some(1..3), "é🙂", Some(1..3), true);
         assert_eq!(doc.sel.range(), 3..7);
         assert_eq!(doc.target(None), 1..7);
         doc.replace(doc.target(None), "zhong", Selection::caret(6), true, false);
@@ -475,6 +569,67 @@ mod tests {
         assert!(doc.marked.is_none());
         assert!(doc.text.is_empty());
         assert!(!doc.undo(false));
+    }
+
+    #[test]
+    fn native_selection_tracks_normalized_preedit_and_exiting_the_mark() {
+        let mut doc = Buffer::new("🙂前後".into());
+        doc.preedit(Some(3..3), "日\r\n🙂한", Some(3..5), true);
+        assert_eq!(doc.text, "🙂前日\n🙂한後");
+        assert_eq!(doc.units(doc.sel.range()), 5..7);
+        assert_eq!(doc.units(doc.marked.clone().unwrap()), 3..8);
+        doc.select_utf16(7..8);
+        assert_eq!(&doc.text[doc.sel.range()], "한");
+        assert!(doc.marked.is_some());
+        doc.select_utf16(0..2);
+        assert!(doc.marked.is_none());
+        assert_eq!(&doc.text[doc.target(None)], "🙂");
+    }
+
+    #[test]
+    fn escape_and_native_cancellation_restore_reversed_selection_and_redo() {
+        for cancel in ["escape", "empty mark", "empty replacement"] {
+            let mut doc = Buffer::new("甲🙂乙".into());
+            let original = Selection { anchor: 7, head: 3 };
+            doc.select(original);
+            doc.insert(doc.target(None), "新", false);
+            assert!(doc.undo(false));
+            assert!(!doc.preedit(None, "", None, false));
+            assert!(doc.preedit(None, "にほん", None, false));
+            match cancel {
+                "escape" => assert_eq!(doc.composition_key(cancel), Some(true)),
+                "empty mark" => assert!(doc.preedit(None, "", None, false)),
+                _ => assert!(doc.insert(doc.target(Some(1..4)), "", true)),
+            }
+            assert_eq!(doc.text, "甲🙂乙");
+            assert_eq!(doc.sel, original);
+            assert!(doc.marked.is_none());
+            assert!(!doc.undo(false));
+            assert!(doc.undo(true));
+            assert_eq!(doc.text, "甲新乙");
+        }
+    }
+
+    #[test]
+    fn composition_deletion_is_scoped_and_enter_commits_one_undo_unit() {
+        let mut doc = Buffer::new("前後".into());
+        doc.preedit(Some(1..1), "한👩‍💻かな", Some(6..8), true);
+        assert_eq!(doc.composition_key("backspace"), Some(true));
+        assert_eq!(doc.text, "前한👩‍💻後");
+        assert_eq!(doc.composition_key("delete"), Some(false));
+        assert_eq!(doc.composition_key("backspace"), Some(true));
+        assert_eq!(doc.text, "前한後");
+        doc.select_utf16(1..1);
+        assert_eq!(doc.composition_key("backspace"), Some(false));
+        assert_eq!(doc.composition_key("enter"), Some(false));
+        assert!(doc.marked.is_none());
+        assert_eq!(doc.sel, Selection::caret(6));
+        assert_eq!(doc.composition_key("enter"), None);
+        assert!(doc.undo(false));
+        assert_eq!(doc.text, "前後");
+        assert!(!doc.undo(false));
+        assert!(doc.undo(true));
+        assert_eq!(doc.sel, Selection::caret(6));
     }
 
     #[test]

@@ -114,7 +114,8 @@ impl Directory {
                 use std::os::windows::fs::OpenOptionsExt;
                 // Deny rename/delete sharing, and inspect the reparse point itself.
                 let file = OpenOptions::new()
-                    .access_mode(0x80)
+                    // Attribute-only opens do not enforce delete sharing.
+                    .access_mode(0x80 | 0x20) // READ_ATTRIBUTES | TRAVERSE
                     .share_mode(3)
                     .custom_flags(0x02200000)
                     .open(parent)?;

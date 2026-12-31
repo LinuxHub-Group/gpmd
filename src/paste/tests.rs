@@ -3,9 +3,13 @@ use std::fs;
 
 fn encoded(format: ImageFormat, w: u32, h: u32) -> Vec<u8> {
     let mut bytes = Cursor::new(Vec::new());
-    DynamicImage::new_rgb8(w, h)
-        .write_to(&mut bytes, format)
-        .unwrap();
+    let image = if format == ImageFormat::Ico {
+        // Embedded PNGs in ICO must have an alpha channel.
+        DynamicImage::new_rgba8(w, h)
+    } else {
+        DynamicImage::new_rgb8(w, h)
+    };
+    image.write_to(&mut bytes, format).unwrap();
     bytes.into_inner()
 }
 
@@ -30,16 +34,97 @@ fn clipboard_preserves_plain_text_in_both_modes() {
             r#"{"html":"not a MIME flavor"}"#.into(),
         );
         for plain in [true, false] {
-            assert_eq!(clipboard_text(&item, plain).as_deref(), Some(text));
+            assert!(
+                matches!(clipboard(item.clone(), plain), Some(Paste::Text(value)) if value == text)
+            );
         }
     }
-    assert_eq!(
-        clipboard_text(
-            &gpui::ClipboardItem::new_image(&gpui::Image::empty()),
-            false
-        ),
-        None
+    assert!(clipboard(gpui::ClipboardItem::new_image(&gpui::Image::empty()), true).is_none());
+    for plain in [true, false] {
+        assert!(clipboard(gpui::ClipboardItem::new_string(String::new()), plain).is_none());
+    }
+}
+
+#[test]
+fn mixed_clipboard_routes_one_raster_without_opening_paths_or_parsing_metadata() {
+    let png = gpui::Image::from_bytes(gpui::ImageFormat::Png, encoded(ImageFormat::Png, 2, 2));
+    let mut item = gpui::ClipboardItem {
+        entries: vec![
+            gpui::ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                vec!["missing.png".into()].into(),
+            )),
+            gpui::Image::empty().into(),
+            gpui::Image::from_bytes(gpui::ImageFormat::Svg, b"<svg/>".to_vec()).into(),
+            png.clone().into(),
+        ],
+    };
+    assert!(matches!(clipboard(item.clone(), false), Some(Paste::Image(image)) if image == png));
+    assert!(
+        matches!(clipboard(item.clone(), true), Some(Paste::Text(text)) if text == "missing.png")
     );
+    item.entries.push(String::from("屏幕截图").into());
+    assert!(matches!(clipboard(item.clone(), false), Some(Paste::Image(image)) if image == png));
+    assert!(matches!(clipboard(item.clone(), true), Some(Paste::Text(text)) if text == "屏幕截图"));
+    item.entries.remove(3);
+    assert!(matches!(clipboard(item, false), Some(Paste::Text(text)) if text == "屏幕截图"));
+}
+
+#[test]
+fn gpui_rasters_preserve_native_web_formats_and_convert_others_to_png() {
+    use gpui::ImageFormat as Native;
+    for (native, format, ext) in [
+        (Native::Png, ImageFormat::Png, ".png"),
+        (Native::Jpeg, ImageFormat::Jpeg, ".jpg"),
+        (Native::Gif, ImageFormat::Gif, ".gif"),
+        (Native::Webp, ImageFormat::WebP, ".webp"),
+        (Native::Bmp, ImageFormat::Bmp, ".png"),
+        (Native::Tiff, ImageFormat::Tiff, ".png"),
+        (Native::Ico, ImageFormat::Ico, ".png"),
+        (Native::Pnm, ImageFormat::Pnm, ".png"),
+    ] {
+        let bytes = encoded(format, 3, 2);
+        let item = gpui::Image::from_bytes(native, bytes.clone()).into();
+        let Some(Paste::Image(image)) = clipboard(item, false) else {
+            panic!("{native:?}")
+        };
+        let asset = from_image(image).unwrap();
+        assert!(asset.url().ends_with(ext));
+        if matches!(
+            native,
+            Native::Png | Native::Jpeg | Native::Gif | Native::Webp
+        ) {
+            assert_eq!(asset.bytes(), bytes);
+        } else {
+            assert_eq!(
+                image::guess_format(asset.bytes()).unwrap(),
+                ImageFormat::Png
+            );
+        }
+        let decoded = image::load_from_memory(asset.bytes()).unwrap();
+        assert_eq!((decoded.width(), decoded.height()), (3, 2));
+    }
+}
+
+#[test]
+fn clipboard_refuses_mismatched_or_truncated_bytes_and_limits_png_writes() {
+    use std::io::Write;
+    for bytes in [encoded(ImageFormat::Png, 2, 2), b"II*\0".to_vec()] {
+        let item = gpui::Image::from_bytes(gpui::ImageFormat::Tiff, bytes).into();
+        let Some(Paste::Image(image)) = clipboard(item, false) else {
+            panic!("missing worker error")
+        };
+        assert!(from_image(image).is_err());
+    }
+    let mut bytes = vec![0; MAX_BYTES - 1];
+    let mut output = PngOutput {
+        bytes: &mut bytes,
+        overflow: false,
+    };
+    output.write_all(&[1]).unwrap();
+    assert!(output.write_all(&[2]).is_err());
+    assert!(output.overflow);
+    assert_eq!(bytes.len(), MAX_BYTES);
+    assert_eq!(bytes.last(), Some(&1));
 }
 
 #[test]
@@ -196,9 +281,15 @@ fn requires_md_and_a_real_assets_folder() {
     let root = tmp.path().canonicalize().unwrap();
     let pending = [image()];
     let text = pending[0].markdown();
-    for name in ["note.markdown", "note.txt", "note", "../note.md"] {
+    for name in ["note.markdown", "note.txt", "note"] {
         assert!(materialize(&root.join(name), &text, &pending).is_err());
     }
+    // Keep the lexical parent traversal intact, even on verbatim Windows
+    // paths where PathBuf::join would normalize the parent away.
+    let mut traversal = root.as_os_str().to_owned();
+    let sep = std::path::MAIN_SEPARATOR;
+    traversal.push(format!("{sep}..{sep}note.md"));
+    assert!(materialize(Path::new(&traversal), &text, &pending).is_err());
     assert!(!root.join("assets").exists());
     fs::write(root.join("assets"), "file").unwrap();
     assert!(materialize(&root.join("note.md"), &text, &pending).is_err());
