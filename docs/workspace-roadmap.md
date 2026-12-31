@@ -42,8 +42,8 @@ We want to explore the local-first Markdown knowledge workspace **without compro
 
 ### P0 — Cross-Platform Correctness & CI (Must Fix Before Dogfooding)
 
-- [ ] **Expand CI matrix to Windows & macOS** (`.github/workflows/ci.yml`)
-  - Add `windows-latest` and `macos-latest` jobs running `cargo clippy --all-targets -- -D warnings` and `cargo test` on `exp/workspace` so platform-specific FFI and filesystem code is continuously verified.
+- [x] **Expand CI matrix to Windows & macOS** (`.github/workflows/ci.yml`)
+  - Pushes and PRs targeting `exp/workspace` run locked tests and strict Clippy independently on Linux x86-64/ARM64, Windows and macOS. This checks native code paths, not interactive desktop or cloud sync behavior.
 - [ ] **Audit and fix Windows file-locking / atomic replacement in `src/vault.rs` & `src/vault/fsutil.rs`**
   - `LockedNote::open` (`src/vault.rs:286`) keeps the target file open with `read+write` and an exclusive `file.try_lock()` while `LockedNote::exchange` (`src/vault.rs:396`) calls Windows `ReplaceFileW` (`src/vault/fsutil.rs:622`), and `rename_note` (`src/vault.rs:498`) / `move_to_trash` (`src/vault.rs:390`) call `MoveFileExW` (`src/vault/fsutil.rs:601`).
   - On Windows, `ReplaceFileW` / `MoveFileExW` can fail with `ERROR_SHARING_VIOLATION` / `ERROR_UNABLE_TO_REMOVE_REPLACED` when the target still has an open write handle or lock. Verify with native Windows tests (`cargo test`) covering save, rename, trash, and external-conflict flows.

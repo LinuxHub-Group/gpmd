@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Experimental workspace CI runs locked tests and Clippy on Linux x86-64 and ARM64, Windows and macOS.
 - Library home with quick actions, pinned paths and recent notes. The built-in showcase is still available under Help → Welcome Guide.
 - Personal Markdown libraries: pinned and recent paths, tabs, heading picker, Back / Forward, relative Markdown link copying and asynchronous search by name, saved text, tags or backlinks.
 - Native Source and Split views for `.md` notes, including IME, selection, undo/redo, indentation, source wrapping, virtualized line numbers, debounced preview, searchable frontmatter and source-line navigation.

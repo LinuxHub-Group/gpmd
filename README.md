@@ -147,7 +147,7 @@ cargo test --release --lib benchmark_markdown_parse -- --ignored --nocapture
 
 Active stabilization and optimization targets before deciding graduation into a dual-edition Cargo Workspace (see full technical plan in [docs/workspace-roadmap.md](docs/workspace-roadmap.md)):
 
-- [ ] **P0 — Multi-OS CI**: add Windows (`windows-latest`) and macOS (`macos-latest`) build + test jobs to `.github/workflows/ci.yml`.
+- [x] **P0 — Multi-OS CI**: run locked tests and Clippy on Linux x86-64/ARM64, Windows and macOS for pushes and PRs targeting `exp/workspace`.
 - [ ] **P0 — Windows file locking & atomic save**: verify and fix `LockedNote` (`file.try_lock()` / open handle) interacting with `ReplaceFileW` / `MoveFileExW` and `Dir::open` ancestor handles in `src/vault.rs` & `src/vault/fsutil.rs`.
 - [ ] **P0 — Linux ARM64 open flags**: remove hardcoded x86_64 `O_DIRECTORY`/`O_NOFOLLOW` octal constants in `src/paste/storage.rs` and `src/workspace/shelf.rs` (share the arch-aware helpers in `src/vault/fsutil.rs`).
 - [ ] **P1 — Native IME & clipboard**: verify CJK IME candidate windows (`src/note_input/`) and OS screenshot clipboard paste (`src/paste.rs`) natively on Windows and macOS.
