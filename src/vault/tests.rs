@@ -162,7 +162,7 @@ fn attachments_cannot_bypass_the_final_check() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn late_replacements_survive_exchange_and_trash_without_rollback() {
     // Exercise the gap between the final successful check and syscall
@@ -171,6 +171,7 @@ fn late_replacements_survive_exchange_and_trash_without_rollback() {
         for (in_place, external) in [
             (false, &b"external"[..]),
             (false, b"saved"),
+            #[cfg(unix)] // Windows denies writes for the guard's lifetime.
             (true, b"external"),
         ] {
             let lib = Library::new(b"saved");
@@ -237,7 +238,7 @@ fn foreign_staged_content_is_neither_published_nor_cleaned_up() {
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 #[test]
 fn external_write_at_original_name_is_not_a_cleanup_target() {
     let lib = Library::new(b"saved");
@@ -251,6 +252,163 @@ fn external_write_at_original_name_is_not_a_cleanup_target() {
     })
     .unwrap();
     assert_eq!(fs::read(&lib.note).unwrap(), b"concurrent new file");
+}
+
+#[test]
+fn storage_errors_preserve_kind_and_suggest_a_local_copy() {
+    let cause = io::Error::new(io::ErrorKind::Unsupported, "no atomic swap");
+    let err = fsutil::storage_error("Cannot save", cause);
+    assert_eq!(err.kind(), io::ErrorKind::Unsupported);
+    assert!(err.to_string().contains("no atomic swap"));
+    assert!(err.to_string().contains("local, non-synced folder"));
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn refused_exchange_never_falls_back_or_leaves_an_unchanged_stage() {
+    for modified in [false, true] {
+        let lib = Library::new(b"saved");
+        let base = read(&lib.note).unwrap();
+        let note = LockedNote::open(&lib.note, &base).unwrap();
+        let former = lib.root.join("former.md");
+        let mut stage = PathBuf::new();
+        let err = note
+            .transaction(|note, work| {
+                let tmp = staged(work, b"draft")?;
+                stage = tmp.path().canonicalize()?;
+                note.verify()?;
+                fs::rename(&lib.note, &former)?; // EXCHANGE must fail, not recreate.
+                if modified {
+                    fs::write(tmp.path(), b"foreign")?;
+                }
+                note.exchange(work, tmp, b"draft")
+            })
+            .unwrap_err();
+        assert!(err.to_string().contains("Atomic note exchange failed"));
+        assert!(!lib.note.exists());
+        assert_eq!(fs::read(former).unwrap(), b"saved");
+        if modified {
+            assert!(err.to_string().contains("mdview-recover-"));
+            assert_eq!(fs::read(stage).unwrap(), b"foreign");
+        } else {
+            assert_eq!(fs::read_dir(&lib.root).unwrap().count(), 1);
+        }
+    }
+}
+
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use std::os::windows::fs::OpenOptionsExt;
+
+    fn deny_delete(path: &Path) -> File {
+        File::options().read(true).share_mode(3).open(path).unwrap()
+    }
+
+    #[test]
+    fn guard_excludes_writers_but_allows_save_rename_and_trash() {
+        let lib = Library::new(b"base");
+        let base = read(&lib.note).unwrap();
+        let saved = save_with(&lib.note, &base, "draft", || {
+            assert!(File::options().write(true).open(&lib.note).is_err());
+            assert!(LockedNote::open(&lib.note, &base).is_err());
+            // A second read handle sharing deletion is compatible, but
+            // cannot acquire a second exclusive byte-range lock.
+            let reader = File::open(&lib.note)?;
+            assert!(reader.try_lock().is_err());
+            Ok(())
+        })
+        .unwrap();
+        assert_ne!(base.identity, saved.identity);
+        assert!(saved.same_version(&read(&lib.note).unwrap()));
+        assert_eq!(fs::read_dir(&lib.root).unwrap().count(), 1);
+        let moved = rename_note(&lib.root, &lib.note, "改名", &saved).unwrap();
+        let renamed = saved.renamed(&moved);
+        assert!(renamed.same_version(&read(&moved).unwrap()));
+        trash_note(&lib.root, &moved, &renamed).unwrap();
+        assert_eq!(fs::read_dir(&lib.root).unwrap().count(), 0);
+        let records = recovery(&lib.root).unwrap();
+        assert_eq!(records.len(), 2);
+        for (kind, expected) in [(Kind::History, "base"), (Kind::Trash, "draft")] {
+            let record = records.iter().find(|r| r.kind == kind).unwrap();
+            let restored = restore(&lib.root, record).unwrap();
+            assert_eq!(fs::read_to_string(restored).unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn external_deny_delete_blocks_all_mutations_before_publication() {
+        let lib = Library::new(b"original");
+        let base = read(&lib.note).unwrap();
+        let blocker = deny_delete(&lib.note);
+        let save_err =
+            save_with(&lib.note, &base, "draft", || panic!("must not publish")).unwrap_err();
+        let rename_err = rename_note(&lib.root, &lib.note, "taken", &base).unwrap_err();
+        let trash_err = trash_note(&lib.root, &lib.note, &base).unwrap_err();
+        for err in [save_err, rename_err, trash_err] {
+            assert!(err.to_string().contains("close other editors"), "{err}");
+        }
+        assert!(!lib.config.exists());
+        assert_eq!(fs::read_dir(&lib.root).unwrap().count(), 1);
+        assert_eq!(fs::read(&lib.note).unwrap(), b"original");
+        drop(blocker);
+        save(&lib.note, &base, "draft").unwrap();
+        assert_eq!(fs::read_dir(&lib.root).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_replace_after_keep_removes_only_our_unchanged_stage() {
+        // Bypass normal preflight to exercise the native API failure path.
+        for modified in [false, true] {
+            let lib = Library::new(b"original");
+            let dir = Dir::open(&lib.root).unwrap();
+            let blocker = deny_delete(&lib.note);
+            let tmp = staged(&dir, b"draft").unwrap();
+            let path = tmp.path().to_owned();
+            if modified {
+                fs::write(&path, b"foreign").unwrap();
+            }
+            let err = fsutil::replace(tmp, &lib.note, &blocker, b"draft").unwrap_err();
+            assert!(err.to_string().contains("replacement failed"), "{err}");
+            assert_eq!(fs::read(&lib.note).unwrap(), b"original");
+            if modified {
+                assert_eq!(fs::read(path).unwrap(), b"foreign");
+            } else {
+                assert!(!path.exists());
+            }
+        }
+    }
+
+    #[test]
+    fn shared_delete_does_not_let_a_path_swap_bypass_final_verification() {
+        for draft in ["old", "new"] {
+            let lib = Library::new(b"old");
+            let base = read(&lib.note).unwrap();
+            let former = lib.root.join("former.md");
+            let err = save_with(&lib.note, &base, draft, || {
+                fs::rename(&lib.note, &former)?;
+                fs::write(&lib.note, b"old")
+            })
+            .unwrap_err();
+            assert!(err.to_string().contains(CONFLICT), "{err}");
+            assert_eq!(fs::read(&lib.note).unwrap(), b"old");
+            assert_eq!(fs::read(&former).unwrap(), b"old");
+            assert_eq!(fs::read_dir(&lib.root).unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn ancestor_guards_pin_names_but_allow_normal_directory_access() {
+        let lib = Library::new(b"note");
+        let nested = create_folder(&lib.root, &lib.root, "nested").unwrap();
+        let guard = Dir::open(&nested).unwrap();
+        let moved = lib.root.with_file_name("moved");
+        assert!(fs::rename(&lib.root, &moved).is_err());
+        assert!(fs::rename(&nested, &moved).is_err());
+        create_note(&lib.root, &nested, "child", "note").unwrap();
+        drop(guard);
+        fs::rename(&lib.root, &moved).unwrap();
+    }
 }
 
 #[test]
@@ -434,7 +592,18 @@ fn create_rename_and_trash_are_scoped_and_exclusive() {
         assert!(create_folder(&lib.root, &lib.root, bad).is_err());
     }
     assert!(create_note(&lib.root, &outside, "bad", "").is_err());
-    assert!(create_folder(&lib.root, &sub.join(".."), "bad").is_err());
+    // PathBuf::push/join normalizes `..` on verbatim Windows paths (as
+    // returned by canonicalize). Preserve the actual input to the guard.
+    let mut traversal = sub.as_os_str().to_owned();
+    traversal.push(std::path::MAIN_SEPARATOR_STR);
+    traversal.push("..");
+    let traversal = PathBuf::from(traversal);
+    assert_eq!(
+        traversal.components().next_back(),
+        Some(std::path::Component::ParentDir)
+    );
+    assert!(create_folder(&lib.root, &traversal, "bad").is_err());
+    assert!(!lib.root.join("bad").exists());
     assert!(create_folder(&lib.root, &lib.root, "Notes").is_err());
     let path = create_note(&lib.root, &sub, "硬件 V1.2", "data").unwrap();
     assert_eq!(path, sub.join("硬件 V1.2.md"));

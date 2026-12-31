@@ -281,10 +281,12 @@ impl<'a> LockedNote<'a> {
         let dir = Dir::open(dir_of(path)?)?;
         dir.writable()?;
         let source = dir.child(path)?;
-        let (file, current) = open_file(&source, true)?;
+        let (file, current) = fsutil::open_note(&source)
+            .map_err(|e| fsutil::storage_error("Cannot open note for changes", e))?;
         require(identity == current, CONFLICT)?;
-        file.try_lock()
-            .map_err(|e| io::Error::other(format!("Cannot lock note: {e}")))?;
+        file.try_lock().map_err(|e| {
+            fsutil::storage_error("Cannot lock note for changes", io::Error::from(e))
+        })?;
         let original = base.encode(&base.text)?;
         require(
             <[u8; 32]>::from(Sha256::digest(&original)) == base.digest,
@@ -305,8 +307,13 @@ impl<'a> LockedNote<'a> {
         verify_bytes(&mut self.file, &self.original)?;
         self.dir.check()?;
         self.dir.writable()?;
-        let (_, current) = open_file(&self.source, true)?;
-        require(Some(current) == self.base.identity, CONFLICT)
+        // The Windows guard excludes other write opens (including our own).
+        // Check the name via a shared read and permissions on the guard.
+        let (_, current) = open_file(&self.source, !cfg!(windows))?;
+        require(
+            Some(current) == self.base.identity && fsutil::identity(&self.file, true)? == current,
+            CONFLICT,
+        )
     }
 
     /// A private, same-filesystem workspace for atomic moves. Never use
@@ -319,14 +326,13 @@ impl<'a> LockedNote<'a> {
             .with_file_name(format!("mdview-recover-{}", recovery::unique()));
         let location = self.dir.child(&path)?;
         self.dir.check()?;
-        let mut builder = fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt;
-            builder.mode(0o700);
-        }
-        builder.create(&location)?;
-        let work = Dir::open(&path)?;
+        fsutil::create_private_dir(&location)
+            .map_err(|e| fsutil::storage_error("Cannot create a private transaction folder", e))?;
+        // Without a verified directory handle we cannot safely remove even
+        // an apparently empty entry: somebody may have swapped the name.
+        let work = Dir::open(&path).map_err(|e| {
+            fsutil::storage_error(&format!("Cannot verify {}; inspect it", path.display()), e)
+        })?;
         let result = (|| {
             self.dir.check()?;
             work.check_private()?;
@@ -345,13 +351,18 @@ impl<'a> LockedNote<'a> {
         drop(work);
         match fs::remove_dir(&location) {
             Ok(()) => {
-                self.dir.sync()?;
-                result
+                let synced = self.dir.sync();
+                let value = result?;
+                synced?;
+                Ok(value)
             }
             Err(err) => {
-                let reason = result.err().unwrap_or(err);
+                let reason = match result {
+                    Ok(_) => "Note changed, but cleanup failed".to_owned(),
+                    Err(e) => e.to_string(),
+                };
                 Err(io::Error::other(format!(
-                    "{reason}. Check the original path and preserved files in {}",
+                    "{reason}. Check the original path and preserved files in {} ({err})",
                     path.display()
                 )))
             }
@@ -395,7 +406,7 @@ impl<'a> LockedNote<'a> {
 
     fn exchange(&mut self, work: &Dir, tmp: NamedTempFile, bytes: &[u8]) -> Result<Snapshot> {
         let staged_id = fsutil::identity(tmp.as_file(), true)?;
-        let displaced = fsutil::replace(tmp, &self.source)?;
+        let displaced = fsutil::replace(tmp, &self.source, &self.file, bytes)?;
         let result = read(&self.base.path)?;
         require(
             result.identity == Some(staged_id)
@@ -432,10 +443,15 @@ pub fn save_with(
         let mut tmp = tempfile::Builder::new()
             .prefix("note-")
             .suffix(".md")
-            .tempfile_in(work.location())?;
-        tmp.write_all(&bytes)?;
-        fsutil::copy_permissions(&note.file, tmp.as_file())?;
-        tmp.as_file().sync_all()?;
+            .tempfile_in(work.location())
+            .map_err(|e| fsutil::storage_error("Cannot stage note", e))?;
+        tmp.write_all(&bytes)
+            .map_err(|e| fsutil::storage_error("Cannot write staged note", e))?;
+        fsutil::copy_permissions(&note.file, tmp.as_file())
+            .map_err(|e| fsutil::storage_error("Cannot preserve note permissions", e))?;
+        tmp.as_file()
+            .sync_all()
+            .map_err(|e| fsutil::storage_error("Cannot sync staged note", e))?;
         verify_bytes(tmp.as_file_mut(), &bytes)?;
         fsutil::check_stage(&mut tmp)?;
         let prepared = fsutil::identity(tmp.as_file(), true)?;

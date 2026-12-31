@@ -6,6 +6,34 @@ use std::io::{self, Result};
 use std::path::{Component, Path, PathBuf};
 use tempfile::NamedTempFile;
 
+/// Retain the error kind (notably AlreadyExists and NotFound), as well as
+/// the platform's explanation. Never retry a possibly completed mutation.
+pub(super) fn storage_error(action: &str, err: io::Error) -> io::Error {
+    let hint = match err.kind() {
+        io::ErrorKind::AlreadyExists => "Choose a different name.",
+        io::ErrorKind::StorageFull => "Free space on the disk and check your sync quota.",
+        io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock => {
+            "Check permissions, close other editors and wait for sync to finish."
+        }
+        #[cfg(windows)]
+        _ if matches!(err.raw_os_error(), Some(32 | 33 | 1175..=1177)) => {
+            "Check the note, close other editors and wait for sync to finish."
+        }
+        _ => "Check the file on disk and try a copy in a local, non-synced folder.",
+    };
+    io::Error::new(err.kind(), format!("{action}: {err}. {hint}"))
+}
+
+pub(super) fn create_private_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
+    }
+    #[cfg(not(unix))]
+    fs::create_dir(path)
+}
+
 pub(super) fn absolute(path: &Path) -> Result<PathBuf> {
     require(
         !path.as_os_str().is_empty() && path.to_str().is_some(),
@@ -82,13 +110,16 @@ pub(super) fn child_name(name: &str) -> Result<&str> {
 
 fn real(path: &Path) -> Result<Metadata> {
     let meta = fs::symlink_metadata(path)?;
-    require(!meta.is_symlink(), "Symbolic links are read-only")?;
+    require(
+        !meta.is_symlink(),
+        "Symbolic links are read-only. Open the real file or folder instead.",
+    )?;
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         require(
             meta.file_attributes() & 0x400 == 0,
-            "Reparse points are read-only",
+            "Cannot follow a junction or cloud placeholder. Open a regular local copy instead.",
         )?;
     }
     Ok(meta)
@@ -142,12 +173,21 @@ impl Dir {
             require(meta.is_dir(), "Not a real directory")?;
             #[cfg(windows)]
             {
-                use std::os::windows::fs::OpenOptionsExt;
+                use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+                // Attribute-only opens don't participate in Windows sharing
+                // checks. Request TRAVERSE (not LIST_DIRECTORY) as well, so
+                // denying DELETE actually pins each component against moves.
                 let handle = OpenOptions::new()
-                    .access_mode(0x80)
-                    .share_mode(3)
-                    .custom_flags(0x02200000)
-                    .open(parent)?; // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+                    .access_mode(0x80 | 0x20) // READ_ATTRIBUTES | TRAVERSE
+                    .share_mode(3) // READ | WRITE
+                    .custom_flags(0x02200000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+                    .open(parent)
+                    .map_err(|e| storage_error(&format!("Cannot pin {}", parent.display()), e))?;
+                let opened = handle.metadata()?;
+                require(
+                    opened.is_dir() && opened.file_attributes() & 0x400 == 0,
+                    "Folder changed or is a reparse point. Open a regular local copy instead.",
+                )?;
                 handles.push(handle);
                 real(parent)?;
             }
@@ -203,7 +243,7 @@ impl Dir {
             use std::os::unix::fs::PermissionsExt;
             require(
                 self.handle.metadata()?.permissions().mode() & 0o077 == 0,
-                "Cannot isolate the note transaction directory",
+                "Cannot isolate the note transaction directory. Use a local folder that supports private permissions.",
             )?;
         }
         Ok(())
@@ -220,7 +260,9 @@ impl Dir {
 
     pub(super) fn sync(&self) -> Result<()> {
         #[cfg(unix)]
-        self.handle.sync_all()?;
+        self.handle
+            .sync_all()
+            .map_err(|e| storage_error("Cannot sync directory changes", e))?;
         Ok(())
     }
 }
@@ -244,15 +286,26 @@ pub(super) struct Identity {
 
 /// Check the entry *and* the open handle. Separate regular-file checks
 /// (required even for preview) from the stricter single-link editing policy.
-fn open_regular(path: &Path, writable: bool, _preview: bool) -> Result<File> {
+fn open_regular(path: &Path, writable: bool, preview: bool) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(writable);
+    #[cfg(windows)]
+    if preview {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(3); // No rename/unlink during a read.
+    }
+    #[cfg(not(windows))]
+    let _ = preview;
+    open_checked(path, writable, &mut opts)
+}
+
+fn open_checked(path: &Path, writable: bool, opts: &mut OpenOptions) -> Result<File> {
     let entry = real(path)?;
     require(entry.is_file(), "Expected a regular file")?;
     require(
         !writable || !entry.permissions().readonly(),
         "File is read-only",
     )?;
-    let mut opts = OpenOptions::new();
-    opts.read(true).write(writable);
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -267,9 +320,6 @@ fn open_regular(path: &Path, writable: bool, _preview: bool) -> Result<File> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         opts.custom_flags(0x00200000); // OPEN_REPARSE_POINT
-        if _preview {
-            opts.share_mode(3);
-        } // No rename/unlink during a read.
     }
     let file = opts.open(path)?;
     let meta = file.metadata()?;
@@ -318,6 +368,30 @@ pub(super) fn identity(file: &File, writable: bool) -> Result<Identity> {
 pub(super) fn open_file(path: &Path, writable: bool) -> Result<(File, Identity)> {
     let file = open_regular(path, writable, false)?;
     let id = identity(&file, writable)?;
+    Ok((file, id))
+}
+
+/// Windows needs a *different* handle for the lifetime of the transaction.
+/// Probe write access without truncation, then close that handle. Hold only
+/// READ + DELETE access, sharing READ + DELETE: this fences data writers,
+/// fails early on external deny-delete handles, and allows ReplaceFileW and
+/// MoveFileExW to rename the original. Check identity across the reopen.
+pub(super) fn open_note(path: &Path) -> Result<(File, Identity)> {
+    let (file, id) = open_file(path, true)?;
+    #[cfg(windows)]
+    let file = {
+        use std::os::windows::fs::OpenOptionsExt;
+        drop(file);
+        let guard = open_checked(
+            path,
+            true,
+            OpenOptions::new()
+                .access_mode(0x8000_0000 | 0x0001_0000) // GENERIC_READ | DELETE
+                .share_mode(1 | 4),
+        )?;
+        require(identity(&guard, true)? == id, super::CONFLICT)?;
+        guard
+    };
     Ok((file, id))
 }
 
@@ -402,7 +476,10 @@ fn check_acl(file: &File) -> Result<()> {
             return Err(err);
         } // ENODATA | ENOTSUP
     }
-    require(n <= 0, "Cannot safely replace a note with an extended ACL")
+    require(
+        n <= 0,
+        "Cannot safely replace a note with an extended ACL. Save a copy in a private local folder.",
+    )
 }
 
 pub(super) fn copy_permissions(source: &File, target: &File) -> Result<()> {
@@ -454,11 +531,16 @@ pub(super) fn copy_permissions(source: &File, target: &File) -> Result<()> {
 /// Atomic exchange leaves the *actual* displaced entry at the staging name.
 /// Never fall back to an overwriting rename on filesystems without exchange.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub(super) fn replace(mut tmp: NamedTempFile, path: &Path) -> Result<PathBuf> {
+pub(super) fn replace(
+    mut tmp: NamedTempFile,
+    path: &Path,
+    _original: &File,
+    bytes: &[u8],
+) -> Result<PathBuf> {
     let displaced = tmp.path().to_owned();
     tmp.disable_cleanup(true); // On success this name is no longer ours!
     if let Err(e) = rename_atomic(&displaced, path, true) {
-        if check_stage(&mut tmp).is_ok() {
+        if check_stage(&mut tmp).is_ok() && super::verify_bytes(tmp.as_file_mut(), bytes).is_ok() {
             tmp.disable_cleanup(false);
         }
         return Err(e);
@@ -467,7 +549,7 @@ pub(super) fn replace(mut tmp: NamedTempFile, path: &Path) -> Result<PathBuf> {
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub(super) fn replace(_: NamedTempFile, _: &Path) -> Result<PathBuf> {
+pub(super) fn replace(_: NamedTempFile, _: &Path, _: &File, _: &[u8]) -> Result<PathBuf> {
     Err(io::Error::other("Safe file exchange is unavailable"))
 }
 
@@ -517,7 +599,13 @@ fn rename_atomic(source: &Path, dest: &Path, exchange: bool) -> Result<()> {
     if status == 0 {
         Ok(())
     } else {
-        Err(io::Error::last_os_error())
+        let err = io::Error::last_os_error();
+        let action = if exchange {
+            "Atomic note exchange failed"
+        } else {
+            "Exclusive rename failed"
+        };
+        Err(storage_error(action, err))
     }
 }
 
@@ -552,6 +640,12 @@ mod windows {
     unsafe extern "system" {
         fn GetFileInformationByHandle(handle: *mut c_void, info: *mut Info) -> i32;
         fn MoveFileExW(old: *const u16, new: *const u16, flags: u32) -> i32;
+        fn SetFileInformationByHandle(
+            handle: *mut c_void,
+            class: i32,
+            info: *const c_void,
+            size: u32,
+        ) -> i32;
         fn ReplaceFileW(
             orig: *const u16,
             new: *const u16,
@@ -570,7 +664,7 @@ mod windows {
         }
         require(
             info.links == 1 && info.attributes & 0x400 == 0,
-            "Links are read-only",
+            "Links are read-only. Save a separate local copy instead.",
         )?;
         Ok(Identity {
             volume: info.volume.into(),
@@ -585,12 +679,48 @@ mod windows {
     pub(in crate::vault) fn rename_new(source: &Path, dest: &Path) -> Result<()> {
         // SAFETY: live NUL-terminated paths; deliberately omit REPLACE_EXISTING.
         if unsafe { MoveFileExW(wide(source).as_ptr(), wide(dest).as_ptr(), 8) } == 0 {
+            return Err(storage_error(
+                "Exclusive rename failed",
+                io::Error::last_os_error(),
+            ));
+        }
+        Ok(())
+    }
+
+    // After keep() the stage has no drop guard. On a clean refusal, delete
+    // only the same single-link file with the exact bytes we prepared. Deny
+    // both writes and renames while checking, then delete by handle, not name.
+    fn discard_stage(path: &Path, expected: Identity, bytes: &[u8]) -> Result<()> {
+        use std::os::windows::fs::OpenOptionsExt;
+        let mut file = open_checked(
+            path,
+            true,
+            OpenOptions::new()
+                .access_mode(0x8000_0000 | 0x0001_0000) // GENERIC_READ | DELETE
+                .share_mode(1),
+        )?;
+        require(identity(&file)? == expected, super::super::CONFLICT)?;
+        super::super::verify_bytes(&mut file, bytes)?;
+        let delete = 1u8;
+        // SAFETY: FileDispositionInfo (4) takes a FILE_DISPOSITION_INFO
+        // containing a single BOOLEAN. Both handle and byte are live.
+        if unsafe {
+            SetFileInformationByHandle(file.as_raw_handle(), 4, (&raw const delete).cast(), 1)
+        } == 0
+        {
             return Err(io::Error::last_os_error());
         }
         Ok(())
     }
 
-    pub(in crate::vault) fn replace(tmp: NamedTempFile, path: &Path) -> Result<PathBuf> {
+    pub(in crate::vault) fn replace(
+        tmp: NamedTempFile,
+        path: &Path,
+        original: &File,
+        bytes: &[u8],
+    ) -> Result<PathBuf> {
+        let original_id = identity(original)?;
+        let stage_id = identity(tmp.as_file())?;
         // ReplaceFileW lacks a no-clobber flag for its backup. Choose an
         // unpredictable name inside the just-created transaction directory.
         let backup = tmp
@@ -600,6 +730,8 @@ mod windows {
             Err(e) if e.kind() == io::ErrorKind::NotFound => (),
             _ => return Err(io::Error::other("Unsafe replacement backup location")),
         }
+        // The *replacement* must be opened exclusively by ReplaceFileW.
+        // keep also clears tempfile's FILE_ATTRIBUTE_TEMPORARY.
         let (file, staged) = tmp.keep().map_err(|e| e.error)?;
         drop(file);
         // SAFETY: NUL-terminated paths, optional arguments are null. Do not
@@ -615,7 +747,16 @@ mod windows {
             )
         } == 0
         {
-            return Err(io::Error::last_os_error());
+            let err = io::Error::last_os_error();
+            // Failure can mean the original already moved to backup. Never
+            // roll back or clean up an ambiguous/partially completed swap.
+            if matches!(fs::symlink_metadata(&backup), Err(e) if e.kind() == io::ErrorKind::NotFound)
+                && open_file(path, false).is_ok_and(|(_, id)| id == original_id)
+            {
+                // If this fails the transaction reports the preserved folder.
+                let _ = discard_stage(&staged, stage_id, bytes);
+            }
+            return Err(storage_error("Atomic note replacement failed", err));
         }
         Ok(backup)
     }
