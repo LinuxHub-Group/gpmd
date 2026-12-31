@@ -471,6 +471,7 @@ impl MdViewApp {
     pub(in crate::app) fn render_workspace(
         &self,
         window: &Window,
+        compact_reader: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let c = self.theme.chrome;
@@ -506,7 +507,7 @@ impl MdViewApp {
                 .into_any_element();
         }
         column
-            .child(self.document_bar(width, cx))
+            .when(!compact_reader, |el| el.child(self.document_bar(width, cx)))
             .child(self.notice_strip(cx))
             .child(
                 div()

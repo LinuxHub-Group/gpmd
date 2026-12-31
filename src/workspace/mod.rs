@@ -163,6 +163,36 @@ pub(super) struct Workspace {
     preview_task: Option<Task<()>>,
 }
 
+/// The title bar can replace the document bar only if it would not hide a
+/// navigation target, an editing command, or a pending file decision.
+pub(super) struct ReaderTitle<'a> {
+    pub name: &'a std::ffi::OsStr,
+    pub can_split: bool,
+}
+
+impl Workspace {
+    pub(super) fn reader_title(&self, path: Option<&Path>) -> Option<ReaderTitle<'_>> {
+        let [tab] = self.tabs.as_slice() else {
+            return None;
+        };
+        if tab.path != path?
+            || tab.mode != View::Preview
+            || tab.dirty
+            || tab.conflict
+            || tab.recovered
+            || tab.backup_error.is_some()
+            || !self.history.back.is_empty()
+            || !self.history.forward.is_empty()
+        {
+            return None;
+        }
+        Some(ReaderTitle {
+            name: tab.path.file_name()?,
+            can_split: tab.base.text.len() <= MAX_EDITOR_BYTES,
+        })
+    }
+}
+
 pub(super) fn note_path(path: PathBuf) -> PathBuf {
     let path = std::path::absolute(&path).unwrap_or(path);
     // Preserve a verbatim drive/UNC prefix as one unit. Pushing RootDir
@@ -681,6 +711,32 @@ mod tests {
         for path in [r"\\?\C:\库\note.md", r"\\?\UNC\server\share\note.md"] {
             assert_eq!(note_path(PathBuf::from(path)), Path::new(path));
         }
+    }
+
+    #[test]
+    fn compact_reader_never_hides_pending_work_or_navigation() {
+        let path = Path::new("测试.md");
+        let tab = || Tab::new(path.into(), Snapshot::from_bytes(path, b"hi".to_vec()));
+        let mut workspace = Workspace::default();
+        workspace.tabs.push(tab());
+        assert!(workspace.reader_title(None).is_none());
+        assert!(workspace.reader_title(Some(path)).unwrap().can_split);
+        for mode in [View::Split, View::Source] {
+            workspace.tabs[0].mode = mode;
+            assert!(workspace.reader_title(Some(path)).is_none());
+        }
+        workspace.tabs[0].mode = View::Preview;
+        workspace.tabs[0].dirty = true;
+        assert!(workspace.reader_title(Some(path)).is_none());
+        workspace.tabs[0].dirty = false;
+        workspace.tabs[0].conflict = true;
+        assert!(workspace.reader_title(Some(path)).is_none());
+        workspace.tabs[0].conflict = false;
+        workspace.history.back.push(visit("old.md"));
+        assert!(workspace.reader_title(Some(path)).is_none());
+        workspace.history.back.clear();
+        workspace.tabs.push(tab());
+        assert!(workspace.reader_title(Some(path)).is_none());
     }
 
     fn visit(name: &str) -> Visit {

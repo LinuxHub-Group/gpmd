@@ -2168,17 +2168,24 @@ impl MdViewApp {
         }
     }
 
-    fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_titlebar(
+        &self,
+        window: &Window,
+        reader: Option<&workspace::ReaderTitle<'_>>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let chrome = self.theme.chrome;
         let is_macos = cfg!(target_os = "macos");
         let left_pad = if is_macos { 72. } else { 10. };
 
-        // The file name is already in the active tab.
+        // Only standalone reading puts the file name here instead of in a tab.
         let parent_hint = self
             .current_path
             .as_deref()
             .and_then(Path::parent)
-            .filter(|dir| !self.show_sidebar || self.library_root() != Some(*dir))
+            .filter(|dir| {
+                reader.is_none() && (!self.show_sidebar || self.library_root() != Some(*dir))
+            })
             .and_then(Path::file_name)
             .map(|name| name.to_string_lossy().into_owned());
         let wide = f32::from(window.viewport_size().width) > 760.;
@@ -2345,7 +2352,10 @@ impl MdViewApp {
                     .text_size(px(12.5))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(hsla_from_rgb(chrome.text))
-                    .child("mdview"),
+                    .child(reader.map_or_else(
+                        || "mdview".to_string(),
+                        |r| r.name.to_string_lossy().into_owned(),
+                    )),
             )
             .when_some(parent_hint, |el, parent| {
                 el.child(
@@ -2383,14 +2393,32 @@ impl MdViewApp {
                 .items_center()
                 .gap(px(4.))
                 .mr(px(8.))
-                .when(!self.show_sidebar && !self.home_visible(), |el| {
+                .when(reader.is_some_and(|r| r.can_split), |el| {
                     el.child(
-                        action("global-search", Icon::Search, "Search library").on_click(
-                            cx.listener(|this, _, window, cx| this.search_library(window, cx)),
-                        ),
+                        action("standalone-split", Icon::Split, "Open split view")
+                            .when(wide, |el| {
+                                el.w_auto()
+                                    .gap(px(6.))
+                                    .px(px(7.))
+                                    .text_size(px(12.5))
+                                    .child("Split")
+                            })
+                            .on_click(
+                                cx.listener(|this, _, window, cx| this.cycle_view(window, cx)),
+                            ),
                     )
                 })
-                .when(!self.home_visible(), |el| {
+                .when(
+                    reader.is_none() && !self.show_sidebar && !self.home_visible(),
+                    |el| {
+                        el.child(
+                            action("global-search", Icon::Search, "Search library").on_click(
+                                cx.listener(|this, _, window, cx| this.search_library(window, cx)),
+                            ),
+                        )
+                    },
+                )
+                .when(reader.is_none() && !self.home_visible(), |el| {
                     el.child(
                         action(
                             "global-shelf",
@@ -2408,7 +2436,7 @@ impl MdViewApp {
                         .on_click(cx.listener(|this, _, window, cx| this.open_shelf(window, cx))),
                     )
                 })
-                .when(has_file && wide, |el| {
+                .when(has_file && (wide || reader.is_some()), |el| {
                     el.child(
                         action(
                             "titlebar-edit-btn",
@@ -3626,7 +3654,9 @@ impl MdViewApp {
                     A::CodeCopied(id) => view.mark_code_copied(id, cx),
                     A::ToggleRichSource(ix) => view.toggle_rich_source_view(ix, cx),
                     A::RichCopied(ix) => view.mark_rich_copied(ix, cx),
-                    A::RequestRichRender(ix, key, src) => view.request_rich_render(ix, key, src, cx),
+                    A::RequestRichRender(ix, key, src) => {
+                        view.request_rich_render(ix, key, src, cx)
+                    }
                     A::RequestInlineMath(ix, key, src, size) => {
                         view.request_rich_render_sized(ix, key, src, size, cx)
                     }
@@ -3845,6 +3875,12 @@ impl Render for MdViewApp {
         let ui_font = self.settings.effective_body_font(&self.config);
         let inner_radii = inner_corner_radii(client_corner_radii(window.window_decorations()));
 
+        let reader =
+            if self.show_sidebar || self.folder.is_some() || self.unsupported_file.is_some() {
+                None
+            } else {
+                self.workspace.reader_title(self.current_path.as_deref())
+            };
         let root = with_corner_radii(
             div()
                 .id("mdview-root")
@@ -4000,7 +4036,7 @@ impl Render for MdViewApp {
         .on_action(cx.listener(|this, _: &CloseDrawer, _, cx| {
             this.close_drawers(cx);
         }))
-        .child(self.render_titlebar(window, cx))
+        .child(self.render_titlebar(window, reader.as_ref(), cx))
         .child(
             div()
                 .flex_1()
@@ -4008,7 +4044,7 @@ impl Render for MdViewApp {
                 .w_full()
                 .flex()
                 .when(self.show_sidebar, |el| el.child(self.render_sidebar(cx)))
-                .child(self.render_workspace(window, cx)),
+                .child(self.render_workspace(window, reader.is_some(), cx)),
         )
         .child(self.render_status_bar(window, cx))
         .when_some(self.open_menu, |el, menu| {
