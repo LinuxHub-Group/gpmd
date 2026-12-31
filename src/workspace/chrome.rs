@@ -3,7 +3,7 @@
 use super::*;
 use crate::app::folder::controls::{button, segment, tip};
 
-pub(in crate::app) const BAR_HEIGHT: f32 = 46.;
+const BAR_HEIGHT: f32 = 46.;
 
 impl MdViewApp {
     pub(in crate::app) fn source_focused(&self, window: &Window, cx: &App) -> bool {

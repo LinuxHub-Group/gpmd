@@ -606,7 +606,10 @@ impl MdViewApp {
         let parent = folder.root.clone();
         let filtering = folder.show_search_results();
         let name = file_name(&folder.root);
-        let wide = self.config.sidebar_width >= 205.;
+        let searching = folder.panel.is_some();
+        // The overflow menu also offers Collapse All and Refresh. Leave room
+        // for the folder name before adding these extra buttons to the row.
+        let wide = self.config.sidebar_width >= 270.;
         let caption = folder.panel.as_ref().and_then(|panel| panel.caption(!wide));
         let can_collapse = !filtering && !folder.collapsed && !folder.branches.is_empty();
         let row = div()
@@ -677,6 +680,26 @@ impl MdViewApp {
                 )
             })
             .child(
+                button(
+                    theme,
+                    "search-files",
+                    Icon::Search,
+                    if searching {
+                        "Close search"
+                    } else {
+                        "Search folder"
+                    },
+                )
+                .when(searching, |el| el.bg(hsla_from_rgb(chrome.active_bg)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if searching {
+                        this.close_library_search(window, cx);
+                    } else {
+                        this.start_library_search(Mode::Files, window, cx);
+                    }
+                })),
+            )
+            .child(
                 button(theme, "library-new", Icon::Plus, "New note").on_click(cx.listener(
                     move |this, _, window, cx| {
                         this.request_new(parent.clone(), false, window, cx);
@@ -708,6 +731,15 @@ impl MdViewApp {
             .flex_col()
             .pt(px(5.))
             .child(row)
+            .when_some(folder.panel.as_ref(), |el, panel| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(6.))
+                        .py(px(4.))
+                        .child(self.render_library_search(panel, cx)),
+                )
+            })
             .when(folder.watch_failed, |el| {
                 el.child(
                     div()

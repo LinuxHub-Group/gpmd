@@ -77,13 +77,13 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::OpenFile),
                 action(KeyAction::SaveNote),
                 ShortcutRow {
-                    label: "Click M in Files or on a tab to save that note.",
+                    label: "Click M in the sidebar or on a tab to save that note.",
                     keys: Vec::new(),
                 },
                 action(KeyAction::CloseNote),
                 action(KeyAction::SearchLibrary),
                 ShortcutRow {
-                    label: "Files: search names or switch to Text, Tags or Backlinks. Aa matches case.",
+                    label: "Search beside + on the root folder. Choose Name, Text, Tags or Backlinks.",
                     keys: Vec::new(),
                 },
                 action(KeyAction::Back),

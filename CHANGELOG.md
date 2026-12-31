@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - Optional last-window restoration on launch without a path. `session-v1.json` stores paths and layout, not text. Background tabs load on demand. Settings → General → Restore Session opts out.
-- Open notes outside the folder now appear above its collapsible tree. Click a modified note's **M** in Files or on a tab to save just that note without switching views.
+- Open notes outside the folder now appear above its collapsible tree. Click a modified note's **M** in the sidebar or on a tab to save just that note without switching views.
 - Optional case-insensitive library Text search. The **Aa** (Match case) control is on by default.
 - Experimental workspace CI runs locked tests and Clippy on Linux x86-64 and ARM64, Windows and macOS.
 - Library home with quick actions, pinned paths and recent notes. The built-in showcase is still available under Help → Welcome Guide.
@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Show All Files is now the default, including hidden entries. `sidebar_show_all_files` supersedes `show_all_files`; reselect Markdown Only once after upgrading if preferred. Name search includes regular non-note files in Show All, without reading them.
-- Replaced the Files/Outline switch with compact inline search. Use the heading picker or View menu for chapters and the View menu or shortcuts for Back/Forward. Split displays the preview first. The document bar no longer shifts to make room for Save.
+- Removed the Files/Outline header. The magnifier beside **+** on the root folder toggles an inline search field, freeing a row when idle. Use the heading picker or View menu for chapters and the View menu or shortcuts for Back/Forward. Split displays the preview first. The document bar no longer shifts to make room for Save.
 - Workspace settings, shelf and recovery now use a separate `mdview-workspace` directory. `--legacy-profile` opts into the original `mdview` directory without migrating files.
 - Combined tabs and views into one document bar. Reading one clean standalone file hides this bar, keeping Split and the external editor in the title bar. Editing tools appear in the status bar only in Split and Source.
 - Rendering and search highlights now request actions through callbacks instead of depending on the workspace window type.

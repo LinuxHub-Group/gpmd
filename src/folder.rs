@@ -410,19 +410,6 @@ impl MdViewApp {
         Some(rows.into_any_element())
     }
 
-    pub(super) fn render_files_header(&self, cx: &mut Context<Self>) -> AnyElement {
-        if let Some(folder) = &self.folder {
-            return self.render_library_search(folder.panel.as_ref(), cx);
-        }
-        div()
-            .pl(px(5.))
-            .text_size(px(13.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .text_color(hsla_from_rgb(self.theme.chrome.text))
-            .child("Files")
-            .into_any_element()
-    }
-
     pub(super) fn render_folder_list(
         &self,
         cx: &mut Context<Self>,

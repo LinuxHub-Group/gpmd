@@ -232,8 +232,8 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 
 ## Working with notes
 
-- **Read · Split · Source**: a single standalone note opens without a tab bar. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Unsaved notes show **M** in Files and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note.
-- **Find connections**: click the magnifier in Files to search names. Use its menu for Text, Tags or Backlinks. An empty Name or Text field keeps the folder tree visible. In **Text**, turn off **Aa** to ignore case. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with **View → Back / Forward** or `Alt+Left` and `Alt+Right`.
+- **Read · Split · Source**: a single standalone note opens without a tab bar. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Unsaved notes show **M** in the sidebar and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note.
+- **Find connections**: click the magnifier beside **+** on the root folder to search names. Use its menu for Text, Tags or Backlinks. An empty Name or Text field keeps the folder tree visible. In **Text**, turn off **Aa** to ignore case. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with **View → Back / Forward** or `Alt+Left` and `Alt+Right`.
 - **Collect material**: paste text into a writable `.md` note. Open its folder as a library to paste screenshots or drop local images. Only referenced images go into `assets/` on save. Use the bottom-left table button in Split or Source for copied TSV cells.
 - **Recovery**: **File → Recovery** opens local drafts, revisions and Trash. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
 
@@ -1494,7 +1494,7 @@ impl MdViewApp {
         cx.notify();
     }
 
-    /// Shows or hides non-Markdown and hidden (dot-prefixed) entries in the Files sidebar.
+    /// Shows or hides non-Markdown and hidden (dot-prefixed) entries in the sidebar.
     pub fn set_show_all_files(&mut self, enabled: bool, cx: &mut Context<Self>) {
         if self.config.show_all_files == enabled {
             return;
@@ -3281,18 +3281,6 @@ impl MdViewApp {
                     .flex()
                     .flex_col()
                     .bg(hsla_from_rgb(chrome.titlebar_bg))
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(workspace::BAR_HEIGHT))
-                            .flex_shrink_0()
-                            .px(px(8.))
-                            .flex()
-                            .items_center()
-                            .border_b_1()
-                            .border_color(hsla_from_rgb(chrome.border_subtle))
-                            .child(self.render_files_header(cx)),
-                    )
                     .children(self.render_loose_notes(cx))
                     .when_some(self.folder.as_ref(), |el, folder| {
                         el.child(self.render_folder_toolbar(folder, cx))

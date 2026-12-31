@@ -380,31 +380,11 @@ impl SearchPanel {
 impl MdViewApp {
     pub(super) fn render_library_search(
         &self,
-        panel: Option<&SearchPanel>,
+        panel: &SearchPanel,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme;
         let chrome = theme.chrome;
-        let Some(panel) = panel else {
-            return div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .pl(px(5.))
-                .text_size(px(13.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(hsla_from_rgb(chrome.text))
-                .child("Files")
-                .child(
-                    button(theme, "search-files", Icon::Search, "Search files").on_click(
-                        cx.listener(|this, _, window, cx| {
-                            this.start_library_search(Mode::Files, window, cx)
-                        }),
-                    ),
-                )
-                .into_any_element();
-        };
         let field = div()
             .id("library-search")
             .w_full()
@@ -550,7 +530,7 @@ impl MdViewApp {
         folder.panel = Some(panel);
     }
 
-    fn close_library_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_library_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(folder) = &mut self.folder {
             folder.menu = None;
             folder.panel = None;

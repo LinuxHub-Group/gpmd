@@ -2,7 +2,6 @@
 //! readers, writers and the preview parser only receive owned, immutable snapshots.
 mod actions;
 mod chrome;
-pub(super) use chrome::BAR_HEIGHT;
 mod dialogs;
 mod drafts;
 mod session;
