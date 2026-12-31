@@ -138,6 +138,11 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             title: "VIEW & NAVIGATION",
             rows: vec![
                 action(KeyAction::ToggleOutline),
+                #[cfg(target_os = "macos")]
+                ShortcutRow {
+                    label: "The sidebar button sits to the right of the macOS window controls.",
+                    keys: Vec::new(),
+                },
                 ShortcutRow {
                     label: "Jump to a chapter with View → Jump to Heading.",
                     keys: Vec::new(),

@@ -286,7 +286,7 @@ mdview README.md
 - [x] Lazy syntax-highlighted fenced code blocks with horizontal scroll, soft-wrap, and one-click copy
 - [x] Interactive text selection (`Ctrl+C` / `Cmd+C`) and `#anchor` jump navigation
 - [x] Drag-and-drop `.md` files and relative `.md` link navigation
-- [x] External editor integration, customizable keyboard shortcuts, and resizable outline sidebar
+- [x] External editor integration, customizable keyboard shortcuts, and a resizable file sidebar. On macOS, its toggle sits to the right of the window controls.
 
 ### Typography & Inline Formatting
 
@@ -665,11 +665,20 @@ fn next_content_width_preset(current: f32) -> f32 {
     STATUS_WIDTH_PRESETS[0]
 }
 
+/// The native macOS buttons can reach x=72pt with our 12pt leading inset.
+/// Leave another 12pt before the toggle's hit box, not just its icon.
+const fn titlebar_controls_start(is_macos: bool) -> f32 {
+    if is_macos {
+        84.
+    } else {
+        10.
+    }
+}
+
 /// Computes the un-clamped left edge `x` coordinate for a top-bar dropdown menu.
 #[inline]
 const fn menu_anchor_x(menu: TopMenu, is_macos: bool) -> f32 {
-    let left_pad = if is_macos { 72. } else { 10. };
-    let file_x = left_pad + SIDEBAR_TOGGLE_WIDTH + TITLEBAR_GAP;
+    let file_x = titlebar_controls_start(is_macos) + SIDEBAR_TOGGLE_WIDTH + TITLEBAR_GAP;
     let view_x = file_x + FILE_MENU_WIDTH + TITLEBAR_GAP;
     let options_x = view_x + VIEW_MENU_WIDTH + TITLEBAR_GAP;
     match menu {
@@ -2229,8 +2238,7 @@ impl MdViewApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chrome = self.theme.chrome;
-        let is_macos = cfg!(target_os = "macos");
-        let left_pad = if is_macos { 72. } else { 10. };
+        let left_pad = titlebar_controls_start(cfg!(target_os = "macos"));
 
         // Only standalone reading puts the file name here instead of in a tab.
         let parent_hint = self
@@ -4789,10 +4797,25 @@ mod tests {
         assert_eq!(options, view + VIEW_MENU_WIDTH + TITLEBAR_GAP);
         assert_eq!(help, options + OPTIONS_MENU_WIDTH + TITLEBAR_GAP);
 
-        assert_eq!(menu_anchor_x(TopMenu::File, true) - file, 62.);
-        assert_eq!(menu_anchor_x(TopMenu::View, true) - view, 62.);
-        assert_eq!(menu_anchor_x(TopMenu::Options, true) - options, 62.);
-        assert_eq!(menu_anchor_x(TopMenu::Help, true) - help, 62.);
+        for menu in [
+            TopMenu::File,
+            TopMenu::View,
+            TopMenu::Options,
+            TopMenu::Help,
+        ] {
+            assert_eq!(
+                menu_anchor_x(menu, true) - titlebar_controls_start(true),
+                menu_anchor_x(menu, false) - titlebar_controls_start(false),
+            );
+        }
+    }
+
+    #[test]
+    fn macos_sidebar_toggle_clears_native_window_controls() {
+        // 12pt inset, three 14pt dots at 23pt center spacing on a Retina Mac.
+        let green_right = 12. + 2. * 23. + 14.;
+        assert_eq!(titlebar_controls_start(true) - green_right, 12.);
+        assert_eq!(titlebar_controls_start(false), 10.);
     }
 
     #[test]

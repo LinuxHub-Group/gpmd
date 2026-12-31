@@ -8,6 +8,7 @@ Known platform-specific quirks and GPUI `0.3.0` behaviors for `mdview`. Read thi
   - `MacWindowState::move_traffic_light` sizes `NSTitlebarContainerView` to `button_height + 2 * y` and sets each standard button's `origin.y = y` (vertically centered in that container).
   - With the ~16pt standard `NSWindowButton` frame height (12pt dot + 2pt top/bottom padding), `traffic_light_position = point(px(12.), px(9.5))` yields a 35pt container and 17.5pt center, matching the 35pt inner row above the 1px bottom border of our 36pt titlebar (`TITLEBAR_HEIGHT`).
   - Keep `traffic_light_position: None` on Windows and Linux so their window chrome is untouched.
+  - Horizontal spacing: GPUI preserves AppKit's button spacing. The green dot can reach x=72pt (144 backing pixels at 2×). `titlebar_controls_start` in `src/app.rs` starts the sidebar hit box at 84pt and also positions the menu dropdowns. Check the hover background and File menu alignment at Default and More Space, and after leaving full screen.
 - **Dock reopen after closing the last window (`src/main.rs`)**:
   - `QuitMode::Default` resolves to `QuitMode::Explicit` on macOS, so clicking the red close button keeps the app alive in the Dock (expected behavior).
   - `Application::on_reopen` must be registered to open a new window when `cx.windows().is_empty()` and call `cx.activate(true)`.

@@ -31,6 +31,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A recursive watcher refreshes library search even for notes inside collapsed folders. A manual refresh remains available for filesystems without reliable notifications.
 
 ### Fixed
+- macOS: leave extra space between the green window control and the sidebar toggle. Move the menu anchors with the buttons.
 - Keep readable siblings when a directory entry fails. Refresh replaced subtrees and hidden entries, handle watcher overflow, and check ancestor directories before listing.
 - Avoid assuming macOS temporary paths are link-free or that every volume accepts non-UTF-8 names in filesystem tests.
 - Use target-specific Unix no-follow flags, including ARM Linux and Darwin. Preserve Windows verbatim paths, pin directories and allow guarded note replacement without holding a competing write handle.
