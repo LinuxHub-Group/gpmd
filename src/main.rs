@@ -11,6 +11,7 @@ mod note_input;
 mod paste;
 mod render;
 mod scrollbar;
+mod search_highlights;
 mod selectable_text;
 mod settings;
 mod watch;

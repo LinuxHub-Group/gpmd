@@ -1,7 +1,7 @@
 //! Selectable rich-text GPUI element with mouse drag selection, double/triple-click,
 //! Shift-click extension, clickable link ranges, and zero idle redraws.
 
-use crate::app::SearchHighlights;
+use crate::search_highlights::SearchHighlights;
 use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
@@ -25,7 +25,7 @@ struct SelectionInner {
 
 /// Shared, cheaply cloneable selection controller decoupled from the parent view.
 ///
-/// Store one `TextSelection` on the root application state (e.g. `MdViewApp`) and pass
+/// Store one `TextSelection` on the root application state and pass
 /// clones to every [`SelectableText`] element. Only one selectable text block holds an
 /// active selection at a time; starting a new selection in another block clears the old one.
 #[derive(Clone, Debug, Default)]

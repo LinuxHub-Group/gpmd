@@ -19,14 +19,16 @@ use gpui::{
     Element, ElementId, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
     MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ShapedLine, SharedString,
-    StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, WeakEntity, Window,
+    StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window,
 };
 use mdview::markdown::{format_inline_math, TextSpan};
 use mdview::theme::Theme;
 
-use crate::app::{MdViewApp, SearchHighlights};
 use crate::diagram::{RichKind, RichRenderEntry, RichRenderKey};
-use crate::render::{hsla_from_rgb, hsla_from_rgba, RenderContext};
+use crate::render::{
+    hsla_from_rgb, hsla_from_rgba, RenderAction, RenderActionHandler, RenderContext,
+};
+use crate::search_highlights::SearchHighlights;
 use crate::selectable_text::{word_range_at, SelectionChangeHandler, TextSelection};
 
 /// Horizontal breathing room (logical px) placed on each side of an inline `RaTeX` formula so
@@ -124,13 +126,13 @@ pub struct InlineMathFlow {
     search: Option<SearchHighlights>,
     search_offsets: Vec<(Range<usize>, Range<usize>)>,
     on_selection_change: SelectionChangeHandler,
-    app: WeakEntity<MdViewApp>,
+    on_action: RenderActionHandler,
     computed: Rc<RefCell<Option<ComputedFlow>>>,
 }
 
 impl InlineMathFlow {
     /// Builds an [`InlineMathFlow`] from Markdown [`TextSpan`]s, queueing any cache-missed inline
-    /// LaTeX expressions on the background executor via [`MdViewApp::request_rich_render_sized`].
+    /// LaTeX expressions via [`RenderAction::RequestInlineMath`].
     #[allow(clippy::too_many_arguments)]
     pub fn from_spans(
         id: ElementId,
@@ -175,7 +177,7 @@ impl InlineMathFlow {
             search: ctx.search.clone(),
             search_offsets,
             on_selection_change: Rc::clone(&ctx.on_selection_change),
-            app: ctx.app.clone(),
+            on_action: Rc::clone(&ctx.on_action),
             computed: Rc::new(RefCell::new(None)),
         }
     }
@@ -500,7 +502,7 @@ impl Element for InlineMathFlow {
             .iter()
             .map(|l| (l.bounds, Arc::clone(&l.url)))
             .collect();
-        let app_up = self.app.clone();
+        let on_action = Rc::clone(&self.on_action);
 
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
@@ -514,10 +516,7 @@ impl Element for InlineMathFlow {
             }
             if is_click_without_drag {
                 if let Some((_, url)) = links.iter().find(|(b, _)| b.contains(&event.position)) {
-                    let target = url.to_string();
-                    let _ = app_up.update(cx, |view, cx| {
-                        view.handle_link(&target, window, cx);
-                    });
+                    on_action(RenderAction::OpenLink(url, window), cx);
                     cx.stop_propagation();
                 }
             }
@@ -699,37 +698,12 @@ fn build_flow_tokens(
             continue;
         }
         if span.math {
-            let key = RichRenderKey::new(
-                RichKind::InlineMath,
-                &span.text,
-                ctx.theme.mode,
-                font_size,
-            );
-            let entry = {
-                let mut cache = ctx.rich_render_cache.borrow_mut();
-                match cache.get(&key) {
-                    Some(existing) => existing,
-                    None => {
-                        if cache.mark_pending(key.clone()) {
-                            let app = ctx.app.clone();
-                            let src: Arc<str> = Arc::from(span.text.as_ref());
-                            let key_for_task = key.clone();
-                            gpui_cx.defer(move |cx| {
-                                let _ = app.update(cx, |view, cx| {
-                                    view.request_rich_render_sized(
-                                        block_ix,
-                                        key_for_task,
-                                        src,
-                                        font_size,
-                                        cx,
-                                    );
-                                });
-                            });
-                        }
-                        RichRenderEntry::Pending
-                    }
-                }
-            };
+            let key =
+                RichRenderKey::new(RichKind::InlineMath, &span.text, ctx.theme.mode, font_size);
+            let entry = ctx.rich_entry(key, gpui_cx, |key| {
+                let source = Arc::from(span.text.as_ref());
+                RenderAction::RequestInlineMath(block_ix, key, source, font_size)
+            });
 
             match entry {
                 RichRenderEntry::Ready {

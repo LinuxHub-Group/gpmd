@@ -56,7 +56,6 @@ use folder::{FolderBrowser, SidebarTab};
 
 #[path = "search.rs"]
 mod search;
-pub(crate) use search::SearchHighlights;
 
 actions!(
     mdview,
@@ -3619,7 +3618,20 @@ impl MdViewApp {
             rich_render_cache: Rc::clone(&self.rich_render_cache),
             rich_source_overrides: Rc::clone(&self.rich_source_overrides),
             image_path_cache: Rc::clone(&self.image_path_cache),
-            app: app_weak,
+            on_action: Rc::new(move |action, cx| {
+                use crate::render::RenderAction as A;
+                let _ = app_weak.update(cx, |view, cx| match action {
+                    A::OpenLink(url, window) => view.handle_link(url, window, cx),
+                    A::ToggleCodeWrap(id) => view.toggle_block_code_wrap(id, cx),
+                    A::CodeCopied(id) => view.mark_code_copied(id, cx),
+                    A::ToggleRichSource(ix) => view.toggle_rich_source_view(ix, cx),
+                    A::RichCopied(ix) => view.mark_rich_copied(ix, cx),
+                    A::RequestRichRender(ix, key, src) => view.request_rich_render(ix, key, src, cx),
+                    A::RequestInlineMath(ix, key, src, size) => {
+                        view.request_rich_render_sized(ix, key, src, size, cx)
+                    }
+                });
+            }),
         };
 
         let viewport: AnyElement = if let Some(path) = self.unsupported_file.as_ref() {
