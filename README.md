@@ -6,7 +6,8 @@
 
 A personal Markdown knowledge base built with **Rust** and **GPUI**. Open an ordinary folder, read first, edit notes when needed, and keep using your existing tools. There is no import step, background service, account or proprietary note format.
 
-> **Development build.** The knowledge-base features below are not part of the linked release binaries. Build this branch from source. The screenshot shows the earlier reader.
+> [!IMPORTANT]
+> **Experimental Branch (`exp/workspace`)**: This branch explores evolving `mdview` into a local-first Markdown knowledge workspace (potential full-featured sibling edition, name TBD) while `main` remains the strictly read-only, ultra-lightweight `mdview` viewer. Build this branch from source; see [docs/workspace-roadmap.md](docs/workspace-roadmap.md) for the dual-edition architecture plan and optimization priorities. The screenshot below shows the earlier reader.
 
 > [!NOTE]
 > **Pure Vibe Coding**: This repository is 100% vibe-coded with AI agents. It is shared as-is for exploration, learning, and daily lightweight reading—issues and PRs are welcome!
@@ -142,7 +143,18 @@ cargo test --release --lib benchmark_markdown_parse -- --ignored --nocapture
 - **Reading and personal notes, not an IDE**: no general code editing, shell, plugin platform, mandatory account or hosted vault. Use `Ctrl+E` / `Cmd+E` to hand off the on-disk file to a dedicated editor.
 - **No Electron / bundled browser runtime**: everything renders natively via GPUI with event-driven updates (0% idle CPU/GPU).
 
-### Development roadmap
+### Experimental TODO (`exp/workspace`)
+
+Active stabilization and optimization targets before deciding graduation into a dual-edition Cargo Workspace (see full technical plan in [docs/workspace-roadmap.md](docs/workspace-roadmap.md)):
+
+- [ ] **P0 — Multi-OS CI**: add Windows (`windows-latest`) and macOS (`macos-latest`) build + test jobs to `.github/workflows/ci.yml`.
+- [ ] **P0 — Windows file locking & atomic save**: verify and fix `LockedNote` (`file.try_lock()` / open handle) interacting with `ReplaceFileW` / `MoveFileExW` and `Dir::open` ancestor handles in `src/vault.rs` & `src/vault/fsutil.rs`.
+- [ ] **P0 — Linux ARM64 open flags**: remove hardcoded x86_64 `O_DIRECTORY`/`O_NOFOLLOW` octal constants in `src/paste/storage.rs` and `src/workspace/shelf.rs` (share the arch-aware helpers in `src/vault/fsutil.rs`).
+- [ ] **P1 — Native IME & clipboard**: verify CJK IME candidate windows (`src/note_input/`) and OS screenshot clipboard paste (`src/paste.rs`) natively on Windows and macOS.
+- [ ] **P1 — Sync-folder resilience & UI polish**: verify saving under OneDrive/iCloud/Dropbox/network mounts, keep single-file viewing distraction-free, and check Windows CJK font fallback in editor/dialogs.
+- [ ] **P2 — Dual-edition architecture prep**: reduce `MdViewApp` coupling and parameterize config/recovery directories to prepare for a future single-branch Cargo Workspace (`gpmd-core` + `gpmd-ui` → lightweight `mdview` + full-featured edition).
+
+### Completed on this branch
 
 - [x] Personal folder library, pinned and recent paths, tabs and navigation history
 - [x] Multilingual source editing, split preview, staged screenshots and TSV paste

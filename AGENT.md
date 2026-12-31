@@ -43,6 +43,7 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
   - `src/icons.rs` — embedded monochrome SVG `AssetSource` (`assets/icons/`).
 - **Packaging & CI**: `packaging/{macos,windows,linux}/`, `.github/workflows/{ci,release}.yml`.
 - **Platform & GPUI known pitfalls**: see `docs/platform-notes.md` (read only when working on OS integration, window chrome, packaging, or remote media).
+- **Experimental workspace roadmap (`exp/workspace`)**: see `docs/workspace-roadmap.md` for the dual-edition Cargo Workspace plan, P0/P1/P2 optimization priorities, and branch conventions.
 
 ## Performance & Architecture Invariants
 
