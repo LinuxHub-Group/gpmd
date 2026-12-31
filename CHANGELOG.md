@@ -5,7 +5,7 @@ All notable changes to `mdview` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.5.0] - 2026-12-31
 
 ### Added
 - **Tree-view folder browser with auto-refresh**: open a directory via **File → Open Folder…**, drag-and-drop, or CLI; expand nested folders lazily in a virtualized Zed/VSCode-style tree with indent guides, disclosure chevrons, Markdown (`M↓`) icons, and `notify`-backed auto-refresh (no manual refresh button or polling).
@@ -129,7 +129,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Heading Outline sidebar, `#anchor` jumps, relative `.md` links, drag-and-drop file loading, local image rendering with `[alt]` fallback, and TOML config persistence.
 - Cross-platform release builds for Windows, macOS, and Linux.
 
-[Unreleased]: https://github.com/LinuxHub-Group/gpmd/compare/v0.4.2...HEAD
+[Unreleased]: https://github.com/LinuxHub-Group/gpmd/compare/v0.5.0...HEAD
+[0.5.0]: https://github.com/LinuxHub-Group/gpmd/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/LinuxHub-Group/gpmd/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/LinuxHub-Group/gpmd/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/LinuxHub-Group/gpmd/compare/v0.3.1...v0.4.0
