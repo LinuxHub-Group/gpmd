@@ -1,0 +1,519 @@
+//! Blocking persistence for worker threads. Only `.md` notes are editable.
+//!
+//! A writer locks the opened file and checks both its identity and its bytes,
+//! including a final check *after* staging and syncing any recovery data.
+//! Save exchanges the entry (Windows: ReplaceFile with backup). Trash moves it
+//! aside exclusively. Both check what was actually displaced before cleanup.
+//! If a race is detected, report the recovery directory, never blindly roll
+//! back over the current pathname. A failed operation may have published.
+//!
+//! Advisory locks cannot fence writers with existing handles. In particular,
+//! POSIX has no conditional unlink: cleanup assumes other processes don't
+//! tamper with a fresh, private transaction directory or write through an old
+//! descriptor after verification. Unix transaction directories are mode 0700;
+//! Windows inherits the parent ACL. Call on a worker, not the UI thread.
+
+mod fsutil;
+mod recovery;
+#[cfg(test)]
+mod tests;
+
+use fsutil::{absolute, child_name, dir_of, open_file, Dir, Identity};
+pub use recovery::{
+    backup_draft, discard_draft, discard_recovered_draft, has_draft, recovery, restore, Kind,
+    Record,
+};
+use sha2::{Digest, Sha256};
+use std::fs::{self, File};
+use std::io::{self, Read, Result, Seek, Write};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tempfile::NamedTempFile;
+
+const MAX_NOTE: usize = 32 * 1024 * 1024;
+const BOM: &[u8] = b"\xef\xbb\xbf";
+const CONFLICT: &str = "Note changed on disk. Keep your draft and reload or save a copy.";
+
+fn require(ok: bool, message: &'static str) -> Result<()> {
+    if ok {
+        Ok(())
+    } else {
+        Err(io::Error::other(message))
+    }
+}
+
+fn markdown(path: &Path) -> Result<()> {
+    require(
+        path.extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md")),
+        "Only .md notes can be edited",
+    )
+}
+
+fn plain_text(text: &str) -> bool {
+    !text
+        .chars()
+        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
+}
+
+#[derive(Clone, Debug)]
+pub struct Snapshot {
+    pub text: Arc<str>,
+    pub read_only: Option<String>,
+    path: PathBuf,
+    identity: Option<Identity>,
+    // Deliberately not part of same_version: identical reads in two tabs
+    // must have independent backup slots, while worker clones share one.
+    slot: String,
+    digest: [u8; 32],
+    lossy: bool,
+    bom: bool,
+    crlf: bool,
+}
+
+/// Open a real regular file without following links or blocking on a FIFO.
+/// Preview remains available for read-only files, hard links and non-editable
+/// encodings. No metadata directory is created. Regular disk I/O can block.
+pub fn read(path: &Path) -> Result<Snapshot> {
+    let path = absolute(path)?;
+    let dir = Dir::open(dir_of(&path)?)?;
+    let entry = dir.child(&path)?;
+    let editable = markdown(&path).and_then(|()| dir.writable());
+    let (mut file, editable) = fsutil::open_preview(&entry, editable)?;
+    let before = file.metadata()?;
+    let limit = MAX_NOTE as u64;
+    const TOO_LARGE: &str = "Note exceeds the 32 MiB reading limit";
+    require(before.len() <= limit, TOO_LARGE)?;
+    let mut bytes = Vec::with_capacity(before.len() as usize);
+    Read::by_ref(&mut file)
+        .take(limit)
+        .read_to_end(&mut bytes)?;
+    require(file.read(&mut [0])? == 0, TOO_LARGE)?;
+    require(bytes.len() as u64 == before.len(), CONFLICT)?;
+    fsutil::check_read(&entry, &before, &file.metadata()?)?;
+    dir.check()?;
+    Ok(Snapshot::decode(&path, bytes, |_| {
+        editable?;
+        fsutil::identity(&file, true)
+    }))
+}
+
+impl Snapshot {
+    /// For caller-supplied bytes. Prefer `read` for files on disk: this
+    /// compatibility constructor can only stat the entry after the fact.
+    pub fn from_bytes(path: &Path, bytes: Vec<u8>) -> Self {
+        Self::decode(path, bytes, |path| {
+            let dir = Dir::open(dir_of(path)?)?;
+            dir.writable()?;
+            Ok(open_file(&dir.child(path)?, true)?.1)
+        })
+    }
+
+    fn decode(
+        path: &Path,
+        bytes: Vec<u8>,
+        identify: impl FnOnce(&Path) -> Result<Identity>,
+    ) -> Self {
+        let bom = bytes.starts_with(BOM);
+        let body = bytes.strip_prefix(BOM).unwrap_or(&bytes);
+        let raw = String::from_utf8_lossy(body);
+        let lossy = matches!(raw, std::borrow::Cow::Owned(_));
+        let crlf = raw.contains("\r\n");
+        let normalized = if crlf {
+            raw.replace("\r\n", "\n").into()
+        } else {
+            raw
+        };
+        let editable = (|| {
+            markdown(path)?;
+            require(
+                bytes.len() <= MAX_NOTE,
+                "Note exceeds the 32 MiB editing limit",
+            )?;
+            require(!lossy, "Not valid UTF-8")?;
+            require(plain_text(&normalized), "Binary or control characters")?;
+            require(
+                !normalized.contains('\r')
+                    && (!crlf
+                        || normalized.matches('\n').count()
+                            == body.iter().filter(|&&b| b == b'\r').count()),
+                "Mixed line endings or standalone CR",
+            )?;
+            let path = absolute(path)?;
+            let identity = identify(&path)?;
+            Ok::<_, io::Error>((path, identity))
+        })();
+        let (path, identity, read_only) = match editable {
+            Ok((path, id)) => (path, Some(id), None),
+            Err(e) => (path.to_owned(), None, Some(e.to_string())),
+        };
+        let text = if normalized.contains('\r') {
+            Arc::from(normalized.replace('\r', "\n"))
+        } else {
+            Arc::from(normalized.as_ref())
+        };
+        Self {
+            text,
+            read_only,
+            path,
+            identity,
+            slot: recovery::unique(),
+            digest: Sha256::digest(&bytes).into(),
+            lossy,
+            bom,
+            crlf,
+        }
+    }
+
+    /// Rebind after a successful exclusive rename, without I/O. Keep the old
+    /// identity and digest so a later external replacement still conflicts.
+    pub fn renamed(&self, new_path: &Path) -> Self {
+        let mut updated = Self {
+            slot: recovery::unique(),
+            ..self.clone()
+        };
+        match absolute(new_path).and_then(|p| {
+            markdown(&p)?;
+            Ok(p)
+        }) {
+            Ok(path) => updated.path = path,
+            Err(err) => {
+                updated.path = new_path.to_owned();
+                updated.identity = None;
+                updated.read_only = Some(err.to_string());
+            }
+        }
+        updated
+    }
+
+    pub fn same_version(&self, other: &Self) -> bool {
+        self.digest == other.digest
+            && self.path == other.path
+            && self.identity == other.identity
+            && self.read_only == other.read_only
+    }
+
+    pub fn lossy(&self) -> bool {
+        self.lossy
+    }
+
+    fn check_path(&self, path: &Path) -> Result<Identity> {
+        markdown(path)?;
+        require(
+            self.path == path && self.read_only.is_none(),
+            "Read-only note or wrong snapshot",
+        )?;
+        self.identity
+            .ok_or_else(|| io::Error::other("Not an editable note"))
+    }
+
+    fn encode(&self, text: &str) -> Result<Vec<u8>> {
+        encode(text, self.bom, self.crlf)
+    }
+}
+
+fn encode(text: &str, bom: bool, crlf: bool) -> Result<Vec<u8>> {
+    require(
+        text.len() <= MAX_NOTE && plain_text(text),
+        "Invalid or oversized note",
+    )?;
+    let lf = text.replace("\r\n", "\n");
+    require(!lf.contains('\r'), "Standalone CR is not supported")?;
+    let mut bytes = Vec::new();
+    if bom {
+        bytes.extend_from_slice(BOM);
+    }
+    if crlf {
+        bytes.extend_from_slice(lf.replace('\n', "\r\n").as_bytes());
+    } else {
+        bytes.extend_from_slice(lf.as_bytes());
+    }
+    require(bytes.len() <= MAX_NOTE, "Note exceeds 32 MiB")?;
+    Ok(bytes)
+}
+
+fn verify_bytes(file: &mut File, bytes: &[u8]) -> Result<()> {
+    file.rewind()?;
+    let mut buf = [0u8; 16384];
+    for expected in bytes.chunks(buf.len()) {
+        file.read_exact(&mut buf[..expected.len()])?;
+        require(expected == &buf[..expected.len()], CONFLICT)?;
+    }
+    require(file.read(&mut buf)? == 0, CONFLICT)
+}
+
+/// Never truncate the original, including on disk-full, permission or sync errors.
+fn staged(dir: &Dir, data: &[u8]) -> Result<NamedTempFile> {
+    dir.writable()?;
+    let mut tmp = NamedTempFile::new_in(dir.location())?;
+    tmp.write_all(data)?;
+    tmp.as_file().sync_all()?;
+    Ok(tmp)
+}
+
+fn create_file(dir: &Dir, dest: &Path, data: &[u8]) -> Result<()> {
+    let path = dir.child(dest)?;
+    // Avoid repeatedly staging a large payload when choosing a free name.
+    // persist_noclobber, not this fast path, enforces exclusivity.
+    match fs::symlink_metadata(&path) {
+        Ok(_) => return Err(io::ErrorKind::AlreadyExists.into()),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (),
+        Err(err) => return Err(err),
+    }
+    let mut tmp = staged(dir, data)?;
+    fsutil::check_stage(&mut tmp)?;
+    dir.check()?;
+    tmp.persist_noclobber(path).map_err(|e| e.error)?;
+    dir.sync()
+}
+
+struct LockedNote<'a> {
+    dir: Dir,
+    source: PathBuf,
+    file: File,
+    base: &'a Snapshot,
+    original: Vec<u8>,
+}
+
+impl<'a> LockedNote<'a> {
+    fn open(path: &Path, base: &'a Snapshot) -> Result<Self> {
+        let identity = base.check_path(path)?;
+        let dir = Dir::open(dir_of(path)?)?;
+        dir.writable()?;
+        let source = dir.child(path)?;
+        let (file, current) = open_file(&source, true)?;
+        require(identity == current, CONFLICT)?;
+        file.try_lock()
+            .map_err(|e| io::Error::other(format!("Cannot lock note: {e}")))?;
+        let original = base.encode(&base.text)?;
+        require(
+            <[u8; 32]>::from(Sha256::digest(&original)) == base.digest,
+            CONFLICT,
+        )?;
+        let mut note = Self {
+            dir,
+            source,
+            file,
+            base,
+            original,
+        };
+        note.verify()?;
+        Ok(note)
+    }
+
+    fn verify(&mut self) -> Result<()> {
+        verify_bytes(&mut self.file, &self.original)?;
+        self.dir.check()?;
+        self.dir.writable()?;
+        let (_, current) = open_file(&self.source, true)?;
+        require(Some(current) == self.base.identity, CONFLICT)
+    }
+
+    /// A private, same-filesystem workspace for atomic moves. Never use
+    /// TempDir's recursive cleanup: this directory may now hold someone
+    /// else's last copy, including a directory or symlink swapped into place.
+    fn transaction<T>(mut self, operation: impl FnOnce(&mut Self, &Dir) -> Result<T>) -> Result<T> {
+        let path = self
+            .base
+            .path
+            .with_file_name(format!("mdview-recover-{}", recovery::unique()));
+        let location = self.dir.child(&path)?;
+        self.dir.check()?;
+        let mut builder = fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&location)?;
+        let work = Dir::open(&path)?;
+        let result = (|| {
+            self.dir.check()?;
+            work.check_private()?;
+            self.dir.sync()?;
+            operation(&mut self, &work)
+        })();
+        // Do not even remove an empty directory if the name has changed.
+        work.check().map_err(|e| {
+            io::Error::other(format!(
+                "Transaction folder changed: {}: {e}",
+                path.display()
+            ))
+        })?;
+        // Close the displaced file first (pending deletion on Windows).
+        drop(self.file);
+        drop(work);
+        match fs::remove_dir(&location) {
+            Ok(()) => {
+                self.dir.sync()?;
+                result
+            }
+            Err(err) => {
+                let reason = result.err().unwrap_or(err);
+                Err(io::Error::other(format!(
+                    "{reason}. Check the original path and preserved files in {}",
+                    path.display()
+                )))
+            }
+        }
+    }
+
+    fn verify_moved(&mut self, entry: &Path) -> Result<()> {
+        // The locked handle remains open through the move. Read from that
+        // handle (Windows locks prevent reads through a second handle), and
+        // require the moved name still to designate that exact file.
+        require(
+            Some(open_file(entry, false)?.1) == self.base.identity,
+            CONFLICT,
+        )?;
+        let before = self.file.metadata()?;
+        verify_bytes(&mut self.file, &self.original)?;
+        fsutil::check_read(entry, &before, &self.file.metadata()?)?;
+        require(
+            Some(open_file(entry, false)?.1) == self.base.identity,
+            CONFLICT,
+        )
+    }
+
+    fn finish_move(&mut self, work: &Dir, displaced: &Path) -> Result<()> {
+        work.check_private()?;
+        self.dir.check()?;
+        work.sync()?;
+        self.dir.sync()?;
+        self.verify_moved(displaced)?;
+        // Never unlink the user's path. The moved entry is in our private
+        // workspace, and its exact contents are already durable in recovery.
+        fs::remove_file(displaced)?;
+        work.sync()
+    }
+
+    fn move_to_trash(&mut self, work: &Dir) -> Result<()> {
+        let displaced = work.location().join("original.md");
+        fsutil::rename_new(&self.source, &displaced)?;
+        self.finish_move(work, &displaced)
+    }
+
+    fn exchange(&mut self, work: &Dir, tmp: NamedTempFile, bytes: &[u8]) -> Result<Snapshot> {
+        let staged_id = fsutil::identity(tmp.as_file(), true)?;
+        let displaced = fsutil::replace(tmp, &self.source)?;
+        let result = read(&self.base.path)?;
+        require(
+            result.identity == Some(staged_id)
+                && result.digest == <[u8; 32]>::from(Sha256::digest(bytes)),
+            CONFLICT,
+        )?;
+        self.finish_move(work, &displaced)?;
+        Ok(result)
+    }
+}
+
+pub fn save(path: &Path, base: &Snapshot, text: &str) -> Result<Snapshot> {
+    save_with(path, base, text, || Ok(()))
+}
+
+/// Publish referenced attachments only after successful preflight, while the
+/// note is locked. A callback error aborts the note write. If the final check
+/// then conflicts, attachments already published are not deleted or rolled back.
+pub fn save_with(
+    path: &Path,
+    base: &Snapshot,
+    text: &str,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<Snapshot> {
+    let path = absolute(path)?;
+    let mut note = LockedNote::open(&path, base)?;
+    let bytes = base.encode(text)?;
+    if bytes == note.original {
+        publish()?;
+        note.verify()?;
+        return Ok(base.renamed(&path));
+    }
+    note.transaction(|note, work| {
+        let mut tmp = tempfile::Builder::new()
+            .prefix("note-")
+            .suffix(".md")
+            .tempfile_in(work.location())?;
+        tmp.write_all(&bytes)?;
+        fsutil::copy_permissions(&note.file, tmp.as_file())?;
+        tmp.as_file().sync_all()?;
+        verify_bytes(tmp.as_file_mut(), &bytes)?;
+        fsutil::check_stage(&mut tmp)?;
+        let prepared = fsutil::identity(tmp.as_file(), true)?;
+        // Don't hold the recovery-store lock while calling external code.
+        recovery::Store::open()?.archive(&path, Kind::History, &note.original)?;
+        note.verify()?;
+        // Never drop-clean an entry modified by another program during
+        // attachment publication, even if the callback itself fails.
+        tmp.disable_cleanup(true);
+        let published = publish();
+        work.check_private()?;
+        fsutil::check_stage(&mut tmp)?;
+        require(fsutil::identity(tmp.as_file(), true)? == prepared, CONFLICT)?;
+        verify_bytes(tmp.as_file_mut(), &bytes)?;
+        tmp.disable_cleanup(false);
+        published?;
+        note.verify()?;
+        fsutil::check_stage(&mut tmp)?;
+        note.exchange(work, tmp, &bytes)
+    })
+}
+
+fn inside(root: &Path, path: &Path) -> Result<PathBuf> {
+    let root = absolute(root)?;
+    let path = absolute(path)?;
+    require(path.starts_with(&root), "Outside the selected library")?;
+    Dir::open(&root)?;
+    Ok(path)
+}
+
+pub fn note_name(title: &str) -> Result<String> {
+    let title = child_name(title)?;
+    let name = if title.to_ascii_lowercase().ends_with(".md") {
+        child_name(&title[..title.len() - 3])?;
+        title.to_owned()
+    } else {
+        format!("{title}.md")
+    };
+    require(name.len() <= 255, "Note name is too long")?;
+    Ok(name)
+}
+
+pub fn create_note(root: &Path, dir: &Path, title: &str, text: &str) -> Result<PathBuf> {
+    let parent = inside(root, dir)?;
+    let dest = parent.join(note_name(title)?);
+    create_file(&Dir::open(&parent)?, &dest, &encode(text, false, false)?)?;
+    Ok(dest)
+}
+
+pub fn create_folder(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
+    let parent = inside(root, dir)?;
+    let dir = Dir::open(&parent)?;
+    let dest = parent.join(child_name(name)?);
+    dir.writable()?;
+    fs::create_dir(dir.child(&dest)?)?;
+    dir.sync()?;
+    Ok(dest)
+}
+
+pub fn rename_note(root: &Path, path: &Path, title: &str, base: &Snapshot) -> Result<PathBuf> {
+    let path = inside(root, path)?;
+    let dest = path.with_file_name(note_name(title)?);
+    let mut note = LockedNote::open(&path, base)?;
+    let moved = note.dir.child(&dest)?;
+    fsutil::rename_new(&note.source, &moved)?;
+    note.dir.sync()?;
+    note.verify_moved(&moved)
+        .map_err(|e| io::Error::other(format!("Rename conflict. Check {}: {e}", dest.display())))?;
+    Ok(dest)
+}
+
+pub fn trash_note(root: &Path, path: &Path, base: &Snapshot) -> Result<()> {
+    let path = inside(root, path)?;
+    let note = LockedNote::open(&path, base)?;
+    let store = recovery::Store::open()?;
+    store.archive(&path, Kind::Trash, &note.original)?;
+    note.transaction(|note, work| {
+        note.verify()?;
+        note.move_to_trash(work)
+    })
+}

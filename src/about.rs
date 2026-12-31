@@ -21,6 +21,9 @@ pub const GITHUB_ISSUES_URL: &str = "https://github.com/Xakura/mdview/issues";
 /// Package version compiled into the binary.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
+/// Product description shown beneath the app name and version.
+const APP_DESCRIPTION: &str = "A native local Markdown knowledge base.";
+
 /// GPUI version displayed in the About metadata card.
 pub const GPUI_VERSION: &str = "0.3.0";
 
@@ -35,6 +38,7 @@ pub enum HelpModal {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ShortcutRow {
     pub label: &'static str,
+    /// Empty for instructional text that has no keyboard binding.
     pub keys: Vec<String>,
 }
 
@@ -49,79 +53,86 @@ pub struct ShortcutGroup {
 /// `keybindings` and formatted for the target OS.
 pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<ShortcutGroup> {
     let mod_key = if is_macos { "Cmd" } else { "Ctrl" };
-    let action_keys = |action: KeyAction, extra_when_default: Option<&str>| {
-        let mut keys = vec![keybindings.display_for_os(action, is_macos)];
-        if !keybindings.is_overridden(action) {
-            if let Some(extra) = extra_when_default {
-                keys.push(extra.to_string());
-            }
-        }
-        keys
+    let action = |action: KeyAction| ShortcutRow {
+        label: action.label(),
+        keys: vec![keybindings.display_for_os(action, is_macos)],
     };
-
-    let zoom_plus_alias = format!("{mod_key}++");
+    let with_alias = |binding: KeyAction, alias: &str, label: &str| {
+        let mut row = action(binding);
+        if !keybindings.is_overridden(binding) && !keybindings.is_keystroke_in_use(alias, is_macos)
+        {
+            row.keys.push(label.into());
+        }
+        row
+    };
+    let zoom_plus = if is_macos { "cmd-+" } else { "ctrl-+" };
 
     vec![
         ShortcutGroup {
-            title: "FILE & APP",
+            title: "NOTES & LIBRARY",
             rows: vec![
+                action(KeyAction::NewNote),
+                action(KeyAction::NewFolder),
+                action(KeyAction::OpenFile),
+                action(KeyAction::SaveNote),
+                action(KeyAction::CloseNote),
+                action(KeyAction::SearchLibrary),
+                action(KeyAction::Back),
+                action(KeyAction::Forward),
+                action(KeyAction::Recovery),
+                action(KeyAction::EditFile),
+                action(KeyAction::ReloadFile),
+            ],
+        },
+        ShortcutGroup {
+            title: "SOURCE EDITOR",
+            rows: vec![
+                action(KeyAction::CycleView),
                 ShortcutRow {
-                    label: KeyAction::OpenFile.label(),
-                    keys: action_keys(KeyAction::OpenFile, None),
+                    label: "Undo",
+                    keys: vec![format!("{mod_key}+Z")],
                 },
                 ShortcutRow {
-                    label: KeyAction::EditFile.label(),
-                    keys: action_keys(KeyAction::EditFile, None),
+                    label: "Redo",
+                    keys: vec![format!("{mod_key}+Shift+Z"), format!("{mod_key}+Y")],
                 },
                 ShortcutRow {
-                    label: KeyAction::ReloadFile.label(),
-                    keys: action_keys(KeyAction::ReloadFile, None),
+                    label: "Indent / outdent",
+                    keys: vec!["Tab".into(), "Shift+Tab".into()],
                 },
                 ShortcutRow {
-                    label: KeyAction::ToggleSettings.label(),
-                    keys: action_keys(KeyAction::ToggleSettings, None),
+                    label: "Select all",
+                    keys: vec![format!("{mod_key}+A")],
                 },
                 ShortcutRow {
-                    label: KeyAction::Quit.label(),
-                    keys: action_keys(KeyAction::Quit, None),
+                    label: "Cut selected text",
+                    keys: vec![format!("{mod_key}+X")],
+                },
+                ShortcutRow {
+                    label: "Paste text or image",
+                    keys: vec![format!("{mod_key}+V")],
+                },
+                ShortcutRow {
+                    label: "Paste as plain text",
+                    keys: vec![format!("{mod_key}+Shift+V")],
+                },
+                ShortcutRow {
+                    label: "For tab-separated cells, choose Paste table on the Source toolbar.",
+                    keys: Vec::new(),
                 },
             ],
         },
         ShortcutGroup {
             title: "VIEW & NAVIGATION",
             rows: vec![
-                ShortcutRow {
-                    label: KeyAction::ToggleOutline.label(),
-                    keys: action_keys(KeyAction::ToggleOutline, None),
-                },
-                ShortcutRow {
-                    label: KeyAction::ToggleTheme.label(),
-                    keys: action_keys(KeyAction::ToggleTheme, None),
-                },
-                ShortcutRow {
-                    label: KeyAction::ToggleCodeWrap.label(),
-                    keys: action_keys(KeyAction::ToggleCodeWrap, None),
-                },
-                ShortcutRow {
-                    label: KeyAction::ZoomIn.label(),
-                    keys: action_keys(KeyAction::ZoomIn, Some(&zoom_plus_alias)),
-                },
-                ShortcutRow {
-                    label: KeyAction::ZoomOut.label(),
-                    keys: action_keys(KeyAction::ZoomOut, None),
-                },
-                ShortcutRow {
-                    label: KeyAction::ResetZoom.label(),
-                    keys: action_keys(KeyAction::ResetZoom, None),
-                },
-                ShortcutRow {
-                    label: KeyAction::ScrollToTop.label(),
-                    keys: action_keys(KeyAction::ScrollToTop, Some("g")),
-                },
-                ShortcutRow {
-                    label: KeyAction::ScrollToBottom.label(),
-                    keys: action_keys(KeyAction::ScrollToBottom, Some("Shift+G")),
-                },
+                action(KeyAction::ToggleOutline),
+                action(KeyAction::ToggleTheme),
+                action(KeyAction::ToggleCodeWrap),
+                with_alias(KeyAction::ZoomIn, zoom_plus, &format!("{mod_key}++")),
+                action(KeyAction::ZoomOut),
+                action(KeyAction::ResetZoom),
+                with_alias(KeyAction::ScrollToTop, "g", "g"),
+                with_alias(KeyAction::ScrollToBottom, "shift-g", "Shift+G"),
                 ShortcutRow {
                     label: "Page down / up",
                     keys: vec!["PageDown".to_string(), "PageUp".to_string()],
@@ -133,12 +144,9 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             ],
         },
         ShortcutGroup {
-            title: "SELECTION & OVERLAYS",
+            title: "FIND & SELECTION",
             rows: vec![
-                ShortcutRow {
-                    label: KeyAction::Find.label(),
-                    keys: action_keys(KeyAction::Find, None),
-                },
+                action(KeyAction::Find),
                 ShortcutRow {
                     label: "Next / previous match in Find",
                     keys: vec!["Enter".into(), "Shift+Enter".into()],
@@ -147,10 +155,17 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     label: "Copy selected text",
                     keys: vec![format!("{mod_key}+C")],
                 },
+            ],
+        },
+        ShortcutGroup {
+            title: "APP",
+            rows: vec![
+                action(KeyAction::ToggleSettings),
                 ShortcutRow {
                     label: "Close menu, modal, or selection",
                     keys: vec!["Esc".to_string()],
                 },
+                action(KeyAction::Quit),
             ],
         },
     ]
@@ -179,6 +194,7 @@ pub fn render_about_modal(
             .px(px(14.))
             .py(px(9.))
             .flex()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .gap(px(12.))
@@ -242,7 +258,7 @@ pub fn render_about_modal(
             div()
                 .text_size(px(12.5))
                 .text_color(hsla_from_rgb(chrome.text_muted))
-                .child("Read-only Markdown viewer with folders, Find and live reload."),
+                .child(APP_DESCRIPTION),
         )
         .child(
             div()
@@ -336,7 +352,13 @@ pub fn render_about_modal(
         "Version, license, and project links",
         theme,
         on_close,
-        body,
+        div()
+            .id("about-modal-body")
+            .min_h_0()
+            .w_full()
+            .overflow_y_scroll()
+            .child(body)
+            .into_any_element(),
         footer,
     )
 }
@@ -384,9 +406,11 @@ pub fn render_shortcuts_modal(
                 );
             }
 
+            let is_hint = row.keys.is_empty();
             let mut keycaps = div()
-                .flex_shrink_0()
+                .max_w(relative(1.0))
                 .flex()
+                .flex_wrap()
                 .items_center()
                 .gap(px(4.));
 
@@ -408,6 +432,7 @@ pub fn render_shortcuts_modal(
                     .px(px(12.))
                     .py(px(7.))
                     .flex()
+                    .flex_wrap()
                     .items_center()
                     .justify_between()
                     .gap(px(12.))
@@ -415,16 +440,21 @@ pub fn render_shortcuts_modal(
                         div()
                             .min_w_0()
                             .text_size(px(12.))
-                            .text_color(hsla_from_rgb(chrome.text))
+                            .text_color(hsla_from_rgb(if is_hint {
+                                chrome.text_muted
+                            } else {
+                                chrome.text
+                            }))
                             .child(row.label),
                     )
-                    .child(keycaps),
+                    .when(!is_hint, |row| row.child(keycaps)),
             );
         }
 
         body = body.child(
             div()
                 .w_full()
+                .flex_shrink_0()
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -471,7 +501,7 @@ pub fn render_shortcuts_modal(
         500.,
         Some(560.),
         "Keyboard Shortcuts",
-        "All keyboard bindings active across mdview",
+        "Notes, editing and navigation",
         theme,
         on_close,
         body.into_any_element(),
@@ -538,9 +568,10 @@ fn modal_shell(
         .child(
             div()
                 .w_full()
-                .h(px(52.))
+                .min_h(px(52.))
                 .flex_shrink_0()
                 .px(px(18.))
+                .py(px(6.))
                 .flex()
                 .items_center()
                 .justify_between()
@@ -551,6 +582,7 @@ fn modal_shell(
                 .border_color(hsla_from_rgb(chrome.border_subtle))
                 .child(
                     div()
+                        .min_w_0()
                         .flex()
                         .flex_col()
                         .gap(px(1.))
@@ -570,6 +602,7 @@ fn modal_shell(
                 )
                 .child(
                     div()
+                        .flex_shrink_0()
                         .flex()
                         .items_center()
                         .gap(px(8.))
@@ -680,6 +713,10 @@ fn close_button(id: &'static str, theme: Theme, on_close: ModalCloseCallback) ->
 mod tests {
     use super::*;
 
+    fn keys_for<'a>(rows: &'a [ShortcutRow], label: &str) -> &'a [String] {
+        &rows.iter().find(|row| row.label == label).unwrap().keys
+    }
+
     #[test]
     fn shortcut_groups_cover_all_bound_actions() {
         let kb = Keybindings::default();
@@ -688,23 +725,15 @@ mod tests {
             .iter()
             .flat_map(|g| g.rows.iter().map(|r| r.label))
             .collect();
-        assert_eq!(labels.len(), 19);
+        for action in KeyAction::ALL {
+            let count = labels
+                .iter()
+                .filter(|&&label| label == action.label())
+                .count();
+            assert_eq!(count, 1, "expected exactly one shortcut for {action:?}");
+        }
         for expected in [
-            "Open Markdown file",
-            "Edit in external editor",
-            "Reload current file",
-            "Find in document",
             "Next / previous match in Find",
-            "Open Settings",
-            "Quit mdview",
-            "Toggle sidebar",
-            "Toggle Light / Dark theme",
-            "Toggle code line wrap",
-            "Zoom in",
-            "Zoom out",
-            "Reset zoom",
-            "Scroll to top",
-            "Scroll to bottom",
             "Page down / up",
             "Scroll down / up",
             "Copy selected text",
@@ -712,6 +741,39 @@ mod tests {
         ] {
             assert!(labels.contains(&expected), "missing shortcut: {expected}");
         }
+    }
+
+    #[test]
+    fn source_editing_shortcuts_use_platform_keys_and_explain_table_paste() {
+        for (is_macos, modifier) in [(false, "Ctrl"), (true, "Cmd")] {
+            let source = shortcut_groups(&Keybindings::default(), is_macos)
+                .into_iter()
+                .find(|group| group.title == "SOURCE EDITOR")
+                .unwrap();
+            assert_eq!(keys_for(&source.rows, "Undo"), &[format!("{modifier}+Z")]);
+            assert!(keys_for(&source.rows, "Redo").contains(&format!("{modifier}+Shift+Z")));
+            assert_eq!(
+                keys_for(&source.rows, "Indent / outdent"),
+                &["Tab", "Shift+Tab"]
+            );
+            assert!(source.rows.iter().any(|row| {
+                row.label.contains("Paste table")
+                    && row.label.contains("Source toolbar")
+                    && row.keys.is_empty()
+            }));
+        }
+    }
+
+    #[test]
+    fn overridden_library_action_takes_precedence_over_navigation_alias() {
+        let mut kb = Keybindings::default();
+        kb.set(KeyAction::SearchLibrary, "g", false).unwrap();
+        let rows: Vec<_> = shortcut_groups(&kb, false)
+            .into_iter()
+            .flat_map(|group| group.rows)
+            .collect();
+        assert_eq!(keys_for(&rows, KeyAction::SearchLibrary.label()), &["G"]);
+        assert_eq!(keys_for(&rows, KeyAction::ScrollToTop.label()), &["Home"]);
     }
 
     #[test]
@@ -749,6 +811,7 @@ mod tests {
 
     #[test]
     fn metadata_constants_match_package_and_repo() {
+        assert!(APP_DESCRIPTION.contains("native local Markdown knowledge base"));
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
         assert!(!APP_VERSION.is_empty());
         assert_eq!(GITHUB_REPO_URL, "https://github.com/Xakura/mdview");

@@ -17,6 +17,8 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
 
 - **Core library (`src/lib.rs`, no GPUI dependency)**:
   - `src/markdown.rs` — GFM parser producing flat, virtualizable `Document` / `Block` / `TextSpan` (inline images degrade to links).
+  - `src/catalog.rs` — cancellable library scans for names, text, tags and backlinks.
+  - `src/vault.rs`, `src/vault/` — worker-only bounded reads, versioned `.md` saves, filesystem guards and recovery records.
   - `src/highlight.rs` — zero-dependency syntax tokenizer for code blocks.
   - `src/theme.rs` — Light/Dark GitHub + Zed chrome pure RGB palettes.
   - `src/config.rs` — zero-dependency atomic `config.toml` persistence.
@@ -25,7 +27,10 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
 - **GPUI desktop app**:
   - `src/main.rs` — CLI args, window creation, app lifecycle hooks, and OS file-open dispatch.
   - `src/app.rs` — `MdViewApp`, titlebar & menus, Files/Outline sidebar, status bar, async file loader, `WELCOME_MARKDOWN`.
-  - `src/folder.rs` — async single-level directory scanner and virtualized Files sidebar tab.
+  - `src/folder.rs`, `src/folder/` — lazy tree, recursive watch, library search and file menus.
+  - `src/workspace/` — tabs, shelf, navigation, toolbars, dialogs, preview updates, guarded file operations and draft lifecycle. Never auto-evict a dirty tab or publish background edits to an original note.
+  - `src/note_input.rs`, `src/note_input/` — native source and prompt input, UTF-16 IME, edit buffer and virtual viewport.
+  - `src/paste.rs`, `src/paste/` — text, TSV, bounded image staging and publication.
   - `src/search.rs` — background streaming KMP in-document search, `EntityInputHandler` IME input, and match highlighting.
   - `src/watch.rs` — native parent-directory `notify` watcher with coalesced live reload.
   - `src/render.rs` — virtualized block renderers, bounded caches (`HighlightCache`, `InlineRenderCache`, `ImagePathCache`), and `resolve_local_image_path`.

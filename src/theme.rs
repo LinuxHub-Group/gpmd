@@ -295,7 +295,7 @@ impl Theme {
                 border_subtle: Rgb::new(0x21262D),
                 text: Rgb::new(0xE6EDF3),
                 text_muted: Rgb::new(0x8B949E),
-                accent: Rgb::new(0x2F81F7),
+                accent: Rgb::new(0x58A6FF),
                 hover_bg: Rgb::new(0x21262D),
                 active_bg: Rgb::new(0x30363D),
                 selection_bg: Rgb::new(0x264F78),

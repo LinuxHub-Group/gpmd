@@ -8,10 +8,19 @@ use std::collections::BTreeMap;
 /// Every user-customizable keyboard action in `mdview`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum KeyAction {
+    NewNote,
+    NewFolder,
     OpenFile,
+    SaveNote,
+    CloseNote,
     EditFile,
     ReloadFile,
+    Recovery,
+    SearchLibrary,
     Find,
+    Back,
+    Forward,
+    CycleView,
     ToggleOutline,
     ToggleCodeWrap,
     ToggleTheme,
@@ -27,10 +36,19 @@ pub enum KeyAction {
 impl KeyAction {
     /// All customizable actions in display order.
     pub const ALL: &'static [KeyAction] = &[
+        Self::NewNote,
+        Self::NewFolder,
         Self::OpenFile,
+        Self::SaveNote,
+        Self::CloseNote,
         Self::EditFile,
         Self::ReloadFile,
+        Self::Recovery,
+        Self::SearchLibrary,
         Self::Find,
+        Self::Back,
+        Self::Forward,
+        Self::CycleView,
         Self::ToggleOutline,
         Self::ToggleCodeWrap,
         Self::ToggleTheme,
@@ -47,10 +65,19 @@ impl KeyAction {
     #[inline]
     pub const fn config_key(self) -> &'static str {
         match self {
+            Self::NewNote => "new_note",
+            Self::NewFolder => "new_folder",
             Self::OpenFile => "open_file",
+            Self::SaveNote => "save_note",
+            Self::CloseNote => "close_note",
             Self::EditFile => "edit_file",
             Self::ReloadFile => "reload_file",
+            Self::Recovery => "recovery",
+            Self::SearchLibrary => "search_library",
             Self::Find => "find",
+            Self::Back => "back",
+            Self::Forward => "forward",
+            Self::CycleView => "cycle_view",
             Self::ToggleOutline => "toggle_outline",
             Self::ToggleCodeWrap => "toggle_code_wrap",
             Self::ToggleTheme => "toggle_theme",
@@ -67,10 +94,19 @@ impl KeyAction {
     /// Parses a `[keybindings]` config key into a [`KeyAction`].
     pub fn from_config_key(key: &str) -> Option<Self> {
         match key.trim() {
+            "new_note" => Some(Self::NewNote),
+            "new_folder" => Some(Self::NewFolder),
             "open_file" => Some(Self::OpenFile),
+            "save_note" => Some(Self::SaveNote),
+            "close_note" => Some(Self::CloseNote),
             "edit_file" => Some(Self::EditFile),
             "reload_file" => Some(Self::ReloadFile),
+            "recovery" => Some(Self::Recovery),
+            "search_library" => Some(Self::SearchLibrary),
             "find" => Some(Self::Find),
+            "back" => Some(Self::Back),
+            "forward" => Some(Self::Forward),
+            "cycle_view" => Some(Self::CycleView),
             "toggle_outline" => Some(Self::ToggleOutline),
             "toggle_code_wrap" => Some(Self::ToggleCodeWrap),
             "toggle_theme" => Some(Self::ToggleTheme),
@@ -89,10 +125,19 @@ impl KeyAction {
     #[inline]
     pub const fn label(self) -> &'static str {
         match self {
+            Self::NewNote => "New note",
+            Self::NewFolder => "New folder",
             Self::OpenFile => "Open Markdown file",
+            Self::SaveNote => "Save note",
+            Self::CloseNote => "Close note",
             Self::EditFile => "Edit in external editor",
             Self::ReloadFile => "Reload current file",
+            Self::Recovery => "Open Recovery",
+            Self::SearchLibrary => "Search library",
             Self::Find => "Find in document",
+            Self::Back => "Go back",
+            Self::Forward => "Go forward",
+            Self::CycleView => "Cycle Preview, Split and Source",
             Self::ToggleOutline => "Toggle sidebar",
             Self::ToggleCodeWrap => "Toggle code line wrap",
             Self::ToggleTheme => "Toggle Light / Dark theme",
@@ -110,14 +155,30 @@ impl KeyAction {
     #[inline]
     pub const fn default_keystroke(self, is_macos: bool) -> &'static str {
         match (self, is_macos) {
+            (Self::NewNote, true) => "cmd-n",
+            (Self::NewNote, false) => "ctrl-n",
+            (Self::NewFolder, true) => "cmd-shift-n",
+            (Self::NewFolder, false) => "ctrl-shift-n",
             (Self::OpenFile, true) => "cmd-o",
             (Self::OpenFile, false) => "ctrl-o",
+            (Self::SaveNote, true) => "cmd-s",
+            (Self::SaveNote, false) => "ctrl-s",
+            (Self::CloseNote, true) => "cmd-w",
+            (Self::CloseNote, false) => "ctrl-w",
             (Self::EditFile, true) => "cmd-e",
             (Self::EditFile, false) => "ctrl-e",
             (Self::ReloadFile, true) => "cmd-r",
             (Self::ReloadFile, false) => "ctrl-r",
+            (Self::Recovery, true) => "cmd-shift-h",
+            (Self::Recovery, false) => "ctrl-shift-h",
+            (Self::SearchLibrary, true) => "cmd-shift-f",
+            (Self::SearchLibrary, false) => "ctrl-shift-f",
             (Self::Find, true) => "cmd-f",
             (Self::Find, false) => "ctrl-f",
+            (Self::Back, _) => "alt-left",
+            (Self::Forward, _) => "alt-right",
+            (Self::CycleView, true) => "cmd-shift-m",
+            (Self::CycleView, false) => "ctrl-shift-m",
             (Self::ToggleOutline, true) => "cmd-shift-o",
             (Self::ToggleOutline, false) => "ctrl-shift-o",
             (Self::ToggleCodeWrap, _) => "alt-z",
@@ -650,6 +711,55 @@ mod tests {
         assert_eq!(kb.display_for_os(KeyAction::EditFile, true), "Cmd+E");
         assert_eq!(kb.display_for_os(KeyAction::ZoomOut, false), "Ctrl+-");
         assert_eq!(kb.display_for_os(KeyAction::ToggleSettings, true), "Cmd+,");
+    }
+
+    #[test]
+    fn workspace_actions_support_defaults_overrides_and_conflict_detection() {
+        for (action, key, desktop, mac) in [
+            (KeyAction::NewNote, "new_note", "ctrl-n", "cmd-n"),
+            (
+                KeyAction::NewFolder,
+                "new_folder",
+                "ctrl-shift-n",
+                "cmd-shift-n",
+            ),
+            (KeyAction::SaveNote, "save_note", "ctrl-s", "cmd-s"),
+            (KeyAction::CloseNote, "close_note", "ctrl-w", "cmd-w"),
+            (
+                KeyAction::SearchLibrary,
+                "search_library",
+                "ctrl-shift-f",
+                "cmd-shift-f",
+            ),
+            (KeyAction::Back, "back", "alt-left", "alt-left"),
+            (KeyAction::Forward, "forward", "alt-right", "alt-right"),
+            (
+                KeyAction::CycleView,
+                "cycle_view",
+                "ctrl-shift-m",
+                "cmd-shift-m",
+            ),
+            (
+                KeyAction::Recovery,
+                "recovery",
+                "ctrl-shift-h",
+                "cmd-shift-h",
+            ),
+        ] {
+            assert_eq!(KeyAction::from_config_key(key), Some(action));
+            for (is_macos, default) in [(false, desktop), (true, mac)] {
+                let mut kb = Keybindings::default();
+                assert_eq!(kb.binding(action, is_macos), default);
+                assert!(kb.set(KeyAction::OpenFile, default, is_macos).is_err());
+                kb.insert_from_config(action, "escape", is_macos);
+                assert!(!kb.is_overridden(action));
+                kb.insert_from_config(action, "Option-F9", is_macos);
+                assert_eq!(kb.binding(action, is_macos), "alt-f9");
+                assert!(kb.set(KeyAction::OpenFile, "alt-f9", is_macos).is_err());
+                kb.set(action, default, is_macos).unwrap();
+                assert!(!kb.has_any_overrides());
+            }
+        }
     }
 
     #[test]

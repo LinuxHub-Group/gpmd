@@ -5,6 +5,18 @@ All notable changes to `mdview` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Personal Markdown libraries: pinned and recent paths, tabs, heading picker, Back / Forward, relative Markdown link copying and asynchronous search by name, saved text, tags or backlinks.
+- Native Source and Split views for `.md` notes, including IME, selection, undo/redo, indentation, source wrapping, virtualized line numbers, debounced preview, searchable frontmatter and source-line navigation.
+- Create notes or folders, rename notes, use recoverable Trash, paste TSV as Markdown, and stage screenshots or local raster images until save. Added configurable library and note shortcuts.
+- Explicit version-checked saves, local draft backups with staged images, revision history, conflict actions, close prompts and non-destructive recovery of copies. See README for plaintext storage and limits.
+
+### Changed
+- Reading remains the default, with lightweight in-app note editing and the existing external-editor handoff. Automatic reload does not overwrite a dirty tab.
+- A recursive watcher refreshes library search even for notes inside collapsed folders. A manual refresh remains available for filesystems without reliable notifications.
+
 ## [0.5.0] - 2026-12-31
 
 ### Added

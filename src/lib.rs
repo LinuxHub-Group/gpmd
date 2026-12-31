@@ -1,12 +1,14 @@
 //! Core pure-Rust engine for `mdview`: Markdown parsing for virtualized rendering,
 //! lightweight syntax highlighting, GitHub/Zed color themes, and config persistence.
 
+pub mod catalog;
 pub mod config;
 pub mod editor;
 pub mod highlight;
 pub mod keybindings;
 pub mod markdown;
 pub mod theme;
+pub mod vault;
 
 pub use config::{
     AppConfig, DEFAULT_CONTENT_WIDTH, DEFAULT_FONT_SIZE, DEFAULT_SIDEBAR_WIDTH, MAX_CONTENT_WIDTH,

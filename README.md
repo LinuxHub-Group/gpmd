@@ -4,7 +4,9 @@
 [![Release](https://img.shields.io/github/v/release/Xakura/mdview)](https://github.com/Xakura/mdview/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A lightweight, read-only, Zed-styled Markdown viewer built with **Rust** and **GPUI**.
+A personal Markdown knowledge base built with **Rust** and **GPUI**. Open an ordinary folder, read first, edit notes when needed, and keep using your existing tools. There is no import step, background service, account or proprietary note format.
+
+> **Development build.** The knowledge-base features below are not part of the linked release binaries. Build this branch from source. The screenshot shows the earlier reader.
 
 > [!NOTE]
 > **Pure Vibe Coding**: This repository is 100% vibe-coded with AI agents. It is shared as-is for exploration, learning, and daily lightweight reading—issues and PRs are welcome!
@@ -17,14 +19,19 @@ Prebuilt binaries for **Windows (x86_64)**, **macOS (Apple Silicon)**, and **Lin
 
 ## Features
 
+- **Local library** — open a folder, browse a lazy, virtualized tree, pin notes and folders to the Library Shelf, and revisit recent paths. Switch between up to 20 tabs; an older clean tab may be evicted, never an unsaved one. Tabs remember their reading positions while open.
+- **Connect notes** — search by name, saved source text, inline `#tags` or common YAML `tags:` forms. Inspect incoming relative Markdown links with Backlinks. Open a result at its source line, jump to a heading without hiding the file tree, or use Back / Forward. **Copy Markdown Link** in the tree generates a standard link relative to the active note.
+- **Read / Split / Source** — view searchable frontmatter, work with an editable source pane and a live preview, or focus on the text. Narrow windows stack the two panes. Native text handling includes IME, grapheme navigation, line numbers, undo/redo, indentation and display-only wrapping.
+- **Explicit saves and local recovery** — create notes and folders, rename notes, move notes to Trash, and recover drafts or older versions as new files. A blue tab dot means unsaved edits. Recovery is separate from the original files; see [Data and safety](#data-and-safety).
+
 - **GitHub README aesthetic & frameless titlebar** — crisp Light and Dark themes paired with a custom 36px Zed-style titlebar featuring reorganized **File | View | Options | Help** dropdown menus, a top-right **Edit** button to open the active file in your external editor, platform-appropriate window controls (Windows/Linux Min/Max/Close with Windows Snap Layouts support; macOS traffic-light inset), and a clean drag region.
 - **Interactive status bar** — click the bottom-right controls directly to toggle **Wrap / Scroll**, cycle reading column width (`720px → 880px → 1080px → 1280px → 720px`), open the anchored **font size** popover (`−` / `px` / `+` / `Reset` / `Fonts…`), or switch **Light / Dark** theme.
 - **Pure-Rust offline LaTeX math & Mermaid diagrams** — both inline math (`$...$`, with exact typographic baseline alignment via custom `InlineMathFlow`) and display math (`$$...$$` / ```` ```math ```` floating borderless and background-free on the canvas) are typeset via **RaTeX**, while ```` ```mermaid ```` diagrams render via **mermaid-rs-renderer** + **resvg** with CJK font support, smart auto-fit scaling, vibrant Light/Dark pie palettes, and CRLF/BOM normalization. All math and diagram assets render viewport-lazily on a background thread into a bounded LRU cache (`256` entries / `24 MB`), with hover-only floating SVG icon controls (**Source / Preview**, **Copy**), horizontal scrolling, and graceful error fallback.
 - **External editor integration** — open the active file from the titlebar **Edit** button, `File → Edit in External Editor`, the right-click context menu, or `Ctrl+E` / `Cmd+E`. Includes lazy installed-editor detection, a custom command template with `{file}` substitution, and loop-safe **Auto** mode (never invokes plain `xdg-open` / `open` on `.md` files).
 - **Virtualized rendering, overflow-safe tables & custom scrollbars** — GPUI `ListState` / `list()` lays out only visible blocks (huge GFM tables are split into 64-row chunks with content-proportional columns and synced horizontal scrollbars), paired with minimal Zed-styled custom scrollbars for the document viewport, sidebar, and overflowing code/table/math/diagram blocks.
-- **Tree-view folder browser with auto-refresh** — choose **File → Open Folder…**, drop a folder, or pass a directory on the command line. The resizable sidebar uses compact **Files** and **Outline** icon tabs and renders an expandable Zed/VSCode-style directory tree with indent guides, disclosure chevrons, Markdown (`M↓`) icons, and automatic `notify`-backed directory refresh (no manual refresh button or polling). Hidden and non-Markdown files are filtered by default; enable **Show All Files** under **Options** or **Settings → General** to display everything. Selecting an unsupported non-Markdown file opens a clean prompt to launch it in your default system app.
+- **Folder browser** — choose **File → Open Folder…**, drop a folder, or pass a directory on the command line. The resizable sidebar switches between **Files** and **Outline**. Expand subfolders on demand. By default the tree shows visible directories and `.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx` notes. Toggle **Show All Files** in **Options** or **Settings → General** to see hidden and non-Markdown entries. Unsupported files offer **Open with Default App**. Library search still excludes hidden paths; symlinks are skipped. Native notifications refresh the tree and active search.
 - **Find in document** — press `Ctrl+F` / `Cmd+F` or choose **View → Find in Document…**. Search is literal and case-insensitive. Use **Prev / Next**, `Shift+Enter` / `Enter` or `Shift+F3` / `F3` in the field to cycle through highlighted matches. Search covers prose, headings, list items, quotes, code, table cells and displayed diagram/math source, not text inside rasterized previews. The field holds up to 4,096 UTF-8 bytes; results are capped at 250,000 matches.
-- **Live reload** — native filesystem events refresh the open file in the background, including when an editor saves by renaming a temporary file. Reload keeps the current block and scroll offset where possible. If a file disappears, the last good document stays visible. Use manual reload on network mounts or other filesystems that do not deliver notifications.
+- **Live reload** — native filesystem events refresh the active clean note in the background, including atomic saves. Reload keeps the current block and offset where possible. If a file disappears, the last good document stays visible. A changed disk version never replaces a dirty editor automatically. Use manual reload on mounts that do not deliver notifications.
 - **System appearance** — choose **Options → Settings → Appearance → System** (`theme_mode = "system"`) to follow Light/Dark changes reported by the desktop. The status bar, menu and theme shortcut switch to a fixed palette. Existing settings and the Dark default are preserved.
 - **Resizable sidebar** — drag the divider between `160px` and `420px` (default `230px`); double-click to reset to default, with width persisted once on mouse-up to `config.toml` and CJK-aware UI typography.
 - **Real text selection & copy** — drag to select, double-click words (UTF-8/CJK aware), triple-click paragraphs or code blocks, Shift+click to extend, and copy with `Ctrl+C` / `Cmd+C` while preserving clickable Markdown links.
@@ -54,6 +61,20 @@ mdview --help
 mdview --version
 ```
 
+### Working with a library
+
+1. Open the folder containing your notes. Use **File → New Note** or the `…` menu on a subfolder. Enter a title such as `Hardware V1.2`; `.md` is appended if needed. A new note starts as an empty file in Split view. Renaming does **not** rewrite incoming links. Closing a folder leaves the open tabs available.
+2. Use the sidebar search button to switch between Name, Text, Tags and Backlinks. Text is a **case-sensitive literal** search of saved source, not drafts or attachments. Enter opens the first match; Esc in the field returns to the tree. Results stop at 200; excess matches and skipped entries are indicated. Content scans skip notes over 4 MiB. These scans do not build a persistent content index.
+3. In Source, paste plain text as provided by GPUI. Use the table button for rectangular tab-separated data (first row becomes headers). Paste a clipboard image, use the image button or drop a PNG, JPEG, GIF or WebP while editing a note inside the open library. Only referenced images are published to the sibling `assets/` folder on explicit save. Up to 32 staged images / 16 MiB per note. No automatic remote downloads, HTML conversion or orphan deletion.
+4. Use **Save** to write the note, including from Read view. If an external edit conflicts, inspect **View disk**, **Save copy** or explicitly discard changes and reload. Saving a copy leaves the original draft available for comparison. Recovery restores a **new** file; it does not rewind an existing note.
+
+### Data and safety
+
+- Only writable, regular `.md` notes (case insensitive) with valid UTF-8 and consistent line endings are editable. UTF-8 BOM and LF / CRLF are preserved on save. The editor opens notes up to 4 MiB; the reader rejects files larger than 32 MiB. Use an external editor for larger changes. Nonstandard files, links or unsuitable filesystem permissions can disable editing or prevent opening.
+- The local config directory listed above contains `shelf-v1.json` (up to 24 pinned and 32 recent **paths**) and `recovery-v1/` (**plaintext** drafts, images, previous contents and removed notes). Keep these files private. They are not a substitute for a backup. No automatic upload, encryption, sync or database conversion is performed.
+- A draft is backed up after about 600 ms without typing. Closing a dirty note prompts to keep or discard it; closing the window offers to keep all drafts. A crash before a backup completes can lose recent edits. A separate draft slot protects older sessions. Use **File → Recovery** for the active library or a standalone note's parent. Local limits: 256 drafts / 512 MiB, 512 revisions / 256 MiB and 1,024 Trash records / 1 GiB. Old revisions may be evicted; drafts and Trash are not automatically purged. A full or unavailable store can prevent saving, backing up or trashing.
+- Saves check the file version independently of the watcher, take an advisory lock, archive the previous bytes and stage a replacement on the same filesystem. Do not rely on this for multi-user editing. Non-cooperating writers, network filesystems and power loss can still race a save. The note and its attachments are not a single transaction: a failed save can leave new images. If a filesystem operation reports an uncertain result, inspect the disk and recovery copies before retrying. A late conflict can leave the displaced file in a private `mdview-recover-*` directory named in the error. Filesystems without atomic replacement support may reject writes.
+
 ## Keyboard Shortcuts
 
 Core shortcuts listed below can be customized interactively in **Options → Settings… → Shortcuts** and are persisted under `[keybindings]` in `config.toml`.
@@ -61,6 +82,16 @@ Core shortcuts listed below can be customized interactively in **Options → Set
 | Action | Linux / Windows | macOS | Customizable |
 | :--- | :---: | :---: | :---: |
 | Open Markdown file | `Ctrl+O` | `Cmd+O` | Yes |
+| New note | `Ctrl+N` | `Cmd+N` | Yes |
+| New folder | `Ctrl+Shift+N` | `Cmd+Shift+N` | Yes |
+| Save note | `Ctrl+S` | `Cmd+S` | Yes |
+| Close tab | `Ctrl+W` | `Cmd+W` | Yes |
+| Search library | `Ctrl+Shift+F` | `Cmd+Shift+F` | Yes |
+| Back / Forward | `Alt+Left` / `Alt+Right` | `Alt+Left` / `Alt+Right` | Yes |
+| Cycle Read / Split / Source | `Ctrl+Shift+M` | `Cmd+Shift+M` | Yes |
+| Recovery | `Ctrl+Shift+H` | `Cmd+Shift+H` | Yes |
+| Indent / outdent source | `Tab` / `Shift+Tab` | `Tab` / `Shift+Tab` | No |
+| Paste plain text | `Ctrl+Shift+V` | `Cmd+Shift+V` | No |
 | Edit in external editor | `Ctrl+E` | `Cmd+E` | Yes |
 | Reload current file | `Ctrl+R` | `Cmd+R` | Yes |
 | Find in document | `Ctrl+F` | `Cmd+F` | Yes |
@@ -107,10 +138,15 @@ cargo test --release --lib benchmark_markdown_parse -- --ignored --nocapture
 ## Roadmap & Non-Goals
 
 ### Non-Goals
-- **Read-only by design**: `mdview` intentionally does not aim to become a Markdown editor or note-taking suite. Keeping it strictly read-only keeps startup instant, memory low, and the UI focused (use `Ctrl+E` / `Cmd+E` to jump to your preferred external editor).
+- **Reading and personal notes, not an IDE**: no general code editing, shell, plugin platform, mandatory account or hosted vault. Use `Ctrl+E` / `Cmd+E` to hand off the on-disk file to a dedicated editor.
 - **No Electron / bundled browser runtime**: everything renders natively via GPUI with event-driven updates (0% idle CPU/GPU).
 
-### Planned
+### Development roadmap
+
+- [x] Personal folder library, pinned and recent paths, tabs and navigation history
+- [x] Multilingual source editing, split preview, staged screenshots and TSV paste
+- [x] Search across saved notes, tags, backlinks and source-line navigation
+- [x] Explicit saves, external conflict protection, drafts, revisions and Trash
 - [x] Optional LaTeX math and Mermaid diagram rendering (offline, pure-Rust)
 - [x] Windows installer with `.md` file association & macOS `.app` bundle packaging
 - [x] Sidebar directory file browser for opening a folder and switching between `.md` files

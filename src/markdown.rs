@@ -415,32 +415,50 @@ pub fn plain_text(spans: &[TextSpan]) -> String {
 /// Strips an optional leading YAML frontmatter block (`--- ... ---` or `--- ... ...`) and
 /// returns the remaining Markdown body slice.
 pub fn strip_frontmatter(input: &str) -> &str {
+    split_frontmatter(input).1
+}
+
+fn split_frontmatter(input: &str) -> (Option<&str>, &str) {
     let s = input.strip_prefix('\u{FEFF}').unwrap_or(input);
     let after_open = if let Some(rest) = s.strip_prefix("---\r\n") {
         rest
     } else if let Some(rest) = s.strip_prefix("---\n") {
         rest
     } else {
-        return s;
+        return (None, s);
     };
 
     let mut offset = 0usize;
     for line in after_open.split_inclusive('\n') {
         let trimmed = line.trim_end_matches(['\r', '\n']).trim();
-        offset += line.len();
         if trimmed == "---" || trimmed == "..." {
-            return &after_open[offset..];
+            return (
+                Some(&after_open[..offset]),
+                &after_open[offset + line.len()..],
+            );
         }
+        offset += line.len();
     }
 
     // No closing delimiter found: leave input intact (e.g. starts with a thematic break).
-    s
+    (None, s)
 }
 
 /// Parses GitHub Flavored Markdown into a flat [`Document`] suitable for virtualized scrolling.
 pub fn parse(input: &str) -> Document {
+    parse_document(input, false).0
+}
+
+/// Like [`parse`], but preview leading YAML as searchable literal text and return
+/// one 1-based original source line per virtual block, in nondecreasing order.
+/// First chunks point at the opening fence or header, continuations at their first row.
+pub fn parse_with_lines(input: &str) -> (Document, Vec<usize>) {
+    parse_document(input, true)
+}
+
+fn parse_document(input: &str, with_lines: bool) -> (Document, Vec<usize>) {
     let byte_len = input.len();
-    let body = strip_frontmatter(input);
+    let (frontmatter, body) = split_frontmatter(input);
     let frontmatter_len = input.len() - body.len();
     let (line_count, word_count) = count_lines_and_words(input, frontmatter_len);
 
@@ -451,9 +469,30 @@ pub fn parse(input: &str) -> Document {
         | Options::ENABLE_MATH;
 
     let parser = Parser::new_ext(body, options);
-    let mut builder = DocBuilder::new(body.len());
-    for event in parser {
-        builder.handle_event(event);
+    let mut builder = DocBuilder::new(body.len(), with_lines);
+    if with_lines {
+        if let Some(yaml) = frontmatter {
+            builder.preview_frontmatter(yaml);
+        }
+        // End events repeat the opening range. Only advance through the original
+        // bytes, never rescan a prefix or allocate an index for every source line.
+        let mut newlines = input.match_indices('\n').peekable();
+        for (event, range) in parser.into_offset_iter() {
+            let start = frontmatter_len + range.start;
+            while newlines.next_if(|&(i, _)| i < start).is_some() {
+                builder.event_line += 1;
+            }
+            if builder.blocks.start_line == 0
+                && !matches!(event, Event::SoftBreak | Event::HardBreak | Event::End(_))
+            {
+                builder.blocks.start_line = builder.event_line;
+            }
+            builder.handle_event(event);
+        }
+    } else {
+        for event in parser {
+            builder.handle_event(event);
+        }
     }
     builder.finish(byte_len, line_count, word_count)
 }
@@ -558,6 +597,7 @@ impl ParagraphSpans {
 }
 
 struct ActiveImage {
+    line: usize,
     url: String,
     title: String,
     alt: String,
@@ -565,6 +605,7 @@ struct ActiveImage {
 }
 
 struct ItemState {
+    first_block: usize,
     depth: u8,
     ordered: Option<u64>,
     checked: Option<bool>,
@@ -580,8 +621,33 @@ struct TableState {
     current_cell: Vec<SpanBuf>,
 }
 
+/// Record source positions at emission, not per parser event: tight lists may
+/// flush on the next tag, and a single event can emit an entire gallery or table.
+struct BlockOutput {
+    values: Vec<Block>,
+    lines: Option<Vec<usize>>,
+    // Zero between a display-math block and the next inline content.
+    start_line: usize,
+}
+
+impl BlockOutput {
+    fn push(&mut self, block: Block) {
+        self.push_at(self.start_line, block);
+    }
+
+    fn push_at(&mut self, line: usize, block: Block) {
+        if let Some(lines) = &mut self.lines {
+            // A standalone inline HTML rule can precede the paragraph containing it
+            // in display order. Keep the map sorted for source-line binary search.
+            lines.push(line.max(lines.last().copied().unwrap_or(1)));
+        }
+        self.values.push(block);
+    }
+}
+
 struct DocBuilder {
-    blocks: Vec<Block>,
+    blocks: BlockOutput,
+    event_line: usize,
     title: Option<String>,
     fallback_title: Option<String>,
     heading_count: usize,
@@ -597,6 +663,7 @@ struct DocBuilder {
     item_stack: Vec<ItemState>,
     active_table: Option<TableState>,
     in_code_block: bool,
+    code_fenced: bool,
     code_lang: Option<String>,
     code_buf: String,
     pending_footnote_prefix: Option<String>,
@@ -612,9 +679,15 @@ struct DocBuilder {
 }
 
 impl DocBuilder {
-    fn new(body_len: usize) -> Self {
+    fn new(body_len: usize, with_lines: bool) -> Self {
+        let capacity = (body_len / 96).clamp(8, 32_768);
         Self {
-            blocks: Vec::with_capacity((body_len / 96).clamp(8, 32_768)),
+            blocks: BlockOutput {
+                values: Vec::with_capacity(capacity),
+                lines: with_lines.then(|| Vec::with_capacity(capacity)),
+                start_line: 1,
+            },
+            event_line: 1,
             title: None,
             fallback_title: None,
             heading_count: 0,
@@ -628,6 +701,7 @@ impl DocBuilder {
             item_stack: Vec::new(),
             active_table: None,
             in_code_block: false,
+            code_fenced: false,
             code_lang: None,
             code_buf: String::new(),
             pending_footnote_prefix: None,
@@ -638,6 +712,42 @@ impl DocBuilder {
             emphasis_depth: 0,
             strike_depth: 0,
             link_stack: Vec::new(),
+        }
+    }
+
+    fn preview_frontmatter(&mut self, yaml: &str) {
+        // Keep arbitrary nested YAML literal (never parse links or HTML here).
+        // Bound the amount of text laid out at once, even for long metadata lists.
+        let mut rows = yaml.lines().peekable();
+        let mut line = 1;
+        loop {
+            let mut spans = Vec::new();
+            let mut text = String::new();
+            if line == 1 {
+                let mut label = TextSpan::plain("Frontmatter");
+                label.bold = true;
+                spans.push(label);
+            }
+            for (i, row) in rows.by_ref().take(MAX_TABLE_ROWS_PER_BLOCK).enumerate() {
+                if line == 1 || i > 0 {
+                    text.push('\n');
+                }
+                text.push_str(row);
+            }
+            if !text.is_empty() {
+                spans.push(TextSpan::plain(text));
+            }
+            self.blocks.push_at(
+                line,
+                Block::BlockQuote {
+                    depth: 1,
+                    spans: spans.into_boxed_slice(),
+                },
+            );
+            if rows.peek().is_none() {
+                break;
+            }
+            line += MAX_TABLE_ROWS_PER_BLOCK + usize::from(line == 1);
         }
     }
 
@@ -685,9 +795,14 @@ impl DocBuilder {
                     } else {
                         self.flush_paragraph_like();
                     }
-                    self.blocks.push(Block::Math {
-                        source: Arc::<str>::from(trimmed),
-                    });
+                    self.blocks.push_at(
+                        self.event_line,
+                        Block::Math {
+                            source: Arc::<str>::from(trimmed),
+                        },
+                    );
+                    // The next text in this same paragraph begins a new block.
+                    self.blocks.start_line = 0;
                 }
             }
             Event::SoftBreak => {
@@ -710,7 +825,7 @@ impl DocBuilder {
             }
             Event::Rule => {
                 self.flush_pending_item_if_needed();
-                self.blocks.push(Block::ThematicBreak);
+                self.blocks.push_at(self.event_line, Block::ThematicBreak);
             }
             Event::TaskListMarker(checked) => {
                 if let Some(item) = self.item_stack.last_mut() {
@@ -730,11 +845,21 @@ impl DocBuilder {
     fn start_tag(&mut self, tag: Tag<'_>) {
         match tag {
             Tag::Paragraph => {
+                // Retain the list marker's line only for an item's first block;
+                // a heading or code block may already have appeared in this item.
+                if self
+                    .item_stack
+                    .last()
+                    .is_none_or(|item| item.first_block != self.blocks.values.len())
+                {
+                    self.blocks.start_line = self.event_line;
+                }
                 self.in_paragraph = true;
                 self.apply_pending_footnote_prefix();
             }
             Tag::Heading { level, .. } => {
                 self.flush_pending_item_if_needed();
+                self.blocks.start_line = self.event_line;
                 self.active_heading = Some(heading_level_u8(level));
             }
             Tag::BlockQuote(_) => {
@@ -743,7 +868,9 @@ impl DocBuilder {
             }
             Tag::CodeBlock(kind) => {
                 self.flush_pending_item_if_needed();
+                self.blocks.start_line = self.event_line;
                 self.in_code_block = true;
+                self.code_fenced = matches!(kind, CodeBlockKind::Fenced(_));
                 self.code_buf.clear();
                 self.code_lang = match kind {
                     CodeBlockKind::Fenced(info) => extract_fence_lang(&info),
@@ -755,6 +882,7 @@ impl DocBuilder {
                 self.list_stack.push(start);
             }
             Tag::Item => {
+                self.blocks.start_line = self.event_line;
                 let depth = self.list_stack.len().saturating_sub(1).min(u8::MAX as usize) as u8;
                 let ordered = self.list_stack.last_mut().and_then(|counter| {
                     let current = (*counter)?;
@@ -762,6 +890,7 @@ impl DocBuilder {
                     Some(current)
                 });
                 self.item_stack.push(ItemState {
+                    first_block: self.blocks.values.len(),
                     depth,
                     ordered,
                     checked: None,
@@ -770,6 +899,7 @@ impl DocBuilder {
             }
             Tag::Table(alignments) => {
                 self.flush_pending_item_if_needed();
+                self.blocks.start_line = self.event_line;
                 self.active_table = Some(TableState {
                     alignments: alignments.into_iter().map(TableAlign::from).collect(),
                     headers: Vec::new(),
@@ -805,6 +935,7 @@ impl DocBuilder {
                 dest_url, title, ..
             } => {
                 self.active_image = Some(ActiveImage {
+                    line: self.event_line,
                     url: dest_url.into_string(),
                     title: title.into_string(),
                     alt: String::new(),
@@ -1026,6 +1157,7 @@ impl DocBuilder {
                 total_line_count,
                 chunk,
             })));
+            self.blocks.start_line += chunk_lines + usize::from(ix == 0 && self.code_fenced);
         }
     }
 
@@ -1063,11 +1195,14 @@ impl DocBuilder {
         if !self.pending_images.is_empty() && !self.current_spans.has_text {
             self.current_spans.clear();
             for img in self.pending_images.drain(..) {
-                self.blocks.push(Block::Image(Box::new(ImageBlock {
-                    alt: img.alt.into_boxed_str(),
-                    url: img.url.into_boxed_str(),
-                    title: img.title.into_boxed_str(),
-                })));
+                self.blocks.push_at(
+                    img.line,
+                    Block::Image(Box::new(ImageBlock {
+                        alt: img.alt.into_boxed_str(),
+                        url: img.url.into_boxed_str(),
+                        title: img.title.into_boxed_str(),
+                    })),
+                );
             }
             return;
         }
@@ -1178,6 +1313,8 @@ impl DocBuilder {
                 group_id,
                 col_char_widths: col_char_widths.clone(),
             })));
+            // Only the first GFM chunk includes the header and alignment rows.
+            self.blocks.start_line += count + if chunk_ix == 0 { 2 } else { 0 };
             row_offset += count;
             chunk_ix += 1;
         }
@@ -1194,7 +1331,7 @@ impl DocBuilder {
             || trimmed.eq_ignore_ascii_case("<hr/>")
             || trimmed.eq_ignore_ascii_case("<hr />")
         {
-            self.blocks.push(Block::ThematicBreak);
+            self.blocks.push_at(self.event_line, Block::ThematicBreak);
         } else if trimmed.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("<img"))
             && matches!(trimmed.as_bytes().get(4), Some(b' ' | b'\t'))
         {
@@ -1204,13 +1341,17 @@ impl DocBuilder {
                     && self.item_stack.is_empty()
                     && !self.current_spans.has_text
                 {
-                    self.blocks.push(Block::Image(Box::new(ImageBlock {
-                        alt: alt.into_boxed_str(),
-                        url: url.into_boxed_str(),
-                        title: title.into_boxed_str(),
-                    })));
+                    self.blocks.push_at(
+                        self.event_line,
+                        Block::Image(Box::new(ImageBlock {
+                            alt: alt.into_boxed_str(),
+                            url: url.into_boxed_str(),
+                            title: title.into_boxed_str(),
+                        })),
+                    );
                 } else {
                     self.push_image_as_inline(ActiveImage {
+                        line: self.event_line,
                         url,
                         title,
                         alt,
@@ -1327,11 +1468,18 @@ impl DocBuilder {
         }
     }
 
-    fn finish(mut self, byte_len: usize, line_count: usize, word_count: usize) -> Document {
-        self.blocks.shrink_to_fit();
-        let block_count = self.blocks.len();
-        Document {
-            blocks: self.blocks,
+    fn finish(
+        mut self,
+        byte_len: usize,
+        line_count: usize,
+        word_count: usize,
+    ) -> (Document, Vec<usize>) {
+        self.blocks.values.shrink_to_fit();
+        let block_count = self.blocks.values.len();
+        let mut lines = self.blocks.lines.unwrap_or_default();
+        lines.shrink_to_fit();
+        let document = Document {
+            blocks: self.blocks.values,
             title: self.title.or(self.fallback_title),
             stats: DocStats {
                 byte_len,
@@ -1341,7 +1489,8 @@ impl DocBuilder {
                 heading_count: self.heading_count,
                 code_block_count: self.code_block_count,
             },
-        }
+        };
+        (document, lines)
     }
 }
 
@@ -2104,6 +2253,103 @@ mod tests {
         let hr_only = "---\n\nJust a horizontal rule.\n";
         let doc2 = parse(hr_only);
         assert!(matches!(doc2.blocks[0], Block::ThematicBreak));
+    }
+
+    #[test]
+    fn original_lines_include_literal_frontmatter_bom_crlf_and_display_math() {
+        let md = concat!(
+            "\u{FEFF}---\r\ntitle: 東京\r\ntags: [**測試**, 자료]\r\n...\r\n\r\n",
+            "# 正文\r\n\r\n说明\r\n$$\r\na^2 + b^2\r\n$$\r\n后续\r\n\r\n",
+            "```math\r\nx = 2\r\n```\r\n\r\n结论",
+        );
+        let (doc, lines) = parse_with_lines(md);
+        assert_eq!(lines, [1, 6, 8, 9, 12, 14, 18]);
+        assert_eq!(lines.len(), doc.stats.block_count);
+        assert_eq!(doc.title.as_deref(), Some("正文"));
+        let Block::BlockQuote { spans, .. } = &doc.blocks[0] else {
+            panic!("expected native frontmatter preview");
+        };
+        assert_eq!(
+            plain_text(spans),
+            "Frontmatter\ntitle: 東京\ntags: [**測試**, 자료]"
+        );
+        let old = parse(md);
+        assert_eq!(doc.blocks[1..], old.blocks);
+        assert_eq!(doc.stats.word_count, old.stats.word_count);
+        assert_eq!(doc.stats.line_count, 18);
+        assert_eq!(doc.stats.byte_len, md.len());
+    }
+
+    #[test]
+    fn frontmatter_requires_a_closed_leading_fence_and_virtualizes_long_metadata() {
+        for md in [
+            "",
+            "\u{FEFF}\n",
+            "---\n\n未关闭",
+            "# 标题\n\n---\n\nx: 1\n\n---",
+        ] {
+            let (doc, lines) = parse_with_lines(md);
+            assert_eq!(doc, parse(md));
+            assert_eq!(doc.blocks.len(), lines.len());
+        }
+        let rows = MAX_TABLE_ROWS_PER_BLOCK;
+        let md = format!("---\n{}last: 末行\n---\n# 正文", "tag: 标签\n".repeat(rows));
+        let (doc, lines) = parse_with_lines(&md);
+        assert_eq!(lines, [1, rows + 2, rows + 4]);
+        assert!(matches!(
+            &doc.blocks[1], Block::BlockQuote { spans, .. } if plain_text(spans) == "last: 末行"
+        ));
+        assert_eq!(parse_with_lines("---\n---").1, [1]);
+    }
+
+    #[test]
+    fn original_lines_follow_deferred_list_items_galleries_and_html() {
+        let md = concat!(
+            "\u{FEFF}\n- [x] 父\n  下一行\n  - 子\n- 末\n\n",
+            "> 外\n>\n> > 内\n\n",
+            "![东京](a.png)\n![首尔](b.png) ![台北](c.png)\n\n",
+            "<hr>\n<img src=\"d.png\">\n\n---\n\n",
+            "```mermaid\nflowchart LR\nA --> B\n```\n\n",
+            "[ref]: a.png\n\n尾注[^1]\n\n[^1]: 结束\n",
+        );
+        let (doc, lines) = parse_with_lines(md);
+        assert_eq!(doc, parse(md));
+        assert_eq!(lines.len(), doc.blocks.len());
+        assert_eq!(lines, [2, 4, 5, 7, 9, 11, 12, 12, 14, 15, 17, 19, 26, 28]);
+        let loose = "- [x]\n  第一项\n\n- 第二项\n\n  另一段";
+        assert_eq!(parse_with_lines(loose).1, [1, 4, 6]);
+        let mixed = "- # 首行\n\n  body\n\n  second\n\n- ```\n  code\n  ```\n\n  tail";
+        assert_eq!(parse_with_lines(mixed).1, [1, 3, 5, 7, 11]);
+    }
+
+    #[test]
+    fn continuation_lines_skip_only_the_table_header_or_opening_code_fence() {
+        let rows = MAX_TABLE_ROWS_PER_BLOCK;
+        let code = MAX_CODE_LINES_PER_BLOCK;
+        let md = format!(
+            "\u{FEFF}---\r\nx: 值\r\n---\r\n| 名 | 值 |\r\n| - | - |\r\n{}\r\n~~~\r\n{}~~~\r\n\r\n{}",
+            "| 東京 | 正常 |\r\n".repeat(rows * 2 + 1),
+            "例\r\n".repeat(code * 2 + 1),
+            "    例\r\n".repeat(code + 1),
+        );
+        let (doc, lines) = parse_with_lines(&md);
+        let fence = 8 + rows * 2;
+        let indented = fence + code * 2 + 4;
+        assert_eq!(doc.blocks.len(), lines.len());
+        assert_eq!(
+            lines,
+            [
+                1,
+                4,
+                6 + rows,
+                6 + rows * 2,
+                fence,
+                fence + 1 + code,
+                fence + 1 + code * 2,
+                indented,
+                indented + code,
+            ]
+        );
     }
 
     #[test]

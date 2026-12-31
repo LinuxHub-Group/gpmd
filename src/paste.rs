@@ -1,0 +1,271 @@
+//! Clipboard text is synchronous. Stage, validate and publish images on a worker.
+
+mod storage;
+#[cfg(test)]
+mod tests;
+
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
+use pulldown_cmark::{Event, Options, Parser, Tag};
+use std::collections::HashMap;
+use std::fmt;
+use std::hash::{BuildHasher, RandomState};
+use std::io::{self, Cursor};
+use std::path::Path;
+use std::sync::Arc;
+
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_PIXELS: u64 = 24 * 1024 * 1024;
+const MAX_FRAMES: usize = 512;
+const MAX_DECODED_BYTES: u64 = 128 * 1024 * 1024;
+
+/// GPUI 0.3 exposes no MIME alternatives for text. Its optional string metadata
+/// belongs to the copying application; it isn't HTML or a Markdown flavor.
+pub fn clipboard_text(item: &gpui::ClipboardItem, _plain: bool) -> Option<String> {
+    item.text()
+}
+
+/// Explicit conversion only. Quoted fields may contain newlines and tabs, so
+/// decline those rather than quietly splitting a spreadsheet cell in two.
+pub fn table(text: &str) -> Option<String> {
+    const MAX_CELLS: usize = 10_000;
+    if text.len() > 1024 * 1024 || text.contains(['"', '\0']) {
+        return None;
+    }
+    let width = text.lines().next()?.split('\t').count();
+    if !(2..=MAX_CELLS / 2).contains(&width) {
+        return None;
+    }
+    let mut out = String::new();
+    let mut rows = 0;
+    for line in text.lines() {
+        rows += 1;
+        if rows * width > MAX_CELLS || line.contains('\r') || line.split('\t').count() != width {
+            return None;
+        }
+        if rows > 1 {
+            out.push('\n');
+        }
+        out.push('|');
+        for cell in line.split('\t') {
+            out.push(' ');
+            for ch in cell.chars() {
+                // Values are data, not Markdown (including links, math and HTML).
+                if "\\|`*_~[]<>&$".contains(ch) {
+                    out.push('\\');
+                }
+                out.push(ch);
+            }
+            out.push_str(" |");
+        }
+        if rows == 1 {
+            out.push_str("\n|");
+            for _ in 0..width {
+                out.push_str(" --- |");
+            }
+        }
+    }
+    (rows >= 2).then_some(out)
+}
+
+/// Immutable across undo, preview, recovery and save workers. Never derive a
+/// destination or Markdown syntax from a user-supplied filename.
+#[derive(Clone)]
+pub struct Attachment {
+    url: String,
+    bytes: Arc<[u8]>,
+}
+
+impl fmt::Debug for Attachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Attachment")
+            .field("url", &self.url)
+            .field("len", &self.len())
+            .finish()
+    }
+}
+
+impl Attachment {
+    pub fn markdown(&self) -> String {
+        format!("![image]({})", self.url)
+    }
+
+    pub fn len(&self) -> usize {
+        self.bytes.len()
+    }
+
+    pub fn url(&self) -> &str {
+        &self.url
+    }
+
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+pub fn from_file(path: &Path) -> io::Result<Attachment> {
+    let format = match path
+        .extension()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "png" => ImageFormat::Png,
+        "jpg" | "jpeg" => ImageFormat::Jpeg,
+        "gif" => ImageFormat::Gif,
+        "webp" => ImageFormat::WebP,
+        _ => return Err(io::Error::other("Drop a PNG, JPEG, GIF or WebP file")),
+    };
+    stage(storage::read_file(path)?, format)
+}
+
+pub fn from_image(image: gpui::Image) -> io::Result<Attachment> {
+    let format = ImageFormat::from_extension(image.format.extension())
+        .ok_or_else(|| io::Error::other("Unsupported clipboard image format"))?;
+    stage(image.bytes, format)
+}
+
+fn check_size(len: usize) -> io::Result<()> {
+    if !(1..=MAX_BYTES).contains(&len) {
+        return Err(io::Error::other("Image is empty or exceeds 16 MiB"));
+    }
+    Ok(())
+}
+
+fn limits() -> Limits {
+    let mut limits = Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(MAX_DECODED_BYTES);
+    limits
+}
+
+fn pixels(decoder: &impl ImageDecoder) -> io::Result<u64> {
+    let (w, h) = decoder.dimensions();
+    let count = u64::from(w) * u64::from(h);
+    if !(1..=MAX_PIXELS).contains(&count) || decoder.total_bytes() > MAX_DECODED_BYTES {
+        return Err(io::Error::other("Invalid or oversized image dimensions"));
+    }
+    Ok(count)
+}
+
+// GPUI retains every GIF and animated WebP frame. Check their combined cost,
+// dropping each decoded frame immediately instead of building a second cache.
+fn check_frames<'a>(mut decoder: impl AnimationDecoder<'a> + ImageDecoder) -> io::Result<()> {
+    decoder.set_limits(limits()).map_err(io::Error::other)?;
+    let size = pixels(&decoder)?;
+    let mut count = 0;
+    for frame in decoder.into_frames() {
+        frame.map_err(io::Error::other)?;
+        count += 1;
+        if count > MAX_FRAMES || count as u64 * size > MAX_PIXELS {
+            return Err(io::Error::other("Animated image is too large"));
+        }
+    }
+    if count == 0 {
+        return Err(io::Error::other("Image has no frames"));
+    }
+    Ok(())
+}
+
+fn stage(mut bytes: Vec<u8>, format: ImageFormat) -> io::Result<Attachment> {
+    check_size(bytes.len())?;
+    if image::guess_format(&bytes).ok() != Some(format) {
+        return Err(io::Error::other("Image does not match its declared format"));
+    }
+    let input = Cursor::new(bytes.as_slice());
+    let ext = match format {
+        ImageFormat::Gif => {
+            check_frames(image::codecs::gif::GifDecoder::new(input).map_err(io::Error::other)?)?;
+            "gif"
+        }
+        ImageFormat::WebP => {
+            let mut decoder =
+                image::codecs::webp::WebPDecoder::new(input).map_err(io::Error::other)?;
+            if decoder.has_animation() {
+                check_frames(decoder)?;
+            } else {
+                decoder.set_limits(limits()).map_err(io::Error::other)?;
+                pixels(&decoder)?;
+                DynamicImage::from_decoder(decoder).map_err(io::Error::other)?;
+            }
+            "webp"
+        }
+        _ => {
+            let mut reader = ImageReader::with_format(input, format);
+            reader.limits(limits());
+            let decoder = reader.into_decoder().map_err(io::Error::other)?;
+            pixels(&decoder)?;
+            let decoded = DynamicImage::from_decoder(decoder).map_err(io::Error::other)?;
+            match format {
+                ImageFormat::Jpeg => "jpg",
+                ImageFormat::Png => "png",
+                // Other raster clipboard formats (e.g. BMP or TIFF) become PNG.
+                _ => {
+                    bytes.clear();
+                    decoded
+                        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+                        .map_err(io::Error::other)?;
+                    check_size(bytes.len())?;
+                    "png"
+                }
+            }
+        }
+    };
+    let random = RandomState::new();
+    let url = format!(
+        "assets/image-{:016x}{:016x}.{ext}",
+        random.hash_one(0),
+        random.hash_one(1)
+    );
+    Ok(Attachment {
+        url,
+        bytes: bytes.into(),
+    })
+}
+
+/// Match actual Markdown destinations, including reference links and edited
+/// captions. A stale URL in prose, a code example or a remote URL isn't a link
+/// to the staged file. Never use a parsed destination as a filesystem path.
+pub fn referenced<'a>(text: &str, pending: &'a [Attachment]) -> Vec<&'a Attachment> {
+    if pending.is_empty() {
+        return Vec::new();
+    }
+    let mut remaining: HashMap<_, _> = pending.iter().map(|a| (a.url(), a)).collect();
+    let mut result = Vec::new();
+    let options = Options::ENABLE_TABLES
+        | Options::ENABLE_STRIKETHROUGH
+        | Options::ENABLE_TASKLISTS
+        | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_MATH;
+    for event in Parser::new_ext(mdview::markdown::strip_frontmatter(text), options) {
+        if let Event::Start(Tag::Image { dest_url, .. } | Tag::Link { dest_url, .. }) = event {
+            let path = dest_url.split(['?', '#']).next().unwrap_or_default();
+            let Ok(url) = percent_encoding::percent_decode_str(path).decode_utf8() else {
+                continue;
+            };
+            let url = url.strip_prefix("./").unwrap_or(&url);
+            if let Some(asset) = remaining.remove(url) {
+                result.push(asset);
+                if remaining.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+    result
+}
+
+pub fn materialize(note: &Path, text: &str, pending: &[Attachment]) -> io::Result<()> {
+    if !note
+        .extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
+        return Err(io::Error::other("Only .md notes can have attachments"));
+    }
+    let assets = referenced(text, pending);
+    if assets.is_empty() {
+        return Ok(());
+    }
+    storage::publish(note, &assets)
+}

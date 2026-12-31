@@ -45,6 +45,10 @@ use crate::settings::{
     SettingsKeyboardMode, SettingsState, SettingsTab,
 };
 use crate::watch::FileWatch;
+use mdview::vault::{self, Snapshot};
+#[path = "workspace/mod.rs"]
+mod workspace;
+use workspace::{Navigation, Workspace};
 
 #[path = "folder.rs"]
 mod folder;
@@ -57,6 +61,15 @@ pub(crate) use search::SearchHighlights;
 actions!(
     mdview,
     [
+        NewNote,
+        NewFolder,
+        SaveNote,
+        CloseNote,
+        SearchLibrary,
+        Back,
+        Forward,
+        CycleView,
+        Recovery,
         Find,
         OpenFile,
         EditFile,
@@ -82,6 +95,15 @@ actions!(
 
 fn boxed_action_for(action: KeyAction) -> Box<dyn Action> {
     match action {
+        KeyAction::NewNote => Box::new(NewNote),
+        KeyAction::NewFolder => Box::new(NewFolder),
+        KeyAction::SaveNote => Box::new(SaveNote),
+        KeyAction::CloseNote => Box::new(CloseNote),
+        KeyAction::SearchLibrary => Box::new(SearchLibrary),
+        KeyAction::Back => Box::new(Back),
+        KeyAction::Forward => Box::new(Forward),
+        KeyAction::CycleView => Box::new(CycleView),
+        KeyAction::Recovery => Box::new(Recovery),
         KeyAction::Find => Box::new(Find),
         KeyAction::OpenFile => Box::new(OpenFile),
         KeyAction::EditFile => Box::new(EditFile),
@@ -111,12 +133,12 @@ pub fn bind_keys(cx: &mut App, keybindings: &Keybindings) {
         KeyBindingContextPredicate::parse("MdView").expect("valid MdView key context"),
     ));
     let mdview_or_search_ctx = Some(Rc::new(
-        KeyBindingContextPredicate::parse("MdView || SettingsSearch || DocumentFind")
+        KeyBindingContextPredicate::parse("MdView || SettingsSearch || DocumentFind || Writing")
             .expect("valid viewer and search key contexts"),
     ));
 
     let find_ctx = Some(Rc::new(
-        KeyBindingContextPredicate::parse("MdView || DocumentFind")
+        KeyBindingContextPredicate::parse("MdView || DocumentFind || Writing")
             .expect("valid document find context"),
     ));
     let mut bindings = Vec::with_capacity(32);
@@ -131,7 +153,19 @@ pub fn bind_keys(cx: &mut App, keybindings: &Keybindings) {
         let keystroke = keybindings.binding(action, is_macos);
         let ctx = if matches!(
             action,
-            KeyAction::Find | KeyAction::OpenFile | KeyAction::ReloadFile
+            KeyAction::Find
+                | KeyAction::OpenFile
+                | KeyAction::ReloadFile
+                | KeyAction::NewNote
+                | KeyAction::NewFolder
+                | KeyAction::SaveNote
+                | KeyAction::CloseNote
+                | KeyAction::SearchLibrary
+                | KeyAction::CycleView
+                | KeyAction::Recovery
+                | KeyAction::Back
+                | KeyAction::Forward
+                | KeyAction::ToggleOutline
         ) && keystroke_has_primary_modifier(keystroke)
         {
             find_ctx.clone()
@@ -192,9 +226,18 @@ pub fn bind_keys(cx: &mut App, keybindings: &Keybindings) {
 /// Built-in GitHub README welcome document shown when `mdview` is opened with no file argument.
 pub const WELCOME_MARKDOWN: &str = r#"# mdview
 
-A lightweight, read-only, Zed-styled Markdown viewer built with **Rust** and **GPUI**.
+Your Markdown folder is your **personal knowledge base**. No import, server or proprietary notebook format.
 
-Jump directly to [Keyboard Shortcuts](#keyboard-shortcuts), [Syntax Highlighting](#syntax-highlighting), or [Tables & Lists](#tables--lists). Drop any `.md` file onto this window or press `Ctrl+O` / `Cmd+O` to open a document.
+Choose **File → Open Folder** or drop a folder here. Open a note to read it, or press `Ctrl+N` / `Cmd+N` to start writing. The **Library shelf** keeps pinned and recent paths on this device.
+
+## Working with notes
+
+- **Read · Split · Source**: switch views without losing edits. Use the tabs to compare notes. The blue dot marks unsaved changes. Save explicitly with `Ctrl+S` / `Cmd+S`.
+- **Find connections**: search saved notes by name, exact text, tag or backlink. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with `Alt+Left` and `Alt+Right`.
+- **Collect material**: paste text or a screenshot into a writable `.md` note. In an open library, linked images go into `assets/` on save. Use the table button for copied TSV cells.
+- **Recovery**: the clock button opens local drafts, revisions and Trash. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
+
+[Keyboard Shortcuts](#keyboard-shortcuts) · [Syntax Highlighting](#syntax-highlighting) · [Tables & Lists](#tables--lists)
 
 ---
 
@@ -203,7 +246,7 @@ Jump directly to [Keyboard Shortcuts](#keyboard-shortcuts), [Syntax Highlighting
 - **Light, Dark or System**: select **System** under **Options → Settings → Appearance** to follow your desktop. Toggling the theme manually pins a fixed palette.
 - **Browse a folder tree**: use **File → Open Folder…**, drop a directory or run `mdview ./docs`. Expand folders in place with live auto-refresh, switch between **Files** and **Outline** via sidebar icons, and toggle **Show All Files** in **Options** or **Settings → General**.
 - **Find in document**: press `Ctrl+F` / `Cmd+F`, then `Enter` or `Shift+Enter` to move between highlighted matches. Press `Esc` to close Find.
-- **Live reload**: save the active file in your editor and the viewer refreshes at the same reading position. Use `Ctrl+R` / `Cmd+R` if your filesystem does not deliver events.
+- **Live reload**: saved notes refresh in place. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. Unsaved text is never silently merged.
 - **Virtualized rendering** via GPUI `ListState` with visible Zed-style scrollbars so multi-megabyte documents scroll smoothly.
 - **External editor handoff**: open the active file in your preferred editor from the titlebar Edit button or `Ctrl+E` / `Cmd+E`.
 - **Real text selection & copy**: drag to select, double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
@@ -252,6 +295,12 @@ Inline styles support **bold**, *italic*, ~~strikethrough~~, `inline_code()`, an
 | Action | Linux / Windows | macOS |
 | :--- | :---: | ---: |
 | Open Markdown file | `Ctrl+O` | `Cmd+O` |
+| New note / folder | `Ctrl+N` / `Ctrl+Shift+N` | `Cmd+N` / `Cmd+Shift+N` |
+| Save / Close tab | `Ctrl+S` / `Ctrl+W` | `Cmd+S` / `Cmd+W` |
+| Search library | `Ctrl+Shift+F` | `Cmd+Shift+F` |
+| Back / Forward | `Alt+Left` / `Alt+Right` | `Alt+Left` / `Alt+Right` |
+| Cycle reading views | `Ctrl+Shift+M` | `Cmd+Shift+M` |
+| Recovery | `Ctrl+Shift+H` | `Cmd+Shift+H` |
 | Edit in external editor | `Ctrl+E` | `Cmd+E` |
 | Reload current file | `Ctrl+R` | `Cmd+R` |
 | Find in document | `Ctrl+F` | `Cmd+F` |
@@ -656,6 +705,7 @@ pub struct MdViewApp {
     system_mode: ThemeMode,
     document: Arc<Document>,
     current_path: Option<PathBuf>,
+    workspace: Workspace,
     outline: Arc<Vec<OutlineEntry>>,
     heading_anchors: HashMap<String, usize>,
     list_state: ListState,
@@ -701,27 +751,27 @@ struct LoadedDocument {
     outline: Vec<OutlineEntry>,
     heading_anchors: HashMap<String, usize>,
     estimated_item_height: f32,
-    lossy_utf8: bool,
+    lines: Vec<usize>,
 }
 
 impl LoadedDocument {
-    fn read(path: &Path, font_size: f32, max_width: f32) -> std::io::Result<Self> {
-        let bytes = std::fs::read(path)?;
-        let (raw, lossy_utf8) = match String::from_utf8(bytes) {
-            Ok(s) => (s, false),
-            Err(err) => (String::from_utf8_lossy(err.as_bytes()).into_owned(), true),
-        };
-        let doc = markdown::parse(&raw);
-        drop(raw);
+    fn read(path: &Path, font_size: f32, max_width: f32) -> std::io::Result<(Snapshot, Self)> {
+        let snapshot = workspace::read_snapshot(path)?;
+        let parsed = Self::parse(&snapshot.text, font_size, max_width);
+        Ok((snapshot, parsed))
+    }
+
+    fn parse(raw: &str, font_size: f32, max_width: f32) -> Self {
+        let (doc, lines) = markdown::parse_with_lines(raw);
         let (outline, heading_anchors) = build_outline(&doc);
         let estimated_item_height = doc.estimate_mean_block_height(font_size, max_width);
-        Ok(Self {
+        Self {
             doc,
             outline,
             heading_anchors,
             estimated_item_height,
-            lossy_utf8,
-        })
+            lines,
+        }
     }
 }
 
@@ -776,6 +826,7 @@ impl MdViewApp {
             system_mode,
             document: Arc::new(initial_doc),
             current_path: None,
+            workspace: Workspace::default(),
             outline: Arc::new(outline),
             heading_anchors,
             list_state,
@@ -816,6 +867,8 @@ impl MdViewApp {
             _copy_feedback_task: None,
         };
 
+        app.init_shelf(cx);
+        app.guard_window_close(window, cx);
         app.update_window_title(window);
 
         if let Some(path) = initial_path {
@@ -840,9 +893,25 @@ impl MdViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.navigate(path, Navigation::Open(anchor), window, cx);
+    }
+
+    fn navigate(
+        &mut self,
+        path: PathBuf,
+        navigation: Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.can_navigate(cx) {
+            return;
+        }
+        let path = workspace::note_path(path);
+        let draft = self.draft_for(&path, cx);
         self.load_generation = self.load_generation.wrapping_add(1);
         let gen = self.load_generation;
         self.loading = true;
+        self.style_source(cx);
         self.dismiss_menus();
         self.active_help_modal = None;
         self.error_banner = None;
@@ -861,12 +930,19 @@ impl MdViewApp {
             enum OpenOutcome {
                 Folder,
                 Unsupported,
-                Markdown(Box<LoadedDocument>, notify::Result<FileWatch>),
+                Markdown(Box<workspace::Opened>),
             }
 
             let result = cx
                 .background_executor()
                 .spawn(async move {
+                    if let Some(draft) = draft {
+                        return Ok(OpenOutcome::Markdown(Box::new(draft.reopen(
+                            &path_for_bg,
+                            font_size,
+                            max_width,
+                        ))));
+                    }
                     let metadata = std::fs::metadata(&path_for_bg)?;
                     if metadata.is_dir() {
                         return Ok(OpenOutcome::Folder);
@@ -880,9 +956,8 @@ impl MdViewApp {
                     if !folder::is_markdown(&path_for_bg) {
                         return Ok(OpenOutcome::Unsupported);
                     }
-                    let watch = FileWatch::new(&path_for_bg);
-                    LoadedDocument::read(&path_for_bg, font_size, max_width)
-                        .map(|loaded| OpenOutcome::Markdown(Box::new(loaded), watch))
+                    workspace::Opened::read(&path_for_bg, font_size, max_width)
+                        .map(|opened| OpenOutcome::Markdown(Box::new(opened)))
                 })
                 .await;
 
@@ -891,6 +966,7 @@ impl MdViewApp {
                     return;
                 }
                 view.loading = false;
+                view.style_source(cx);
                 match result {
                     Ok(OpenOutcome::Folder) => {
                         if view.current_path.is_none() && view.document.blocks.is_empty() {
@@ -902,30 +978,8 @@ impl MdViewApp {
                     Ok(OpenOutcome::Unsupported) => {
                         view.show_unsupported_file(path, window, cx);
                     }
-                    Ok(OpenOutcome::Markdown(loaded, watch)) => {
-                        let lossy = loaded.lossy_utf8;
-                        view.apply_loaded_document(
-                            *loaded,
-                            Some(path.clone()),
-                            anchor.as_deref(),
-                            window,
-                            cx,
-                        );
-                        view.watch_task = match watch {
-                            Ok(watch) => Some(view.watch_file(path, watch, window, cx)),
-                            Err(err) => {
-                                view.error_banner = Some(format!("Live reload unavailable: {err}"));
-                                None
-                            }
-                        };
-                        if lossy {
-                            view.set_transient_notice(
-                                "Opened with non-UTF-8 characters replaced",
-                                cx,
-                            );
-                        } else {
-                            view.status_notice = None;
-                        }
+                    Ok(OpenOutcome::Markdown(opened)) => {
+                        view.finish_navigation(path, *opened, navigation, window, cx);
                     }
                     Err(err) => {
                         view.error_banner =
@@ -933,6 +987,7 @@ impl MdViewApp {
                         view.status_notice = Some("Open failed".to_string());
                     }
                 }
+                view.flush_recheck(window, cx);
                 cx.notify();
             });
         });
@@ -960,8 +1015,12 @@ impl MdViewApp {
                     });
                     break;
                 }
-                let Ok((font_size, max_width)) = this.read_with(cx, |view, _| {
-                    (view.config.font_size, view.config.content_max_width)
+                let Ok((font_size, max_width, epoch)) = this.read_with(cx, |view, _| {
+                    (
+                        view.config.font_size,
+                        view.config.content_max_width,
+                        view.workspace.epoch,
+                    )
                 }) else {
                     break;
                 };
@@ -984,27 +1043,17 @@ impl MdViewApp {
                 }
                 let _ = this.update_in(cx, |view, window, cx| {
                     // Never supersede a user-initiated navigation or dismiss its UI.
-                    if view.current_path.as_ref() != Some(&path) || view.loading {
+                    if view.current_path.as_ref() != Some(&path) {
+                        return;
+                    }
+                    if view.loading || view.workspace.busy || epoch != view.workspace.epoch {
+                        view.queue_recheck(window, cx);
                         return;
                     }
                     match result {
-                        Ok(loaded) => {
-                            let lossy = loaded.lossy_utf8;
-                            view.apply_loaded_document(
-                                loaded,
-                                Some(path.clone()),
-                                None,
-                                window,
-                                cx,
-                            );
-                            if lossy {
-                                view.set_transient_notice(
-                                    "Reloaded with non-UTF-8 characters replaced",
-                                    cx,
-                                );
-                            }
-                        }
+                        Ok((snapshot, parsed)) => view.disk_changed(snapshot, parsed, window, cx),
                         Err(err) => {
+                            view.mark_missing();
                             // Keep the last good document and continue watching for recreation.
                             view.error_banner =
                                 Some(format!("Could not reload {}: {err}", path.display()));
@@ -1022,6 +1071,8 @@ impl MdViewApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.remember_jump(cx);
+        self.focus_handle.focus(window, cx);
         self.watch_task = None;
         self.text_selection.clear();
         self.search = search::SearchState::default();
@@ -1031,6 +1082,7 @@ impl MdViewApp {
         self.heading_anchors.clear();
         self.current_path = Some(path.clone());
         self.unsupported_file = Some(path);
+        self.library_file_changed(cx);
         self.update_window_title(window);
         cx.notify();
     }
@@ -1070,7 +1122,8 @@ impl MdViewApp {
     ) {
         let block_count = loaded.doc.blocks.len();
         let estimated_h = loaded.estimated_item_height;
-        let same_doc = path.is_some() && path == self.current_path && self.unsupported_file.is_none();
+        let same_doc =
+            path.is_some() && path == self.current_path && self.unsupported_file.is_none();
         let previous_scroll = same_doc.then(|| self.list_state.logical_scroll_top());
 
         self.highlight_cache.borrow_mut().clear();
@@ -1095,6 +1148,7 @@ impl MdViewApp {
         self.error_banner = None;
         self.unsupported_file = None;
         self.current_path = path;
+        self.workspace.lines = loaded.lines;
         self.estimated_item_height = estimated_h;
 
         let old_outline = std::mem::replace(&mut self.outline, Arc::new(loaded.outline));
@@ -1162,7 +1216,8 @@ impl MdViewApp {
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("Document");
-            format!("{name} — mdview")
+            let marker = if self.unsaved() { "* " } else { "" };
+            format!("{marker}{name} — mdview")
         } else if let Some(doc_title) = &self.document.title {
             format!("{doc_title} — mdview")
         } else {
@@ -1196,9 +1251,7 @@ impl MdViewApp {
     /// Reloads the currently open file from disk.
     pub fn reload_current_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_menus();
-        if let Some(path) = self.current_path.clone() {
-            self.open_path(path, None, window, cx);
-        }
+        self.request_reload(window, cx);
     }
 
     fn set_transient_notice(&mut self, message: impl Into<String>, cx: &mut Context<Self>) {
@@ -1236,6 +1289,7 @@ impl MdViewApp {
 
         match classify_link(raw_url, base_dir.as_deref()) {
             LinkTarget::Anchor(anchor) => {
+                self.remember_jump(cx);
                 if self.scroll_to_anchor(&anchor) {
                     self.set_transient_notice(format!("Jumped to #{anchor}"), cx);
                 } else {
@@ -1256,6 +1310,10 @@ impl MdViewApp {
     /// Jumps directly to `block_ix`, placing it crisply at the top of the document viewport.
     pub fn jump_to_block(&mut self, block_ix: usize, cx: &mut Context<Self>) {
         self.dismiss_menus();
+        self.remember_jump(cx);
+        if let Some(line) = self.workspace.lines.get(block_ix) {
+            self.show_source_line(*line, cx);
+        }
         self.list_state.scroll_to(ListOffset {
             item_ix: block_ix.min(self.document.blocks.len()),
             offset_in_item: px(0.),
@@ -1441,7 +1499,7 @@ impl MdViewApp {
             return;
         }
         self.config.show_all_files = enabled;
-        self.refresh_folder_filter();
+        self.refresh_folder_filter(cx);
         self.persist_config();
         self.set_transient_notice(
             if enabled {
@@ -1701,7 +1759,8 @@ impl MdViewApp {
             self.config.editor_command = trimmed.clone();
             self.persist_config();
         }
-        self.settings.sync_editor_command(&self.config.editor_command);
+        self.settings
+            .sync_editor_command(&self.config.editor_command);
         let label = if self.config.editor_command.is_empty() {
             "External editor set to Auto".to_string()
         } else {
@@ -1823,7 +1882,8 @@ impl MdViewApp {
     fn open_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         self.dismiss_menus();
         self.active_help_modal = None;
-        self.settings.sync_editor_command(&self.config.editor_command);
+        self.settings
+            .sync_editor_command(&self.config.editor_command);
         self.settings.set_active_tab(tab);
         self.show_settings = true;
         cx.notify();
@@ -1831,6 +1891,8 @@ impl MdViewApp {
 
     /// Loads the built-in Welcome Guide showcase document and resets scroll/path state.
     pub fn open_welcome_guide(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.remember_position(cx);
+        self.focus_handle.focus(window, cx);
         self.load_generation = self.load_generation.wrapping_add(1);
         self.loading = false;
         self._load_task = None;
@@ -1849,7 +1911,7 @@ impl MdViewApp {
                 outline,
                 heading_anchors,
                 estimated_item_height,
-                lossy_utf8: false,
+                lines: Vec::new(),
             },
             None,
             None,
@@ -1888,7 +1950,8 @@ impl MdViewApp {
             self.close_settings(cx);
         } else {
             self.active_help_modal = None;
-            self.settings.sync_editor_command(&self.config.editor_command);
+            self.settings
+                .sync_editor_command(&self.config.editor_command);
             self.show_settings = true;
             cx.notify();
         }
@@ -1967,6 +2030,20 @@ impl MdViewApp {
     }
 
     fn handle_drop(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
+        if self.modal() || self.workspace.busy {
+            return;
+        }
+        if self.writing()
+            && paths.paths().len() == 1
+            && paths.paths()[0].extension().is_some_and(|ext| {
+                ["png", "jpg", "jpeg", "gif", "webp"]
+                    .iter()
+                    .any(|s| ext.eq_ignore_ascii_case(s))
+            })
+        {
+            self.stage_image(None, Some(paths.paths()[0].clone()), window, cx);
+            return;
+        }
         if let Some(chosen) = pick_dropped_markdown_path(paths.paths()) {
             self.open_path(chosen, None, window, cx);
         }
@@ -2012,7 +2089,8 @@ impl MdViewApp {
                     }
                     view.settings.set_active_tab(tab);
                     if tab == SettingsTab::General {
-                        view.settings.sync_editor_command(&view.config.editor_command);
+                        view.settings
+                            .sync_editor_command(&view.config.editor_command);
                     }
                     cx.notify();
                 });
@@ -2048,12 +2126,12 @@ impl MdViewApp {
                 let _ = e_render_math.update(cx, |view, cx| view.set_render_math(enabled, cx));
             }),
             on_toggle_render_mermaid: Rc::new(move |enabled, _window, cx| {
-                let _ = e_render_mermaid
-                    .update(cx, |view, cx| view.set_render_mermaid(enabled, cx));
+                let _ =
+                    e_render_mermaid.update(cx, |view, cx| view.set_render_mermaid(enabled, cx));
             }),
             on_toggle_show_all_files: Rc::new(move |enabled, _window, cx| {
-                let _ = e_show_all_files
-                    .update(cx, |view, cx| view.set_show_all_files(enabled, cx));
+                let _ =
+                    e_show_all_files.update(cx, |view, cx| view.set_show_all_files(enabled, cx));
             }),
             on_open_font_picker: Rc::new(move |target, _window, cx| {
                 let _ = e_picker.update(cx, |view, cx| {
@@ -2382,7 +2460,7 @@ impl MdViewApp {
                         chrome.text_muted,
                         chrome.close_hover_bg,
                         chrome.close_hover_fg,
-                        |_, window, _| window.remove_window(),
+                        cx.listener(|this, _, window, cx| this.request_exit(false, window, cx)),
                     )
                     .rounded_tr(inner_radii.top_right),
                 );
@@ -2452,6 +2530,33 @@ impl MdViewApp {
                 let has_file = self.current_path.is_some();
                 panel = panel
                     .child(menu_item(
+                        "file-shelf",
+                        "Library Shelf…",
+                        None,
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, window, cx| this.open_shelf(window, cx)),
+                    ))
+                    .child(menu_item(
+                        "file-new-note",
+                        "New Note…",
+                        Some(kb.display(KeyAction::NewNote)),
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, window, cx| this.new_here(false, window, cx)),
+                    ))
+                    .child(menu_item(
+                        "file-new-folder",
+                        "New Folder…",
+                        Some(kb.display(KeyAction::NewFolder)),
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, window, cx| this.new_here(true, window, cx)),
+                    ))
+                    .child(menu_item(
                         "menu-file-open",
                         "Open File…",
                         Some(kb.display(KeyAction::OpenFile)),
@@ -2474,6 +2579,48 @@ impl MdViewApp {
                         }),
                     ))
                     .child(menu_separator(self.theme))
+                    .child(menu_item(
+                        "file-search-notes",
+                        "Search Library…",
+                        Some(kb.display(KeyAction::SearchLibrary)),
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, window, cx| this.search_library(window, cx)),
+                    ))
+                    .child(menu_separator(self.theme))
+                    .child(menu_item(
+                        "file-save-note",
+                        "Save",
+                        Some(kb.display(KeyAction::SaveNote)),
+                        false,
+                        self.unsaved(),
+                        self.theme,
+                        cx.listener(|this, _, window, cx| this.save_note(window, cx)),
+                    ))
+                    .child(menu_item(
+                        "file-close-note",
+                        "Close Note",
+                        Some(kb.display(KeyAction::CloseNote)),
+                        false,
+                        has_file,
+                        self.theme,
+                        cx.listener(|this, _, window, cx| {
+                            this.dismiss_menus();
+                            if let Some(path) = this.current_path.clone() {
+                                this.request_close(path, window, cx);
+                            }
+                        }),
+                    ))
+                    .child(menu_item(
+                        "file-recovery",
+                        "Recovery…",
+                        Some(kb.display(KeyAction::Recovery)),
+                        false,
+                        true,
+                        self.theme,
+                        cx.listener(|this, _, window, cx| this.show_recovery(window, cx)),
+                    ))
                     .child(menu_item(
                         "menu-file-edit",
                         "Edit in External Editor",
@@ -2504,9 +2651,9 @@ impl MdViewApp {
                         false,
                         true,
                         self.theme,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(|this, _, window, cx| {
                             this.dismiss_menus();
-                            cx.quit();
+                            this.request_exit(true, window, cx);
                         }),
                     ));
             }
@@ -2520,7 +2667,7 @@ impl MdViewApp {
                         false,
                         is_md,
                         self.theme,
-                        cx.listener(|this, _, _, cx| this.open_search(cx)),
+                        cx.listener(|this, _, window, cx| this.find_in_note(window, cx)),
                     ))
                     .child(menu_separator(self.theme))
                     .child(menu_item(
@@ -2994,8 +3141,11 @@ impl MdViewApp {
                             s.bg(hsla_from_rgb(chrome.hover_bg))
                                 .text_color(hsla_from_rgb(chrome.text))
                         })
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             let _ = app_for_click.update(cx, |view, cx| {
+                                if view.modal() {
+                                    view.dismiss_dialog(window, cx);
+                                }
                                 view.jump_to_block(block_ix, cx);
                             });
                         })
@@ -3425,6 +3575,7 @@ impl MdViewApp {
             inline_cache: Rc::clone(&self.inline_cache),
             text_selection: self.text_selection.clone(),
             search: self.search.highlights(self.theme.mode, app_weak.clone()),
+            pending_images: self.preview_images(),
             on_selection_change,
             code_scroll_handles: Rc::clone(&self.code_scroll_handles),
             code_wrap_overrides: Rc::clone(&self.code_wrap_overrides),
@@ -3576,13 +3727,15 @@ impl MdViewApp {
             .id("doc-canvas")
             .flex_1()
             .min_w_0()
-            .h_full()
+            .min_h_0()
+            .overflow_hidden()
             .flex()
             .flex_col()
             .bg(hsla_from_rgb(md.canvas_bg))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, _, cx| {
+                cx.listener(|this, _, window, cx| {
+                    this.focus_handle.focus(window, cx);
                     if this.text_selection.clear() {
                         cx.notify();
                     }
@@ -3606,46 +3759,6 @@ impl MdViewApp {
                     cx.notify();
                 }
             }))
-            .when_some(self.error_banner.as_ref(), |el, err_msg| {
-                el.child(
-                    div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .px(px(16.))
-                        .py(px(8.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.))
-                        .bg(hsla_from_rgb(chrome.active_bg))
-                        .border_b_1()
-                        .border_color(hsla_from_rgb(chrome.border))
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(12.))
-                                .text_color(hsla_from_rgb(chrome.text))
-                                .child(err_msg.clone()),
-                        )
-                        .child(
-                            div()
-                                .id("dismiss-error-btn")
-                                .px(px(6.))
-                                .py(px(2.))
-                                .rounded(px(4.))
-                                .cursor_pointer()
-                                .text_size(px(11.5))
-                                .text_color(hsla_from_rgb(chrome.text_muted))
-                                .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.error_banner = None;
-                                    cx.notify();
-                                }))
-                                .child("Dismiss"),
-                        ),
-                )
-            })
             .when(self.search.open && self.unsupported_file.is_none(), |el| {
                 el.child(self.render_search(cx))
             })
@@ -3663,13 +3776,17 @@ impl Focusable for MdViewApp {
 impl Render for MdViewApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let chrome = self.theme.chrome;
-        let key_ctx = if self.show_settings {
+        let key_ctx = if self.modal() || self.workspace.busy {
+            "NoteDialog"
+        } else if self.show_settings {
             match self.settings.keyboard_mode() {
                 SettingsKeyboardMode::None => "MdView",
                 SettingsKeyboardMode::FontSearch => "SettingsSearch",
                 SettingsKeyboardMode::EditorInput => "SettingsInput",
                 SettingsKeyboardMode::RecordingShortcut => "SettingsRecord",
             }
+        } else if self.source_focused(window, cx) || self.library_input_focused(window, cx) {
+            "Writing"
         } else if self.editing_search() {
             "DocumentFind"
         } else {
@@ -3694,7 +3811,19 @@ impl Render for MdViewApp {
             inner_radii,
         )
         .on_drop(cx.listener(Self::handle_drop))
-        .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
+        .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+            if this.modal() {
+                if event.keystroke.key == "escape" {
+                    this.dismiss_dialog(window, cx);
+                }
+                return;
+            }
+            if this.workspace.busy
+                || this.library_input_focused(window, cx)
+                || this.source_focused(window, cx)
+            {
+                return;
+            }
             if this.editing_search() {
                 this.search_key_down(event, cx);
                 return;
@@ -3734,7 +3863,23 @@ impl Render for MdViewApp {
                 }
             }
         }))
-        .on_action(cx.listener(|this, _: &Find, _, cx| this.open_search(cx)))
+        .on_action(cx.listener(|this, _: &NewNote, window, cx| this.new_here(false, window, cx)))
+        .on_action(cx.listener(|this, _: &NewFolder, window, cx| this.new_here(true, window, cx)))
+        .on_action(cx.listener(|this, _: &SaveNote, window, cx| this.save_note(window, cx)))
+        .on_action(cx.listener(|this, _: &CloseNote, window, cx| {
+            if let Some(path) = this.current_path.clone() {
+                this.request_close(path, window, cx);
+            }
+        }))
+        .on_action(
+            cx.listener(|this, _: &SearchLibrary, window, cx| this.search_library(window, cx)),
+        )
+        .on_action(cx.listener(|this, _: &Back, window, cx| this.travel(true, window, cx)))
+        .on_action(cx.listener(|this, _: &Forward, window, cx| this.travel(false, window, cx)))
+        .on_action(cx.listener(|this, _: &CycleView, window, cx| this.cycle_view(window, cx)))
+        .on_action(cx.listener(|this, _: &Recovery, window, cx| this.show_recovery(window, cx)))
+        .on_action(cx.listener(|this, _: &Quit, window, cx| this.request_exit(true, window, cx)))
+        .on_action(cx.listener(|this, _: &Find, window, cx| this.find_in_note(window, cx)))
         .on_action(cx.listener(|this, _: &OpenFile, window, cx| {
             this.prompt_open_file(window, cx);
         }))
@@ -3753,7 +3898,8 @@ impl Render for MdViewApp {
         .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
             this.toggle_theme(cx);
         }))
-        .on_action(cx.listener(|this, _: &ToggleSettings, _, cx| {
+        .on_action(cx.listener(|this, _: &ToggleSettings, window, cx| {
+            this.focus_handle.focus(window, cx);
             this.toggle_settings(cx);
         }))
         .on_action(cx.listener(|this, _: &ToggleOutline, _, cx| {
@@ -3797,7 +3943,7 @@ impl Render for MdViewApp {
                 .w_full()
                 .flex()
                 .when(self.show_sidebar, |el| el.child(self.render_sidebar(cx)))
-                .child(self.render_document_canvas(cx)),
+                .child(self.render_workspace(window, cx)),
         )
         .child(self.render_status_bar(window, cx))
         .when_some(self.open_menu, |el, menu| {
@@ -3838,6 +3984,10 @@ impl Render for MdViewApp {
                 self.system_mode,
                 callbacks,
             ))
+        })
+        .when(self.modal(), |el| el.child(self.render_dialog(window, cx)))
+        .when(self.workspace.busy, |el| {
+            el.child(div().id("file-operation").absolute().inset_0().occlude())
         });
 
         client_side_decorations(root, hsla_from_rgb(chrome.border), window)
@@ -4330,7 +4480,11 @@ pub fn classify_link(raw_url: &str, base_dir: Option<&Path>) -> LinkTarget {
     }
 
     if let Some(anchor) = url.strip_prefix('#') {
-        return LinkTarget::Anchor(anchor.to_string());
+        return LinkTarget::Anchor(
+            percent_encoding::percent_decode_str(anchor)
+                .decode_utf8_lossy()
+                .into_owned(),
+        );
     }
 
     if url.starts_with("http://") || url.starts_with("https://") || url.starts_with("mailto:") {
@@ -4345,8 +4499,14 @@ pub fn classify_link(raw_url: &str, base_dir: Option<&Path>) -> LinkTarget {
 
     let clean_path = path_part.split('?').next().unwrap_or(path_part);
     let lower = clean_path.to_ascii_lowercase();
-    if lower.ends_with(".md") || lower.ends_with(".markdown") || lower.ends_with(".mdx") {
-        let candidate = Path::new(clean_path);
+    if [".md", ".markdown", ".mdx", ".mkd", ".mdown"]
+        .iter()
+        .any(|suffix| lower.ends_with(suffix))
+    {
+        let Ok(decoded) = percent_encoding::percent_decode_str(clean_path).decode_utf8() else {
+            return LinkTarget::Ignored;
+        };
+        let candidate = Path::new(decoded.as_ref());
         let resolved = if candidate.is_absolute() {
             candidate.to_path_buf()
         } else if let Some(dir) = base_dir {
@@ -4356,7 +4516,11 @@ pub fn classify_link(raw_url: &str, base_dir: Option<&Path>) -> LinkTarget {
         };
         return LinkTarget::LocalMarkdown {
             path: resolved,
-            anchor: anchor_part,
+            anchor: anchor_part.map(|s| {
+                percent_encoding::percent_decode_str(&s)
+                    .decode_utf8_lossy()
+                    .into_owned()
+            }),
         };
     }
 
@@ -4369,7 +4533,7 @@ pub fn pick_dropped_markdown_path(paths: &[PathBuf]) -> Option<PathBuf> {
         p.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
             matches!(
                 ext.to_ascii_lowercase().as_str(),
-                "md" | "markdown" | "mdx" | "mkd" | "txt"
+                "md" | "markdown" | "mdx" | "mkd" | "mdown" | "txt"
             )
         })
     }) {
@@ -4511,10 +4675,7 @@ mod tests {
 
     #[test]
     fn client_corner_radii_respects_server_and_tiling_edges() {
-        assert_eq!(
-            client_corner_radii(Decorations::Server),
-            Corners::default()
-        );
+        assert_eq!(client_corner_radii(Decorations::Server), Corners::default());
 
         let floating = client_corner_radii(Decorations::Client {
             tiling: Tiling::default(),

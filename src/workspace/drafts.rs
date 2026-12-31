@@ -1,0 +1,370 @@
+use super::*;
+
+/// A complete, immutable input to a worker. The serial gate prevents a late
+/// autosnapshot from resurrecting a draft the user already saved or discarded.
+pub(super) struct Write {
+    pub path: PathBuf,
+    pub base: Snapshot,
+    pub text: Arc<str>,
+    pub pending: Vec<Attachment>,
+    gate: Arc<DraftGate>,
+    revision: u64,
+}
+
+impl Write {
+    pub fn now(tab: &Tab, cx: &App) -> Self {
+        let text = tab
+            .input
+            .as_ref()
+            .map(|input| Arc::from(input.read(cx).text()))
+            .unwrap_or_else(|| tab.base.text.clone());
+        Self::new(tab, text)
+    }
+
+    fn new(tab: &Tab, text: Arc<str>) -> Self {
+        Self {
+            path: tab.path.clone(),
+            base: tab.base.clone(),
+            text,
+            pending: tab.pending.clone(),
+            gate: tab.gate.clone(),
+            revision: tab.gate.revision.load(Ordering::Acquire),
+        }
+    }
+
+    pub fn matches_tab(&self, tab: &Tab, cx: &App) -> bool {
+        Arc::ptr_eq(&self.gate, &tab.gate)
+            && tab
+                .input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).text() == self.text.as_ref())
+    }
+
+    pub fn current(&self) -> io::Result<()> {
+        if self.gate.revision.load(Ordering::Acquire) != self.revision {
+            return Err(io::Error::other(
+                "Draft changed while writing. Please try again.",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn backup(&self) -> io::Result<()> {
+        let _guard = self
+            .gate
+            .writer
+            .lock()
+            .map_err(|_| io::Error::other("Draft worker stopped"))?;
+        self.current()?;
+        if self.text == self.base.text {
+            return vault::discard_draft(&self.path, &self.base);
+        }
+        let assets: Vec<_> = paste::referenced(&self.text, &self.pending)
+            .into_iter()
+            .map(|a| (a.url(), a.bytes()))
+            .collect();
+        vault::backup_draft(&self.path, &self.base, &self.text, &assets)?;
+        self.current()
+    }
+
+    pub fn discard(&self) -> io::Result<()> {
+        let _guard = self
+            .gate
+            .writer
+            .lock()
+            .map_err(|_| io::Error::other("Draft worker stopped"))?;
+        self.gate
+            .revision
+            .compare_exchange(
+                self.revision,
+                self.revision.wrapping_add(1),
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .map_err(|_| io::Error::other("The draft changed; close cancelled."))?;
+        vault::discard_draft(&self.path, &self.base)
+    }
+
+    fn save(&self) -> io::Result<(Snapshot, bool)> {
+        self.current()?;
+        let saved = vault::save_with(&self.path, &self.base, &self.text, || {
+            self.current()?;
+            paste::materialize(&self.path, &self.text, &self.pending)
+        })?;
+        let obsolete_backup = self.discard().is_err();
+        Ok((saved, obsolete_backup))
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn stale_draft_jobs_cannot_write_discard_or_authorize_close() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("demo.md");
+    std::fs::write(&path, "before").unwrap();
+    let tab = Tab::new(path.clone(), read_snapshot(&path).unwrap());
+    let delayed = Write::new(&tab, "after".into());
+    tab.gate.revision.fetch_add(1, Ordering::AcqRel);
+    assert!(delayed.backup().is_err());
+    assert!(delayed.discard().is_err());
+    assert!(delayed.save().is_err());
+    assert_eq!(tab.gate.revision.load(Ordering::Acquire), 1);
+    assert_eq!(std::fs::read_to_string(path).unwrap(), "before");
+}
+
+impl MdViewApp {
+    pub(super) fn note_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.status_notice.as_deref() == Some("Saved") {
+            self.status_notice = None;
+        }
+        let Some(tab) = self.tab_mut() else { return };
+        let Some(input) = tab.input.clone() else {
+            return;
+        };
+        tab.dirty = input.read(cx).text() != tab.base.text.as_ref();
+        let revision = tab.gate.revision.fetch_add(1, Ordering::AcqRel) + 1;
+        let gate = tab.gate.clone();
+        let path = tab.path.clone();
+        let target = path.clone();
+        if !tab.dirty {
+            tab.backup_task = None;
+            tab.backup_error = None;
+            let clean = Write::now(tab, cx);
+            // The clean tab can close at once. Do not make this dependent on
+            // the lifetime of a debounce timer owned by the tab.
+            cx.background_executor()
+                .spawn(async move {
+                    let _ = clean.backup();
+                })
+                .detach();
+        } else {
+            tab.backup_task = Some(cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(600))
+                    .await;
+                let Ok(Some(write)) = this.read_with(cx, |view, cx| {
+                    let tab = view
+                        .workspace
+                        .tabs
+                        .iter()
+                        .find(|t| t.path == target && Arc::ptr_eq(&t.gate, &gate))?;
+                    let mut write = Write::now(tab, cx);
+                    write.revision = revision;
+                    write.current().ok()?;
+                    Some(write)
+                }) else {
+                    return;
+                };
+                let result = cx
+                    .background_executor()
+                    .spawn(async move { write.backup() })
+                    .await;
+                let _ = this.update(cx, |view, cx| {
+                    if gate.revision.load(Ordering::Acquire) != revision {
+                        return;
+                    }
+                    if let Some(tab) = view
+                        .workspace
+                        .tabs
+                        .iter_mut()
+                        .find(|t| Arc::ptr_eq(&t.gate, &gate))
+                    {
+                        tab.backup_error = result
+                            .err()
+                            .map(|err| format!("Draft backup failed: {err}"));
+                        cx.notify();
+                    }
+                });
+            }));
+        }
+        // Reparse after typing settles, including in Source so the outline and
+        // statistics stay current. Never queue a new parse per keypress.
+        let font = self.config.font_size;
+        let width = self.config.content_max_width;
+        self.workspace.preview_task = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
+            let text = input.read_with(cx, |input, _| input.text().to_owned());
+            let parsed = cx
+                .background_executor()
+                .spawn(async move { LoadedDocument::parse(&text, font, width) })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.current_path.as_ref() == Some(&path)
+                    && view.tab().is_some_and(|t| t.input.as_ref() == Some(&input))
+                {
+                    let error = view.error_banner.take();
+                    view.apply_loaded_document(parsed, Some(path), None, window, cx);
+                    // Keep the edited block in view without continually linking
+                    // the panes' scroll positions during independent reading.
+                    if view.view_mode() == View::Split
+                        && view.source_focused(window, cx)
+                        && !view.workspace.lines.is_empty()
+                    {
+                        let line = input.read(cx).line();
+                        view.list_state
+                            .scroll_to_reveal_item(block_for_line(&view.workspace.lines, line));
+                    }
+                    view.error_banner = error;
+                    cx.notify();
+                }
+            });
+        }));
+        self.update_window_title(window);
+        cx.notify();
+    }
+
+    pub(in crate::app) fn save_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_menus();
+        let Some(tab) = self.tab() else { return };
+        if !tab.dirty || tab.read_only().is_some() {
+            return;
+        }
+        if tab.conflict {
+            self.save_copy(window, cx);
+            return;
+        }
+        let write = Write::now(tab, cx);
+        let gate = write.gate.clone();
+        self.work(
+            "Saving note…",
+            window,
+            cx,
+            move || {
+                let result = write.save();
+                let conflict = result.is_err()
+                    && !read_snapshot(&write.path).is_ok_and(|snap| snap.same_version(&write.base));
+                let published = paste::referenced(&write.text, &write.pending)
+                    .into_iter()
+                    .map(|a| a.url().to_owned())
+                    .collect::<Vec<_>>();
+                Ok((result, conflict, published))
+            },
+            move |this, (result, conflict, published), window, cx| {
+                let Some(tab) = this.tab_mut().filter(|t| Arc::ptr_eq(&t.gate, &gate)) else {
+                    return;
+                };
+                match result {
+                    Ok((base, obsolete)) => {
+                        tab.backup_task = None;
+                        tab.base = base;
+                        tab.conflict = false;
+                        tab.backup_error = None;
+                        tab.dirty = tab
+                            .input
+                            .as_ref()
+                            .is_some_and(|i| i.read(cx).text() != tab.base.text.as_ref());
+                        if tab.dirty {
+                            this.note_changed(window, cx);
+                            return;
+                        }
+                        // Published images now resolve from disk; keep only those
+                        // omitted from this save so Undo can resurrect their links.
+                        for url in published {
+                            Rc::make_mut(&mut tab.images).remove(&url);
+                        }
+                        tab.pending.retain(|a| tab.images.contains_key(a.url()));
+                        this.error_banner = None;
+                        this.update_window_title(window);
+                        this.set_transient_notice(
+                            if obsolete {
+                                "Saved · old draft still in Recovery"
+                            } else {
+                                "Saved"
+                            },
+                            cx,
+                        );
+                    }
+                    Err(err) => {
+                        tab.conflict |= conflict;
+                        this.error_banner = Some(format!("Could not save: {err}"));
+                    }
+                }
+            },
+        );
+    }
+
+    pub(in crate::app) fn stage_image(
+        &mut self,
+        image: Option<gpui::Image>,
+        file: Option<PathBuf>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(tab) = self.tab() else { return };
+        if tab.mode == View::Preview || tab.read_only().is_some() {
+            return;
+        }
+        let Some(input) = tab.input.clone() else {
+            return;
+        };
+        if !self
+            .library_root()
+            .is_some_and(|root| tab.path.starts_with(root))
+        {
+            self.error_banner =
+                Some("Open this note's folder as a library to attach images.".into());
+            cx.notify();
+            return;
+        }
+        let bytes: usize = tab.pending.iter().map(Attachment::len).sum();
+        if tab.pending.len() >= 32 {
+            self.error_banner = Some("A tab can stage up to 32 images.".into());
+            cx.notify();
+            return;
+        }
+        self.work(
+            "Preparing image…",
+            window,
+            cx,
+            move || {
+                let attachment = match (image, file) {
+                    (Some(image), _) => paste::from_image(image)?,
+                    (_, Some(path)) => paste::from_file(&path)?,
+                    _ => return Err(io::Error::other("No image supplied")),
+                };
+                if bytes + attachment.len() > 16 * 1024 * 1024 {
+                    return Err(io::Error::other("A tab can stage up to 16 MiB of images."));
+                }
+                let ext = attachment.url().rsplit('.').next().unwrap_or("");
+                let format = match ext {
+                    "jpg" | "jpeg" => gpui::ImageFormat::Jpeg,
+                    "webp" => gpui::ImageFormat::Webp,
+                    "gif" => gpui::ImageFormat::Gif,
+                    _ => gpui::ImageFormat::Png,
+                };
+                let preview =
+                    Arc::new(gpui::Image::from_bytes(format, attachment.bytes().to_vec()));
+                Ok((attachment, preview))
+            },
+            move |this, (attachment, preview), window, cx| {
+                let Some(tab) = this.tab_mut() else { return };
+                let markdown = attachment.markdown();
+                if !tab.images.contains_key(attachment.url()) {
+                    Rc::make_mut(&mut tab.images).insert(attachment.url().to_owned(), preview);
+                    tab.pending.push(attachment);
+                }
+                this.style_source(cx);
+                input.update(cx, |input, cx| input.insert(&markdown, cx));
+                input.focus_handle(cx).focus(window, cx);
+            },
+        );
+    }
+
+    pub(super) fn paste_table(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(input) = self.tab().and_then(|t| t.input.clone()) else {
+            return;
+        };
+        let Some(table) = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .and_then(|s| paste::table(&s))
+        else {
+            self.set_transient_notice("Copy a rectangular tab-separated table first", cx);
+            return;
+        };
+        input.update(cx, |input, cx| input.insert(&table, cx));
+        input.focus_handle(cx).focus(window, cx);
+    }
+}

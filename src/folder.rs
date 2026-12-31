@@ -1,20 +1,30 @@
-//! Virtualized tree-view Files tab for the shared sidebar.
-//!
-//! Expands directories lazily on demand, watches only currently expanded directories
-//! via `notify` (`NonRecursive`) for automatic zero-polling refreshes, and builds a flat
-//! visible-row slice so GPUI's `uniform_list` stays fast on large workspaces.
+//! Library sidebar. File operations and document lifetime belong to MdViewApp;
+//! everything tied to a library (including subscriptions) lives in FolderBrowser.
 
-use std::collections::{HashMap, HashSet};
-use std::ffi::OsString;
-use std::fs;
-use std::io;
-use std::path::Component;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use gpui::ScrollStrategy;
+use mdview::catalog::Mode;
 
 use super::*;
-use crate::watch::{FolderRefresh, FolderWatch};
 
-const TREE_ROW_HEIGHT: f32 = 24.0;
-const TREE_INDENT_STEP: f32 = 12.0;
+#[path = "folder/controls.rs"]
+pub(super) mod controls;
+#[path = "folder/panel.rs"]
+mod panel;
+#[path = "folder/tree.rs"]
+mod tree;
+#[path = "folder/watch.rs"]
+mod watch;
+
+use controls::RowMenu;
+use panel::SearchPanel;
+use tree::{same_path, Branches, Row, Snapshot};
+use watch::LibraryWatch;
+
+pub(super) fn is_markdown(path: &Path) -> bool {
+    tree::is_markdown(path)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum SidebarTab {
@@ -22,277 +32,144 @@ pub(super) enum SidebarTab {
     Outline,
 }
 
-#[derive(Clone)]
-struct Entry {
-    name: OsString,
-    directory: bool,
-    hidden: bool,
-    markdown: bool,
+/// Dropping a foreground task cancels its receiver, not necessarily a running
+/// blocking read. Also signal the worker and use its flag as a unique job ID.
+struct Job {
+    cancel: Arc<AtomicBool>,
+    _task: Task<()>,
 }
 
-/// Returns `true` for recognized Markdown file extensions (case-insensitive, exact match).
-pub(super) fn is_markdown(path: &Path) -> bool {
-    path.extension().is_some_and(|ext| {
-        ["md", "markdown", "mdown", "mkd", "mdx"]
-            .iter()
-            .any(|suffix| ext.eq_ignore_ascii_case(suffix))
-    })
-}
-
-fn is_hidden_name(name: &std::ffi::OsStr) -> bool {
-    name.as_encoded_bytes().starts_with(b".")
-}
-
-/// Read one directory level without following symlinks or opening special files.
-fn scan_folder(path: &Path) -> io::Result<Vec<Entry>> {
-    let mut entries = Vec::new();
-    for result in fs::read_dir(path)? {
-        let entry = result?;
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        let name = entry.file_name();
-        let directory = kind.is_dir();
-        if !directory && !kind.is_file() {
-            continue;
-        }
-        let hidden = is_hidden_name(&name);
-        let markdown = !directory && is_markdown(Path::new(&name));
-        entries.push(Entry {
-            name,
-            directory,
-            hidden,
-            markdown,
-        });
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
     }
-    // Sort directories first, then case-insensitive Unicode order with raw OS tie-breaker.
-    entries.sort_by_cached_key(|entry| {
-        (
-            !entry.directory,
-            entry.name.to_string_lossy().to_lowercase(),
-            entry.name.clone(),
-        )
-    });
-    Ok(entries)
-}
-
-enum DirState {
-    Loading,
-    Ready(Arc<Vec<Entry>>),
-    Failed(String),
-}
-
-enum RowKind {
-    Directory { expanded: bool },
-    MarkdownFile,
-    OtherFile,
-    Notice(SharedString),
-}
-
-struct VisibleRow {
-    path: PathBuf,
-    normalized: PathBuf,
-    name: SharedString,
-    depth: u16,
-    kind: RowKind,
 }
 
 pub(super) struct FolderBrowser {
     root: PathBuf,
-    expanded: HashSet<PathBuf>,
-    cache: HashMap<PathBuf, DirState>,
-    visible_rows: Arc<Vec<VisibleRow>>,
+    show_all: Arc<AtomicBool>,
+    branches: Branches,
+    snapshot: Arc<Snapshot>,
     scroll: UniformListScrollHandle,
-    generation: u64,
-    dir_generations: HashMap<PathBuf, u64>,
-    watcher: Option<FolderWatch>,
-    _watch_task: Option<Task<()>>,
-    /// Keep root path normalized once for fast active-file comparisons.
-    normalized_root: PathBuf,
-    cwd_snapshot: Option<PathBuf>,
-}
-
-/// Pure lexical path normalization (resolves `.` and `..` without touching the filesystem)
-/// so active-file highlighting matches paths opened via relative CLI args or links.
-fn normalize_lexical(path: &Path, cwd: Option<&Path>) -> PathBuf {
-    let joined;
-    let input = if path.is_relative() {
-        if let Some(base) = cwd {
-            joined = base.join(path);
-            joined.as_path()
-        } else {
-            path
-        }
-    } else {
-        path
-    };
-    let mut out = PathBuf::new();
-    for comp in input.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(comp.as_os_str());
-                }
-            }
-            other => out.push(other.as_os_str()),
-        }
-    }
-    out
-}
-
-fn paths_equal(a: &Path, b: &Path) -> bool {
-    a == b || (cfg!(windows) && a.as_os_str().eq_ignore_ascii_case(b.as_os_str()))
-}
-
-fn build_visible_rows(
-    root: &Path,
-    expanded: &HashSet<PathBuf>,
-    cache: &HashMap<PathBuf, DirState>,
-    cwd: Option<&Path>,
-    show_all_files: bool,
-) -> Vec<VisibleRow> {
-    let mut rows = Vec::new();
-    let mut stack_guard = HashSet::new();
-
-    #[allow(clippy::too_many_arguments)]
-    fn visit(
-        dir: &Path,
-        depth: u16,
-        expanded: &HashSet<PathBuf>,
-        cache: &HashMap<PathBuf, DirState>,
-        cwd: Option<&Path>,
-        show_all_files: bool,
-        rows: &mut Vec<VisibleRow>,
-        guard: &mut HashSet<PathBuf>,
-    ) {
-        if depth > 64 || !guard.insert(dir.to_path_buf()) {
-            return;
-        }
-        match cache.get(dir) {
-            None | Some(DirState::Loading) => {
-                if depth == 0 {
-                    rows.push(VisibleRow {
-                        path: dir.to_path_buf(),
-                        normalized: PathBuf::new(),
-                        name: SharedString::from("Loading folder…"),
-                        depth,
-                        kind: RowKind::Notice(SharedString::from("Loading folder…")),
-                    });
-                }
-            }
-            Some(DirState::Failed(err)) => {
-                rows.push(VisibleRow {
-                    path: dir.to_path_buf(),
-                    normalized: PathBuf::new(),
-                    name: SharedString::from(err.clone()),
-                    depth,
-                    kind: RowKind::Notice(SharedString::from(err.clone())),
-                });
-            }
-            Some(DirState::Ready(entries)) => {
-                let mut visible_count = 0usize;
-                for entry in entries.iter() {
-                    if !show_all_files && (entry.hidden || (!entry.directory && !entry.markdown)) {
-                        continue;
-                    }
-                    visible_count += 1;
-                    let child_path = dir.join(&entry.name);
-                    let normalized = normalize_lexical(&child_path, cwd);
-                    let display = SharedString::from(entry.name.to_string_lossy().into_owned());
-                    if entry.directory {
-                        let is_open = expanded.contains(&child_path);
-                        rows.push(VisibleRow {
-                            path: child_path.clone(),
-                            normalized,
-                            name: display,
-                            depth,
-                            kind: RowKind::Directory { expanded: is_open },
-                        });
-                        if is_open {
-                            visit(
-                                &child_path,
-                                depth + 1,
-                                expanded,
-                                cache,
-                                cwd,
-                                show_all_files,
-                                rows,
-                                guard,
-                            );
-                        }
-                    } else {
-                        let kind = if entry.markdown {
-                            RowKind::MarkdownFile
-                        } else {
-                            RowKind::OtherFile
-                        };
-                        rows.push(VisibleRow {
-                            path: child_path,
-                            normalized,
-                            name: display,
-                            depth,
-                            kind,
-                        });
-                    }
-                }
-                if depth == 0 && visible_count == 0 {
-                    let msg = if show_all_files {
-                        "This folder is empty."
-                    } else {
-                        "No Markdown files or subfolders."
-                    };
-                    rows.push(VisibleRow {
-                        path: dir.to_path_buf(),
-                        normalized: PathBuf::new(),
-                        name: SharedString::from(msg),
-                        depth: 0,
-                        kind: RowKind::Notice(SharedString::from(msg)),
-                    });
-                }
-            }
-        }
-        guard.remove(dir);
-    }
-
-    visit(
-        root,
-        0,
-        expanded,
-        cache,
-        cwd,
-        show_all_files,
-        &mut rows,
-        &mut stack_guard,
-    );
-    rows
+    active: Option<PathBuf>,
+    reveal: bool,
+    invalidate_all: bool,
+    invalid: HashSet<PathBuf>,
+    scan: Option<Job>,
+    panel: Option<SearchPanel>,
+    menu: Option<RowMenu>,
+    _watch: Task<()>,
+    watch_failed: bool,
 }
 
 impl FolderBrowser {
-    fn rebuild_rows(&mut self, show_all_files: bool) {
-        let rows = build_visible_rows(
-            &self.root,
-            &self.expanded,
-            &self.cache,
-            self.cwd_snapshot.as_deref(),
-            show_all_files,
-        );
-        self.visible_rows = Arc::new(rows);
+    fn rebuild(&mut self, cx: &mut Context<MdViewApp>) {
+        let root = self.root.clone();
+        let branches = self.branches.clone();
+        let show_all = self.show_all.load(Ordering::Relaxed);
+        // Keep invalidations until a *successful* publication. A second click or
+        // notification can supersede this request while it is reading a folder.
+        let cached = if self.invalidate_all {
+            Arc::default()
+        } else {
+            self.snapshot.clone()
+        };
+        let invalid = self.invalid.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let id = cancel.clone();
+        let work = cancel.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let next = cx
+                .background_executor()
+                .spawn(async move {
+                    Arc::new(cached.rebuild(&root, &branches, &invalid, show_all, &work))
+                })
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                let Some(folder) = view.folder.as_mut() else {
+                    return;
+                };
+                if !folder
+                    .scan
+                    .as_ref()
+                    .is_some_and(|job| Arc::ptr_eq(&job.cancel, &id))
+                {
+                    return;
+                }
+                folder.scan = None;
+                folder.invalid.clear();
+                folder.invalidate_all = false;
+                folder.branches.retain_visible(&next);
+                if folder.reveal {
+                    if let Some(index) = folder.active.as_deref().and_then(|p| next.index(p)) {
+                        folder.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+                    }
+                    folder.reveal = false;
+                }
+                let previous = std::mem::replace(&mut folder.snapshot, next);
+                cx.background_executor()
+                    .spawn(async move {
+                        drop(previous);
+                    })
+                    .detach();
+                cx.notify();
+            });
+        });
+        self.scan = Some(Job {
+            cancel,
+            _task: task,
+        });
+        cx.notify();
     }
 
-    fn has_expanded_subfolders(&self) -> bool {
-        self.expanded.iter().any(|p| p != &self.root)
-    }
-
-    fn sync_watcher(&mut self) {
-        if let Some(watcher) = self.watcher.as_mut() {
-            watcher.sync_dirs(&self.expanded);
-        }
+    fn watch(root: PathBuf, show_all: Arc<AtomicBool>, cx: &mut Context<MdViewApp>) -> Task<()> {
+        let watch = LibraryWatch::new(root, show_all, cx.background_executor());
+        cx.spawn(async move |this, cx| {
+            while let Some(changes) = watch.changed(cx.background_executor()).await {
+                if this
+                    .update(cx, |view, cx| {
+                        let Some(folder) = view.folder.as_mut() else {
+                            return;
+                        };
+                        folder.watch_failed |= changes.failed;
+                        folder.invalidate_all |= changes.all;
+                        for path in changes.directories {
+                            if folder.invalid.len() >= 256 {
+                                folder.invalidate_all = true;
+                                break;
+                            }
+                            if folder.scan.is_some() || folder.snapshot.has_directory(&path) {
+                                folder.invalid.insert(path);
+                            }
+                        }
+                        if folder.invalidate_all || !folder.invalid.is_empty() {
+                            folder.rebuild(cx);
+                        }
+                        if changes.search || changes.all {
+                            if let Some(panel) = &mut folder.panel {
+                                panel.refresh(&folder.root, folder.active.as_deref(), cx);
+                            }
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
     }
 }
 
 impl MdViewApp {
-    pub(super) fn prompt_open_folder(&mut self, cx: &mut Context<Self>) {
+    pub fn prompt_open_folder(&mut self, cx: &mut Context<Self>) {
+        self.pick_library(None, cx);
+    }
+
+    fn pick_library(
+        &mut self,
+        search: Option<(Mode, gpui::AnyWindowHandle)>,
+        cx: &mut Context<Self>,
+    ) {
         self.dismiss_menus();
         cx.notify();
         let receiver = cx.prompt_for_paths(PathPromptOptions {
@@ -305,217 +182,123 @@ impl MdViewApp {
             if let Ok(Ok(Some(paths))) = receiver.await {
                 if let Some(path) = paths.into_iter().next() {
                     let _ = this.update(cx, |view, cx| view.open_folder(path, cx));
+                    if let Some((mode, handle)) = search {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            let _ = this
+                                .update(cx, |view, cx| view.start_library_search(mode, window, cx));
+                        });
+                    }
                 }
             }
         })
         .detach();
     }
 
-    /// Opens a folder root in the tree sidebar without replacing the active document.
+    pub fn library_root(&self) -> Option<&Path> {
+        self.folder.as_ref().map(|folder| folder.root.as_path())
+    }
+
+    /// Replacing the browser cancels its scan, query, input and native watch.
+    /// Open documents and their independent file watchers are unaffected.
     pub fn open_folder(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.dismiss_menus();
         self.show_sidebar = true;
         self.sidebar_tab = SidebarTab::Files;
-
-        let previous = self.folder.take();
-        let generation = previous
-            .as_ref()
-            .map_or(1, |f| f.generation.wrapping_add(1));
-
-        // Free potentially large old tree caches off the UI thread.
-        if let Some(old) = previous {
-            let old_data = (old.cache, old.visible_rows, old.expanded, old.dir_generations);
+        if let Some(previous) = self.folder.take() {
+            let snapshot = previous.snapshot;
             cx.background_executor()
-                .spawn(async move { drop(old_data) })
+                .spawn(async move {
+                    drop(snapshot);
+                })
                 .detach();
         }
-
-        let cwd_snapshot = if path.is_relative() {
-            std::env::current_dir().ok()
-        } else {
-            None
-        };
-        let normalized_root = normalize_lexical(&path, cwd_snapshot.as_deref());
-
-        let mut expanded = HashSet::new();
-        expanded.insert(path.clone());
-
-        let mut cache = HashMap::new();
-        cache.insert(path.clone(), DirState::Loading);
-
-        let watcher = FolderWatch::new(&expanded).ok();
-        let watch_task = watcher.as_ref().map(|w| {
-            let events = w.events();
-            cx.spawn(async move |this, cx| {
-                while let Some(refresh) = events.changed(cx.background_executor()).await {
-                    let keep_going = this
-                        .update(cx, |view, cx| {
-                            let Some(folder) =
-                                view.folder.as_ref().filter(|f| f.generation == generation)
-                            else {
-                                return false;
-                            };
-                            let dirs: Vec<PathBuf> = match refresh {
-                                FolderRefresh::All => folder.expanded.iter().cloned().collect(),
-                                FolderRefresh::Dirs(dirs) => dirs
-                                    .into_iter()
-                                    .filter(|d| folder.expanded.contains(d))
-                                    .collect(),
-                            };
-                            for dir in dirs {
-                                view.scan_tree_dir(dir, generation, false, cx);
-                            }
-                            true
-                        })
-                        .unwrap_or(false);
-                    if !keep_going {
-                        break;
-                    }
-                }
-            })
-        });
-
-        let mut browser = FolderBrowser {
-            root: path.clone(),
-            expanded,
-            cache,
-            visible_rows: Arc::new(Vec::new()),
+        let root = workspace::note_path(path);
+        self.visit_shelf(&root, true, cx);
+        let show_all = Arc::new(AtomicBool::new(self.config.show_all_files));
+        self.folder = Some(FolderBrowser {
+            _watch: FolderBrowser::watch(root.clone(), show_all.clone(), cx),
+            show_all,
+            root,
+            branches: Branches::default(),
+            snapshot: Arc::default(),
             scroll: UniformListScrollHandle::new(),
-            generation,
-            dir_generations: HashMap::new(),
-            watcher,
-            _watch_task: watch_task,
-            normalized_root,
-            cwd_snapshot,
+            active: None,
+            reveal: false,
+            invalidate_all: true,
+            invalid: HashSet::new(),
+            scan: None,
+            panel: None,
+            menu: None,
+            watch_failed: false,
+        });
+        self.library_file_changed(cx);
+    }
+
+    pub fn refresh_library(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = &mut self.folder else {
+            return;
         };
-        browser.rebuild_rows(self.config.show_all_files);
-        self.folder = Some(browser);
-        self.scan_tree_dir(path, generation, true, cx);
+        if folder.watch_failed {
+            folder.watch_failed = false;
+            folder._watch = FolderBrowser::watch(folder.root.clone(), folder.show_all.clone(), cx);
+        }
+        folder.invalidate_all = true;
+        folder.rebuild(cx);
+        if let Some(panel) = &mut folder.panel {
+            panel.refresh(&folder.root, folder.active.as_deref(), cx);
+        }
+    }
+
+    pub fn library_file_changed(&mut self, cx: &mut Context<Self>) {
+        let Some(folder) = &mut self.folder else {
+            return;
+        };
+        let active = self.current_path.clone().map(workspace::note_path);
+        let changed = active != folder.active;
+        folder.active = active;
+        if let Some(panel) = &mut folder.panel {
+            if panel.mode == Mode::Backlinks && changed {
+                panel.run(&folder.root, folder.active.as_deref(), cx);
+            }
+        }
+        if let Some(file) = folder
+            .active
+            .as_deref()
+            .filter(|p| p.starts_with(&folder.root))
+        {
+            if let Some(index) = folder.snapshot.index(file) {
+                if changed {
+                    folder.scroll.scroll_to_item(index, ScrollStrategy::Nearest);
+                }
+            } else if changed {
+                folder.branches.reveal(&folder.root, file);
+                folder.reveal = true;
+                // A freshly created file can predate its filesystem notification.
+                folder.invalidate_all = true;
+            }
+        }
+        if folder.invalidate_all {
+            folder.rebuild(cx);
+        }
         cx.notify();
     }
 
-    fn scan_tree_dir(
-        &mut self,
-        dir: PathBuf,
-        root_generation: u64,
-        show_loading_if_missing: bool,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(folder) = self
-            .folder
-            .as_mut()
-            .filter(|f| f.generation == root_generation)
-        else {
-            return;
-        };
-        if show_loading_if_missing && !folder.cache.contains_key(&dir) {
-            folder.cache.insert(dir.clone(), DirState::Loading);
+    pub(super) fn refresh_folder_filter(&mut self, cx: &mut Context<Self>) {
+        if let Some(folder) = &mut self.folder {
+            folder
+                .show_all
+                .store(self.config.show_all_files, Ordering::Relaxed);
+            folder.menu = None;
+            folder.rebuild(cx);
         }
-        let dir_gen = folder
-            .dir_generations
-            .get(&dir)
-            .copied()
-            .unwrap_or(0)
-            .wrapping_add(1);
-        folder.dir_generations.insert(dir.clone(), dir_gen);
-
-        let dir_for_bg = dir.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { scan_folder(&dir_for_bg).map(Arc::new) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                let show_all = view.config.show_all_files;
-                let Some(folder) = view
-                    .folder
-                    .as_mut()
-                    .filter(|f| f.generation == root_generation)
-                else {
-                    return;
-                };
-                if folder.dir_generations.get(&dir).copied() != Some(dir_gen) {
-                    return;
-                }
-                let next_state = match result {
-                    Ok(entries) => DirState::Ready(entries),
-                    Err(err) => DirState::Failed(format!("Could not read folder: {err}")),
-                };
-                let old_state = folder.cache.insert(dir.clone(), next_state);
-                if matches!(&old_state, Some(DirState::Ready(entries)) if entries.len() > 256) {
-                    cx.background_executor()
-                        .spawn(async move { drop(old_state) })
-                        .detach();
-                }
-                // Prune expanded state for subdirectories that were removed on disk.
-                if let Some(DirState::Ready(entries)) = folder.cache.get(&dir) {
-                    let existing_dirs: HashSet<PathBuf> = entries
-                        .iter()
-                        .filter(|e| e.directory)
-                        .map(|e| dir.join(&e.name))
-                        .collect();
-                    let stale: Vec<PathBuf> = folder
-                        .expanded
-                        .iter()
-                        .filter(|p| {
-                            p.parent() == Some(dir.as_path()) && !existing_dirs.contains(*p)
-                        })
-                        .cloned()
-                        .collect();
-                    if !stale.is_empty() {
-                        for removed in stale {
-                            folder.expanded.retain(|p| !p.starts_with(&removed));
-                            folder.cache.retain(|k, _| !k.starts_with(&removed));
-                        }
-                        folder.sync_watcher();
-                    }
-                }
-                folder.rebuild_rows(show_all);
-                cx.notify();
-            });
-        })
-        .detach();
-    }
-
-    fn toggle_tree_dir(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-        let show_all = self.config.show_all_files;
-        let Some(folder) = self.folder.as_mut() else {
-            return;
-        };
-        if folder.expanded.contains(&dir) {
-            folder.expanded.remove(&dir);
-            folder.sync_watcher();
-            folder.rebuild_rows(show_all);
-            cx.notify();
-            return;
-        }
-        let generation = folder.generation;
-        let needs_scan = !matches!(folder.cache.get(&dir), Some(DirState::Ready(_)));
-        folder.expanded.insert(dir.clone());
-        folder.sync_watcher();
-        folder.rebuild_rows(show_all);
-        if needs_scan {
-            self.scan_tree_dir(dir, generation, true, cx);
-        }
-        cx.notify();
     }
 
     fn collapse_all_tree_dirs(&mut self, cx: &mut Context<Self>) {
-        let show_all = self.config.show_all_files;
-        if let Some(folder) = self.folder.as_mut() {
-            folder.expanded.clear();
-            folder.expanded.insert(folder.root.clone());
-            folder.sync_watcher();
-            folder.rebuild_rows(show_all);
-            cx.notify();
-        }
-    }
-
-    /// Rebuilds the visible file tree immediately after `show_all_files` changes.
-    pub(super) fn refresh_folder_filter(&mut self) {
-        let show_all = self.config.show_all_files;
-        if let Some(folder) = self.folder.as_mut() {
-            folder.rebuild_rows(show_all);
+        if let Some(folder) = &mut self.folder {
+            folder.branches = Branches::default();
+            folder.reveal = false;
+            folder.scroll.scroll_to_item(0, ScrollStrategy::Top);
+            folder.rebuild(cx);
         }
     }
 
@@ -529,113 +312,90 @@ impl MdViewApp {
 
     pub(super) fn render_sidebar_tabs(&self, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
-        let mut tabs = div().flex().items_center().gap(px(4.));
+        let mut tabs = div().w_full().flex().items_center().min_w_0().gap(px(4.));
         for tab in [SidebarTab::Files, SidebarTab::Outline] {
             let active = self.active_sidebar_tab() == tab;
             let enabled = tab == SidebarTab::Files || !self.outline.is_empty();
-            let (id, icon) = match tab {
-                SidebarTab::Files => ("files-tab", Icon::Folder),
-                SidebarTab::Outline => ("outline-tab", Icon::ListTree),
+            let (id, icon, label) = match tab {
+                SidebarTab::Files => ("files-tab", Icon::Folder, "Files"),
+                SidebarTab::Outline => ("outline-tab", Icon::ListTree, "Outline"),
             };
-            let fg = hsla_from_rgb(if active {
+            let color = if active {
                 chrome.text
             } else {
                 chrome.text_muted
-            });
+            };
             tabs = tabs.child(
                 div()
                     .id(id)
-                    .group(id)
+                    .role(gpui::Role::Button)
+                    .aria_label(label)
+                    .tooltip(controls::tip(self.theme, label))
+                    .rounded(px(4.))
                     .w(px(28.))
                     .h(px(24.))
-                    .rounded(px(4.))
+                    .flex_none()
                     .flex()
                     .items_center()
                     .justify_center()
                     .when(active, |el| el.bg(hsla_from_rgb(chrome.active_bg)))
-                    .when(!enabled, |el| el.opacity(0.4))
+                    .when(!enabled, |el| el.opacity(0.5))
                     .when(enabled && !active, |el| {
                         el.cursor_pointer()
                             .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if this.library_input_focused(window, cx) {
+                                    this.focus_handle.focus(window, cx);
+                                }
                                 this.sidebar_tab = tab;
                                 cx.notify();
                             }))
                     })
-                    .child(icon_svg(icon, 15., fg).when(enabled && !active, |el| {
-                        el.group_hover(id, move |s| s.text_color(hsla_from_rgb(chrome.text)))
-                    })),
+                    .child(icon_svg(icon, 15., hsla_from_rgb(color))),
+            );
+        }
+        if self.active_sidebar_tab() == SidebarTab::Files {
+            tabs = tabs.child(div().flex_1());
+            if let Some(folder) = &self.folder {
+                let parent = folder.root.clone();
+                tabs = tabs
+                    .child(
+                        controls::button(self.theme, "library-new", Icon::Plus, "New note")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.request_new(parent.clone(), false, window, cx)
+                            })),
+                    )
+                    .child(
+                        controls::button(
+                            self.theme,
+                            "library-search",
+                            Icon::Search,
+                            "Search library: names, text, tags and backlinks",
+                        )
+                        .when(folder.panel.is_some(), |el| {
+                            el.bg(hsla_from_rgb(chrome.active_bg))
+                        })
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let mode = this
+                                .folder
+                                .as_ref()
+                                .and_then(|f| f.panel.as_ref())
+                                .map_or(Mode::Files, |p| p.mode);
+                            this.start_library_search(mode, window, cx);
+                        })),
+                    );
+            }
+            tabs = tabs.child(
+                controls::button(
+                    self.theme,
+                    "folder-switch",
+                    Icon::FolderOpen,
+                    "Open folder…",
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.prompt_open_folder(cx))),
             );
         }
         tabs.into_any_element()
-    }
-
-    pub(super) fn render_folder_toolbar(
-        &self,
-        folder: &FolderBrowser,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let chrome = self.theme.chrome;
-        let name = folder
-            .root
-            .file_name()
-            .unwrap_or(folder.root.as_os_str())
-            .to_string_lossy()
-            .to_uppercase();
-        let can_collapse = folder.has_expanded_subfolders();
-
-        let icon_btn = |id: &'static str, icon: Icon| {
-            div()
-                .id(id)
-                .group(id)
-                .size(px(20.))
-                .flex_shrink_0()
-                .rounded(px(4.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .cursor_pointer()
-                .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
-                .child(
-                    icon_svg(icon, 13., hsla_from_rgb(chrome.text_muted)).group_hover(id, move |s| {
-                        s.text_color(hsla_from_rgb(chrome.text))
-                    }),
-                )
-        };
-
-        div()
-            .w_full()
-            .h(px(28.))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(4.))
-            .px(px(10.))
-            .border_b_1()
-            .border_color(hsla_from_rgb(chrome.border_subtle))
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .overflow_hidden()
-                    .whitespace_nowrap()
-                    .text_ellipsis()
-                    .text_size(px(10.5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(hsla_from_rgb(chrome.text_muted))
-                    .child(name),
-            )
-            .when(can_collapse, |el| {
-                el.child(
-                    icon_btn("folder-collapse-all", Icon::CollapseAll)
-                        .on_click(cx.listener(|this, _, _, cx| this.collapse_all_tree_dirs(cx))),
-                )
-            })
-            .child(
-                icon_btn("folder-switch", Icon::FolderPlus)
-                    .on_click(cx.listener(|this, _, _, cx| this.prompt_open_folder(cx))),
-            )
-            .into_any_element()
     }
 
     pub(super) fn render_folder_list(
@@ -644,6 +404,24 @@ impl MdViewApp {
     ) -> (AnyElement, Option<&UniformListScrollHandle>) {
         let chrome = self.theme.chrome;
         let Some(folder) = &self.folder else {
+            let open = div()
+                .id("sidebar-open-folder")
+                .px(px(10.))
+                .py(px(6.))
+                .border_1()
+                .border_color(hsla_from_rgb(chrome.border))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .gap(px(6.))
+                .text_size(px(12.5))
+                .bg(hsla_from_rgb(chrome.active_bg))
+                .cursor_pointer()
+                .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+                .on_click(cx.listener(|this, _, _, cx| this.prompt_open_folder(cx)))
+                .child(icon_svg(Icon::FolderPlus, 14., hsla_from_rgb(chrome.text)))
+                .child("Open Folder…");
             let empty = div()
                 .size_full()
                 .flex()
@@ -651,169 +429,134 @@ impl MdViewApp {
                 .items_center()
                 .justify_center()
                 .gap(px(10.))
-                .px(px(16.))
+                .text_size(px(12.))
+                .text_color(hsla_from_rgb(chrome.text_muted))
                 .child(icon_svg(
                     Icon::Folder,
                     28.,
                     hsla_from_rgb(chrome.text_muted).opacity(0.55),
                 ))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(hsla_from_rgb(chrome.text_muted))
-                        .child("No folder opened"),
-                )
-                .child(
-                    div()
-                        .id("sidebar-open-folder")
-                        .px(px(12.))
-                        .py(px(6.))
-                        .rounded(px(5.))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(hsla_from_rgb(chrome.text))
-                        .bg(hsla_from_rgb(chrome.active_bg))
-                        .border_1()
-                        .border_color(hsla_from_rgb(chrome.border))
-                        .cursor_pointer()
-                        .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
-                        .on_click(cx.listener(|this, _, _, cx| this.prompt_open_folder(cx)))
-                        .child(icon_svg(Icon::FolderPlus, 14., hsla_from_rgb(chrome.text)))
-                        .child("Open Folder…"),
-                );
+                .child("No folder opened")
+                .child(open);
             return (empty.into_any_element(), None);
         };
-
-        let rows = Arc::clone(&folder.visible_rows);
-        let cwd = if self.current_path.as_deref().is_some_and(Path::is_relative) {
-            std::env::current_dir().ok()
-        } else {
-            folder.cwd_snapshot.clone()
-        };
-        let active = self
-            .current_path
-            .as_deref()
-            .map(|p| normalize_lexical(p, cwd.as_deref()));
-        let app = cx.entity().downgrade();
-        let root_norm = folder.normalized_root.clone();
-        let use_root_norm = folder.cwd_snapshot.is_none() && cwd.is_some();
-
-        let list = uniform_list("folder-list", rows.len(), move |range, _, _| {
+        if let Some(panel) = &folder.panel {
+            return panel.render_results(folder, self.theme, self.workspace.hit_line, cx);
+        }
+        if folder.snapshot.rows.is_empty() {
+            return (
+                div()
+                    .p(px(12.))
+                    .text_size(px(12.))
+                    .text_color(hsla_from_rgb(chrome.text_muted))
+                    .child("Reading folder…")
+                    .into_any_element(),
+                None,
+            );
+        }
+        let snapshot = folder.snapshot.clone();
+        let active = folder.active.clone();
+        let theme = self.theme;
+        let max_indent = (self.config.sidebar_width - 138.).max(12.);
+        let app = cx.weak_entity();
+        let list = uniform_list("folder-list", snapshot.rows.len(), move |range, _, _| {
             range
                 .map(|ix| {
-                    let row = &rows[ix];
-                    if let RowKind::Notice(msg) = &row.kind {
-                        return div()
-                            .id(SharedString::from(format!("folder-row-{ix}")))
-                            .w_full()
-                            .h(px(TREE_ROW_HEIGHT))
-                            .pl(px(12. + f32::from(row.depth) * TREE_INDENT_STEP))
-                            .pr(px(8.))
-                            .flex()
-                            .items_center()
-                            .text_size(px(11.5))
-                            .text_color(hsla_from_rgb(chrome.text_muted))
-                            .overflow_hidden()
-                            .whitespace_nowrap()
-                            .text_ellipsis()
-                            .child(msg.clone())
-                            .into_any_element();
-                    }
-
-                    let selected = active.as_ref().is_some_and(|a| {
-                        if use_root_norm && row.normalized.is_relative() {
-                            paths_equal(a, &root_norm.join(&row.normalized))
-                        } else {
-                            paths_equal(a, &row.normalized)
+                    let (path, directory, open, depth) = match &snapshot.rows[ix] {
+                        Row::Hint { text, depth } => {
+                            return div()
+                                .id(("tree-hint", ix))
+                                .w_full()
+                                .h(px(24.))
+                                .flex()
+                                .items_center()
+                                .pl(px(7. + (*depth as f32 * 12.).min(max_indent)))
+                                .text_size(px(11.5))
+                                .text_color(hsla_from_rgb(chrome.text_muted))
+                                .tooltip(controls::tip(theme, text.clone()))
+                                .child(controls::label(text.clone()));
                         }
-                    });
-                    let is_dir = matches!(row.kind, RowKind::Directory { .. });
-                    let is_expanded = matches!(row.kind, RowKind::Directory { expanded: true });
-                    let is_md = matches!(row.kind, RowKind::MarkdownFile);
-
-                    let icon = match row.kind {
-                        RowKind::Directory { expanded: true } => Icon::FolderOpen,
-                        RowKind::Directory { expanded: false } => Icon::Folder,
-                        RowKind::MarkdownFile => Icon::Markdown,
-                        RowKind::OtherFile => Icon::File,
-                        RowKind::Notice(_) => Icon::File,
+                        Row::Item {
+                            path,
+                            directory,
+                            open,
+                            depth,
+                        } => (path.clone(), *directory, *open, *depth),
                     };
-                    let icon_color = if selected {
-                        hsla_from_rgb(chrome.accent)
-                    } else if is_dir || is_md {
-                        hsla_from_rgb(chrome.text_muted)
-                    } else {
-                        hsla_from_rgb(chrome.text_muted).opacity(0.65)
+                    let markdown = !directory && is_markdown(&path);
+                    let icon = match (directory, open) {
+                        (true, true) => Icon::FolderOpen,
+                        (true, false) => Icon::Folder,
+                        _ if markdown => Icon::Markdown,
+                        _ => Icon::File,
                     };
-                    let text_color = if selected || is_dir || is_md {
-                        hsla_from_rgb(chrome.text)
-                    } else {
-                        hsla_from_rgb(chrome.text_muted)
-                    };
-
-                    let path = row.path.clone();
+                    let selected = active.as_deref().is_some_and(|p| same_path(p, &path));
+                    let name = controls::file_name(&path);
+                    let more = controls::more(theme, &app, &path, directory);
+                    let right_click = controls::right_click(&app, &path, directory);
                     let app = app.clone();
-                    let mut el = div()
-                        .id(SharedString::from(format!("folder-row-{ix}")))
-                        .relative()
+                    div()
+                        .id(("tree-row", ix))
                         .w_full()
-                        .h(px(TREE_ROW_HEIGHT))
-                        .px(px(6.))
+                        .h(px(24.))
                         .rounded(px(4.))
+                        .relative()
+                        .children(
+                            (0..depth)
+                                .take_while(|level| *level as f32 * 12. < max_indent)
+                                .map(|level| {
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .bottom_0()
+                                        .left(px(8. + level as f32 * 12.))
+                                        .w(px(1.))
+                                        .bg(hsla_from_rgb(chrome.border_subtle))
+                                }),
+                        )
+                        .pl(px(3. + (depth as f32 * 12.).min(max_indent)))
                         .flex()
                         .items_center()
-                        .gap(px(5.))
+                        .gap(px(3.))
                         .cursor_pointer()
                         .text_size(px(12.5))
-                        .text_color(text_color)
+                        .text_color(hsla_from_rgb(if directory || markdown {
+                            chrome.text
+                        } else {
+                            chrome.text_muted
+                        }))
                         .when(selected, |el| {
                             el.bg(hsla_from_rgb(chrome.active_bg))
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(hsla_from_rgb(chrome.accent))
+                                .font_weight(FontWeight::SEMIBOLD)
                         })
-                        .when(!selected, |el| {
-                            el.hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
-                        })
+                        .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+                        .on_mouse_down(MouseButton::Right, right_click)
                         .on_click(move |_, window, cx| {
                             let _ = app.update(cx, |view, cx| {
-                                if is_dir {
-                                    view.toggle_tree_dir(path.clone(), cx);
+                                if directory {
+                                    let Some(folder) = &mut view.folder else {
+                                        return;
+                                    };
+                                    folder.reveal = false;
+                                    if folder.branches.toggle(&folder.root, &path) {
+                                        folder.rebuild(cx);
+                                    } else {
+                                        view.set_transient_notice(
+                                            "Tree limit reached. Collapse a folder or use search.",
+                                            cx,
+                                        );
+                                    }
+                                } else if markdown {
+                                    view.open_at_line(path.to_path_buf(), 0, window, cx);
                                 } else {
-                                    view.open_path(path.clone(), None, window, cx);
+                                    view.open_path(path.to_path_buf(), None, window, cx);
                                 }
                             });
-                        });
-
-                    // Subtle Zed/VSCode-style vertical indent guides for nested levels.
-                    if row.depth > 0 {
-                        for level in 0..row.depth {
-                            let guide_x = 12. + f32::from(level) * TREE_INDENT_STEP;
-                            el = el.child(
-                                div()
-                                    .absolute()
-                                    .top_0()
-                                    .bottom_0()
-                                    .left(px(guide_x))
-                                    .w(px(1.))
-                                    .bg(hsla_from_rgb(chrome.border_subtle)),
-                            );
-                        }
-                        el = el.pl(px(6. + f32::from(row.depth) * TREE_INDENT_STEP));
-                    }
-
-                    // Disclosure chevron for folders, matching spacer for files.
-                    let chevron = if is_dir {
-                        div()
-                            .w(px(13.))
-                            .h(px(13.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(icon_svg(
-                                if is_expanded {
+                        })
+                        .child(div().w(px(11.)).flex_none().when(directory, |el| {
+                            el.child(icon_svg(
+                                if open {
                                     Icon::ChevronDown
                                 } else {
                                     Icon::ChevronRight
@@ -821,128 +564,30 @@ impl MdViewApp {
                                 11.,
                                 hsla_from_rgb(chrome.text_muted),
                             ))
-                    } else {
-                        div().w(px(13.)).h(px(13.)).flex_shrink_0()
-                    };
-
-                    el.child(chevron)
-                        .child(icon_svg(icon, 14., icon_color))
+                        }))
+                        .child(icon_svg(
+                            icon,
+                            14.,
+                            hsla_from_rgb(if directory || selected {
+                                chrome.accent
+                            } else {
+                                chrome.text_muted
+                            }),
+                        ))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .text_ellipsis()
-                                .child(row.name.clone()),
+                            controls::label(name.clone())
+                                .id("tree-name")
+                                .ml(px(2.))
+                                .tooltip(controls::tip(theme, name)),
                         )
-                        .into_any_element()
+                        .child(more)
                 })
                 .collect::<Vec<_>>()
         })
         .size_full()
-        .py(px(4.))
-        .px(px(4.))
+        .p(px(5.))
         .pr(px(SCROLLBAR_TRACK_SIZE + 2.))
         .track_scroll(&folder.scroll);
         (list.into_any_element(), Some(&folder.scroll))
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn markdown_extensions_are_case_insensitive_and_exact() {
-        for name in [
-            "notes.md",
-            "README.MARKDOWN",
-            "abc.mdown",
-            "教程.MkD",
-            "post.MDX",
-        ] {
-            assert!(is_markdown(Path::new(name)));
-        }
-        for name in [".md", "LICENSE", "test.txt", "notes.md.bak", "img.png"] {
-            assert!(!is_markdown(Path::new(name)));
-        }
-    }
-
-    #[test]
-    fn lexical_normalization_matches_relative_and_parent_segments() {
-        let cwd = Path::new("/workspace/book");
-        assert_eq!(
-            normalize_lexical(Path::new("./README.md"), Some(cwd)),
-            PathBuf::from("/workspace/book/README.md")
-        );
-        assert_eq!(
-            normalize_lexical(Path::new("/workspace/book/sub/../README.md"), Some(cwd)),
-            PathBuf::from("/workspace/book/README.md")
-        );
-    }
-
-    #[test]
-    fn tree_filters_hidden_and_non_markdown_unless_show_all_enabled() {
-        let root = std::env::temp_dir().join(format!(
-            "mdview-tree-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir(&root).unwrap();
-        fs::create_dir(root.join(".git")).unwrap();
-        fs::create_dir(root.join("chapters")).unwrap();
-        fs::write(root.join("intro.md"), []).unwrap();
-        fs::write(root.join("notes.txt"), []).unwrap();
-        fs::write(root.join(".hidden.md"), []).unwrap();
-        fs::write(root.join("chapters/ch1.md"), []).unwrap();
-        fs::write(root.join("chapters/diagram.png"), []).unwrap();
-
-        #[cfg(unix)]
-        std::os::unix::fs::symlink(&root, root.join("loop")).unwrap();
-
-        let mut cache = HashMap::new();
-        cache.insert(root.clone(), DirState::Ready(Arc::new(scan_folder(&root).unwrap())));
-        cache.insert(
-            root.join("chapters"),
-            DirState::Ready(Arc::new(scan_folder(&root.join("chapters")).unwrap())),
-        );
-        let mut expanded = HashSet::new();
-        expanded.insert(root.clone());
-        expanded.insert(root.join("chapters"));
-
-        let filtered = build_visible_rows(&root, &expanded, &cache, None, false);
-        let filtered_names: Vec<_> = filtered
-            .iter()
-            .map(|r| (r.depth, r.name.to_string()))
-            .collect();
-        assert_eq!(
-            filtered_names,
-            vec![
-                (0, "chapters".to_string()),
-                (1, "ch1.md".to_string()),
-                (0, "intro.md".to_string()),
-            ]
-        );
-
-        let all = build_visible_rows(&root, &expanded, &cache, None, true);
-        let all_names: Vec<_> = all.iter().map(|r| (r.depth, r.name.to_string())).collect();
-        assert_eq!(
-            all_names,
-            vec![
-                (0, ".git".to_string()),
-                (0, "chapters".to_string()),
-                (1, "ch1.md".to_string()),
-                (1, "diagram.png".to_string()),
-                (0, ".hidden.md".to_string()),
-                (0, "intro.md".to_string()),
-                (0, "notes.txt".to_string()),
-            ]
-        );
-
-        fs::remove_dir_all(&root).unwrap();
     }
 }

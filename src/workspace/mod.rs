@@ -1,0 +1,702 @@
+//! Window-local note sessions. GPUI entities never leave the foreground thread;
+//! readers, writers and the preview parser only receive owned, immutable snapshots.
+mod actions;
+mod chrome;
+mod dialogs;
+mod drafts;
+mod shelf;
+use shelf::Shelf;
+
+use super::*;
+use crate::note_input::{InputEvent, NoteInput, MAX_EDITOR_BYTES};
+use crate::paste::{self, Attachment};
+use gpui::{Entity, ScrollHandle};
+use mdview::catalog::Mode as LibraryMode;
+use std::io;
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Mutex,
+};
+
+const MAX_TABS: usize = 20;
+const MAX_HISTORY: usize = 128;
+const MAX_TAB_SOURCE_BYTES: usize = 64 * 1024 * 1024;
+
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+enum View {
+    #[default]
+    Preview,
+    Split,
+    Source,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Visit {
+    path: PathBuf,
+    offset: ListOffset,
+    line: usize,
+}
+
+pub(super) enum Navigation {
+    Open(Option<String>),
+    Line(usize),
+    History { visit: Visit, back: bool },
+    Created,
+    Rename,
+    Trash,
+    Reload,
+    AfterClose,
+}
+
+#[derive(Default)]
+struct History {
+    back: Vec<Visit>,
+    forward: Vec<Visit>,
+}
+
+impl History {
+    fn push(stack: &mut Vec<Visit>, visit: Visit) {
+        if stack.len() == MAX_HISTORY {
+            stack.remove(0);
+        }
+        stack.push(visit);
+    }
+
+    // Only move the cursor once the destination has successfully loaded.
+    fn record(&mut self, previous: Option<Visit>, path: &Path, nav: &Navigation) {
+        if let Navigation::History { back, .. } = nav {
+            let (from, to) = if *back {
+                (&mut self.back, &mut self.forward)
+            } else {
+                (&mut self.forward, &mut self.back)
+            };
+            from.pop();
+            if let Some(old) = previous {
+                Self::push(to, old);
+            }
+        } else if let Some(old) = previous {
+            let jump = matches!(nav, Navigation::Line(1..) | Navigation::Open(Some(_)));
+            if !matches!(nav, Navigation::AfterClose) && (old.path != path || jump) {
+                Self::push(&mut self.back, old);
+                self.forward.clear();
+            }
+        }
+    }
+
+    fn forget(&mut self, path: &Path) {
+        self.back.retain(|v| v.path != path);
+        self.forward.retain(|v| v.path != path);
+    }
+}
+
+#[derive(Default)]
+struct DraftGate {
+    revision: AtomicU64,
+    writer: Mutex<()>,
+}
+
+struct Tab {
+    path: PathBuf,
+    base: Snapshot,
+    input: Option<Entity<NoteInput>>,
+    subscriptions: Vec<gpui::Subscription>,
+    mode: View,
+    wrap: bool,
+    scroll: ListOffset,
+    dirty: bool,
+    conflict: bool,
+    recovered: bool,
+    pending: Vec<Attachment>,
+    images: Rc<HashMap<String, Arc<gpui::Image>>>,
+    gate: Arc<DraftGate>,
+    backup_task: Option<Task<()>>,
+    backup_error: Option<String>,
+}
+
+impl Tab {
+    fn new(path: PathBuf, base: Snapshot) -> Self {
+        Self {
+            path,
+            base,
+            input: None,
+            subscriptions: Vec::new(),
+            mode: View::Preview,
+            wrap: true,
+            scroll: ListOffset::default(),
+            dirty: false,
+            conflict: false,
+            recovered: false,
+            pending: Vec::new(),
+            images: Rc::default(),
+            gate: Arc::default(),
+            backup_task: None,
+            backup_error: None,
+        }
+    }
+
+    fn read_only(&self) -> Option<&str> {
+        if self.base.text.len() > MAX_EDITOR_BYTES {
+            return Some("Preview only: note exceeds 4 MiB");
+        }
+        self.base.read_only.as_deref()
+    }
+
+    fn line(&self, cx: &App) -> usize {
+        self.input.as_ref().map_or(1, |input| input.read(cx).line())
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Workspace {
+    tabs: Vec<Tab>,
+    shelf: Shelf,
+    pub(super) hit_line: Option<usize>,
+    tab_scroll: ScrollHandle,
+    history: History,
+    pub(super) lines: Vec<usize>,
+    pub(super) busy: bool,
+    pub(super) epoch: u64,
+    pending_recheck: Option<PathBuf>,
+    recheck_task: Option<Task<()>>,
+    dialog: Option<dialogs::Dialog>,
+    preview_task: Option<Task<()>>,
+}
+
+pub(super) fn note_path(path: PathBuf) -> PathBuf {
+    let path = std::path::absolute(&path).unwrap_or(path);
+    let mut out = PathBuf::new();
+    for part in path.components() {
+        if part == std::path::Component::ParentDir {
+            out.pop();
+        } else {
+            out.push(part);
+        }
+    }
+    out
+}
+
+pub(super) fn read_snapshot(path: &Path) -> io::Result<Snapshot> {
+    if !folder::is_markdown(path) {
+        return Err(io::Error::other("Choose a Markdown note or a folder"));
+    }
+    vault::read(path)
+}
+
+pub(super) struct Opened {
+    parsed: LoadedDocument,
+    base: Snapshot,
+    watch: notify::Result<FileWatch>,
+    conflict: bool,
+    recovered: bool,
+}
+
+impl Opened {
+    pub(super) fn read(path: &Path, font: f32, width: f32) -> io::Result<Self> {
+        let watch = FileWatch::new(path);
+        let (base, parsed) = LoadedDocument::read(path, font, width)?;
+        Ok(Self {
+            parsed,
+            base,
+            watch,
+            conflict: false,
+            recovered: vault::has_draft(path),
+        })
+    }
+}
+
+pub(super) struct Draft {
+    base: Snapshot,
+    text: String,
+}
+
+impl Draft {
+    // A deleted file must not make an unsaved tab impossible to reopen.
+    pub(super) fn reopen(self, path: &Path, font: f32, width: f32) -> Opened {
+        let watch = FileWatch::new(path);
+        let conflict = !read_snapshot(path).is_ok_and(|disk| disk.same_version(&self.base));
+        let parsed = LoadedDocument::parse(&self.text, font, width);
+        Opened {
+            parsed,
+            base: self.base,
+            watch,
+            conflict,
+            recovered: false,
+        }
+    }
+}
+
+fn block_for_line(lines: &[usize], target: usize) -> usize {
+    lines
+        .partition_point(|line| *line <= target)
+        .saturating_sub(1)
+}
+
+impl MdViewApp {
+    fn tab(&self) -> Option<&Tab> {
+        let path = self.current_path.as_deref()?;
+        self.workspace.tabs.iter().find(|tab| tab.path == path)
+    }
+
+    fn tab_mut(&mut self) -> Option<&mut Tab> {
+        let path = self.current_path.as_deref()?;
+        self.workspace.tabs.iter_mut().find(|tab| tab.path == path)
+    }
+
+    fn view_mode(&self) -> View {
+        self.tab().map_or(View::Preview, |tab| tab.mode)
+    }
+
+    pub(super) fn preview_images(&self) -> Rc<HashMap<String, Arc<gpui::Image>>> {
+        self.tab().map(|tab| tab.images.clone()).unwrap_or_default()
+    }
+
+    pub(super) fn can_navigate(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.workspace.busy {
+            self.set_transient_notice("Please wait for the current file operation", cx);
+            return false;
+        }
+        self.workspace.dialog.is_none()
+    }
+
+    pub(super) fn draft_for(&self, path: &Path, cx: &App) -> Option<Draft> {
+        let tab = self
+            .workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.path == path && tab.dirty)?;
+        Some(Draft {
+            base: tab.base.clone(),
+            text: tab.input.as_ref()?.read(cx).text().to_owned(),
+        })
+    }
+
+    pub(super) fn remember_position(&mut self, cx: &App) -> Option<Visit> {
+        let offset = self.list_state.logical_scroll_top();
+        let tab = self.tab_mut()?;
+        tab.scroll = offset;
+        Some(Visit {
+            path: tab.path.clone(),
+            offset,
+            line: tab.line(cx),
+        })
+    }
+
+    pub(super) fn open_at_line(
+        &mut self,
+        path: PathBuf,
+        line: usize,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigate(path, Navigation::Line(line), window, cx);
+    }
+
+    pub(super) fn travel(&mut self, back: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let stack = if back {
+            &self.workspace.history.back
+        } else {
+            &self.workspace.history.forward
+        };
+        if let Some(visit) = stack.last().cloned() {
+            self.navigate(
+                visit.path.clone(),
+                Navigation::History { visit, back },
+                window,
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn remember_jump(&mut self, cx: &App) {
+        if let Some(visit) = self.remember_position(cx) {
+            History::push(&mut self.workspace.history.back, visit);
+            self.workspace.history.forward.clear();
+        }
+    }
+
+    pub(super) fn finish_navigation(
+        &mut self,
+        path: PathBuf,
+        opened: Opened,
+        navigation: Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let previous = self.remember_position(cx);
+        let same = self.current_path.as_ref() == Some(&path);
+        let mut retained_bytes = self
+            .workspace
+            .tabs
+            .iter()
+            .filter(|t| t.path != path)
+            .map(|t| t.base.text.len())
+            .sum::<usize>();
+        let is_new = !self.workspace.tabs.iter().any(|tab| tab.path == path);
+        while (is_new && self.workspace.tabs.len() >= MAX_TABS)
+            || retained_bytes + opened.base.text.len() > MAX_TAB_SOURCE_BYTES
+        {
+            // Never evict a draft. Keep a strict cap on retained editors and undo history.
+            if let Some(i) = self.workspace.tabs.iter().position(|t| {
+                !t.dirty && t.path != path && Some(&t.path) != self.current_path.as_ref()
+            }) {
+                retained_bytes -= self.workspace.tabs.remove(i).base.text.len();
+            } else if !is_new {
+                // A draft must always remain reachable, even after a large
+                // active note was replaced on disk.
+                break;
+            } else {
+                self.status_notice = None;
+                self.error_banner = Some(
+                    "Tab or memory limit reached. Close a note before opening another.".into(),
+                );
+                return;
+            }
+        }
+        self.workspace.preview_task = None;
+        self.workspace.recheck_task = None;
+        self.workspace.pending_recheck = None;
+        self.workspace.history.record(previous, &path, &navigation);
+        let Opened {
+            parsed,
+            base,
+            watch,
+            conflict,
+            recovered,
+        } = opened;
+        let lossy = base.lossy();
+        let index = if let Some(index) = self.workspace.tabs.iter().position(|tab| tab.path == path)
+        {
+            let tab = &mut self.workspace.tabs[index];
+            if !tab.dirty && !tab.base.same_version(&base) {
+                tab.input = None;
+                tab.subscriptions.clear();
+                tab.pending.clear();
+                tab.images = Rc::default();
+                tab.base = base;
+            }
+            index
+        } else {
+            self.workspace.tabs.push(Tab::new(path.clone(), base));
+            self.workspace.tabs.len() - 1
+        };
+        let tab = &mut self.workspace.tabs[index];
+        tab.conflict = conflict;
+        tab.recovered = recovered;
+        if matches!(navigation, Navigation::Created) {
+            tab.mode = View::Split;
+        }
+        if tab.base.text.len() > MAX_EDITOR_BYTES {
+            tab.mode = View::Preview;
+        }
+        let mut offset = tab.scroll;
+        let mode = tab.mode;
+        let anchor = if let Navigation::Open(anchor) = &navigation {
+            anchor.as_deref()
+        } else {
+            None
+        };
+        self.apply_loaded_document(parsed, Some(path.clone()), anchor, window, cx);
+        self.status_notice = None;
+        self.watch_task = match watch {
+            Ok(watch) => Some(self.watch_file(path.clone(), watch, window, cx)),
+            Err(err) => {
+                self.error_banner = Some(format!("Live reload unavailable: {err}"));
+                None
+            }
+        };
+        self.workspace.hit_line = match &navigation {
+            Navigation::Line(line) => Some(*line),
+            _ => None,
+        };
+        self.visit_shelf(&path, false, cx);
+        self.workspace.tab_scroll.scroll_to_item(index);
+        self.library_file_changed(cx);
+        self.focus_handle.focus(window, cx);
+        let mut line = 0;
+        if let Navigation::History { visit, .. } = &navigation {
+            offset = visit.offset;
+            line = visit.line;
+        } else if let Navigation::Line(target) = &navigation {
+            line = *target;
+        }
+        let mut target_mode = mode;
+        if line > 0 && !matches!(navigation, Navigation::History { .. }) {
+            offset = ListOffset {
+                item_ix: block_for_line(&self.workspace.lines, line),
+                offset_in_item: px(0.),
+            };
+            // A block may be a long code fence or table. Show the exact source line too.
+            if mode == View::Preview
+                && self
+                    .tab()
+                    .is_some_and(|t| t.base.text.len() <= MAX_EDITOR_BYTES)
+            {
+                target_mode = View::Split;
+            }
+        }
+        if anchor.is_none() && (!same || line != 0) {
+            offset.item_ix = offset
+                .item_ix
+                .min(self.document.blocks.len().saturating_sub(1));
+            self.list_state.scroll_to(offset);
+        }
+        self.set_view(target_mode, window, cx);
+        if line > 0 {
+            self.show_source_line(line, cx);
+        }
+        if let Some(anchor) = anchor {
+            if let Some(line) = self
+                .heading_anchors
+                .get(anchor)
+                .and_then(|ix| self.workspace.lines.get(*ix))
+            {
+                self.show_source_line(*line, cx);
+            }
+        }
+        if lossy {
+            self.set_transient_notice("Invalid UTF-8 · preview only", cx);
+        }
+        match navigation {
+            Navigation::Rename => self.request_rename(path, window, cx),
+            Navigation::Trash => self.request_trash(path, window, cx),
+            _ => {}
+        }
+    }
+
+    // A watcher may race a save, or its read may finish during a modal write.
+    // Coalesce those events and read once after completion, never idle-poll.
+    pub(super) fn queue_recheck(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.workspace.pending_recheck = self.current_path.clone();
+        self.flush_recheck(window, cx);
+    }
+
+    pub(super) fn flush_recheck(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.loading || self.workspace.busy {
+            return;
+        }
+        let Some(path) = self.workspace.pending_recheck.take() else {
+            return;
+        };
+        if self.current_path.as_ref() != Some(&path) {
+            return;
+        }
+        let epoch = self.workspace.epoch;
+        let font = self.config.font_size;
+        let width = self.config.content_max_width;
+        self.workspace.recheck_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let file = path.clone();
+            let result = cx
+                .background_executor()
+                .spawn(async move { LoadedDocument::read(&file, font, width) })
+                .await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                if view.current_path.as_ref() != Some(&path) {
+                    return;
+                }
+                if view.workspace.epoch != epoch || view.loading || view.workspace.busy {
+                    view.queue_recheck(window, cx);
+                    return;
+                }
+                match result {
+                    Ok((base, parsed)) => view.disk_changed(base, parsed, window, cx),
+                    Err(_) => view.mark_missing(),
+                }
+                cx.notify();
+            });
+        }));
+    }
+
+    pub(super) fn disk_changed(
+        &mut self,
+        snapshot: Snapshot,
+        parsed: LoadedDocument,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace.recheck_task = None;
+        let Some(tab) = self.tab_mut() else { return };
+        if tab.base.same_version(&snapshot) {
+            tab.conflict = false;
+            if self
+                .error_banner
+                .as_deref()
+                .is_some_and(|s| s.starts_with("Could not reload"))
+            {
+                self.error_banner = None;
+            }
+            return;
+        }
+        if tab.dirty || self.workspace.dialog.is_some() {
+            if let Some(tab) = self.tab_mut() {
+                tab.conflict = true;
+            }
+            return;
+        }
+        let tab = self.tab_mut().unwrap();
+        let mode = tab.mode;
+        let line = tab.line(cx);
+        let path = tab.path.clone();
+        tab.base = snapshot;
+        tab.pending.clear();
+        tab.images = Rc::default();
+        if tab.base.text.len() > MAX_EDITOR_BYTES {
+            tab.mode = View::Preview;
+            tab.input = None;
+            tab.subscriptions.clear();
+        }
+        if let Some(input) = &tab.input {
+            input.update(cx, |input, cx| {
+                input.set_text(tab.base.text.to_string(), cx);
+                input.go_to_line(line, cx);
+            });
+        }
+        tab.conflict = false;
+        self.workspace.preview_task = None;
+        self.apply_loaded_document(parsed, Some(path), None, window, cx);
+        if mode != self.view_mode() {
+            self.focus_handle.focus(window, cx);
+        }
+    }
+
+    pub(super) fn mark_missing(&mut self) {
+        if let Some(tab) = self.tab_mut() {
+            tab.conflict = true;
+        }
+    }
+
+    pub(super) fn show_source_line(&self, line: usize, cx: &mut Context<Self>) {
+        if let Some(input) = self.tab().and_then(|t| t.input.as_ref()) {
+            input.update(cx, |input, cx| input.go_to_line(line, cx));
+        }
+    }
+
+    fn set_view(&mut self, mode: View, window: &mut Window, cx: &mut Context<Self>) {
+        self.dismiss_menus();
+        let Some(tab) = self.tab() else { return };
+        if tab.mode == View::Source && mode != View::Source {
+            self.list_state.scroll_to(ListOffset {
+                item_ix: block_for_line(&self.workspace.lines, tab.line(cx)),
+                offset_in_item: px(0.),
+            });
+        }
+        if mode != View::Preview && tab.base.text.len() > MAX_EDITOR_BYTES {
+            self.set_transient_notice("Large note · preview only", cx);
+            return;
+        }
+        if mode != View::Preview && tab.input.is_none() {
+            let initial_line = self
+                .workspace
+                .lines
+                .get(self.list_state.logical_scroll_top().item_ix)
+                .copied()
+                .unwrap_or(1);
+            let text = tab.base.text.to_string();
+            let input = cx.new(|cx| NoteInput::new(text, true, cx));
+            let changed = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
+                if !this.tab().is_some_and(|t| t.input.as_ref() == Some(input)) {
+                    return;
+                }
+                match event {
+                    InputEvent::Changed => this.note_changed(window, cx),
+                    InputEvent::Rejected(reason) => {
+                        this.error_banner = Some((*reason).into());
+                        cx.notify();
+                    }
+                    InputEvent::Escape => {
+                        this.focus_handle.focus(window, cx);
+                        cx.notify();
+                    }
+                    InputEvent::PasteImage(image) => {
+                        this.stage_image(Some(image.clone()), None, window, cx)
+                    }
+                    InputEvent::Submit => {}
+                }
+            });
+            if initial_line > 1 {
+                input.update(cx, |edit, cx| edit.go_to_line(initial_line, cx));
+            }
+            let focus = input.focus_handle(cx);
+            let focused = cx.on_focus(&focus, window, |this, _, cx| {
+                this.search.editing = false;
+                cx.notify();
+            });
+            let blurred = cx.on_blur(&focus, window, |_, _, cx| cx.notify());
+            let tab = self.tab_mut().unwrap();
+            tab.subscriptions = vec![changed, focused, blurred];
+            tab.input = Some(input);
+        }
+        let tab = self.tab_mut().unwrap();
+        tab.mode = mode;
+        if mode == View::Preview {
+            self.focus_handle.focus(window, cx);
+        } else if let Some(input) = &tab.input {
+            input.focus_handle(cx).focus(window, cx);
+            self.search.editing = false;
+            if mode == View::Source {
+                self.search = search::SearchState::default();
+            }
+        }
+        cx.notify();
+    }
+
+    pub(super) fn cycle_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = match self.view_mode() {
+            View::Preview => View::Split,
+            View::Split => View::Source,
+            View::Source => View::Preview,
+        };
+        self.set_view(next, window, cx);
+    }
+
+    pub(super) fn find_in_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.view_mode() == View::Source {
+            self.set_view(View::Split, window, cx);
+        }
+        self.focus_handle.focus(window, cx);
+        self.open_search(cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn visit(name: &str) -> Visit {
+        Visit {
+            path: name.into(),
+            offset: ListOffset::default(),
+            line: 1,
+        }
+    }
+    #[test]
+    fn navigation_only_moves_on_success_and_branches_clear_forward() {
+        let mut h = History::default();
+        h.record(
+            Some(visit("a.md")),
+            Path::new("b.md"),
+            &Navigation::Open(None),
+        );
+        h.record(
+            Some(visit("b.md")),
+            Path::new("a.md"),
+            &Navigation::History {
+                visit: visit("a.md"),
+                back: true,
+            },
+        );
+        assert!(h.back.is_empty());
+        assert_eq!(h.forward[0].path, Path::new("b.md"));
+        h.record(Some(visit("a.md")), Path::new("c.md"), &Navigation::Line(8));
+        assert!(h.forward.is_empty());
+        assert_eq!(h.back.len(), 1);
+        h.forget(Path::new("a.md"));
+        assert!(h.back.is_empty());
+    }
+    #[test]
+    fn line_lookup_handles_blank_lines_and_continuations() {
+        let lines = [2, 6, 10, 74, 90];
+        for (target, ix) in [(1, 0), (9, 1), (10, 2), (73, 2), (74, 3), (999, 4)] {
+            assert_eq!(block_for_line(&lines, target), ix);
+        }
+        assert_eq!(block_for_line(&[], 1), 0);
+    }
+}

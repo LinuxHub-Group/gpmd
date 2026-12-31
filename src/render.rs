@@ -459,6 +459,7 @@ pub struct RenderContext {
     pub rich_render_cache: Rc<RefCell<RichRenderCache>>,
     pub rich_source_overrides: Rc<RefCell<HashSet<usize>>>,
     pub image_path_cache: Rc<RefCell<ImagePathCache>>,
+    pub pending_images: Rc<HashMap<String, Arc<gpui::Image>>>,
     pub app: WeakEntity<MdViewApp>,
 }
 
@@ -1318,19 +1319,35 @@ fn render_image(
         url
     };
 
-    // Bounded cache for local image path resolution so fast scrolling never hits `fs::is_file()`.
-    let resolved_path = ctx
-        .image_path_cache
-        .borrow_mut()
-        .resolve(url, ctx.base_dir.as_deref());
+    // Match draft destinations before consulting even a cached filesystem miss. Split
+    // URL suffixes before decoding so an escaped `#` can be part of a local filename.
+    let path = url.split(['?', '#']).next().unwrap_or_default();
+    let decoded = percent_encoding::percent_decode_str(path)
+        .decode_utf8()
+        .ok()
+        .filter(|s| !s.contains("://") && Path::new(s.as_ref()).is_relative());
+    let local = decoded.as_deref().unwrap_or(path);
+    let key = local.strip_prefix("./").unwrap_or(local);
+    let image = ctx
+        .pending_images
+        .get(url)
+        .or_else(|| ctx.pending_images.get(key))
+        .cloned()
+        .map(img)
+        .or_else(|| {
+            ctx.image_path_cache
+                .borrow_mut()
+                .resolve(local, ctx.base_dir.as_deref())
+                .map(img)
+        });
 
-    if let Some(local_path) = resolved_path {
+    if let Some(image) = image {
         let fallback_alt = caption.to_string();
         let fallback_bg = hsla_from_rgb(md.image_placeholder_bg);
         let fallback_border = hsla_from_rgb(md.code_block_border);
         let fallback_text = hsla_from_rgb(md.text_muted);
 
-        let image_el = img(local_path)
+        let image_el = image
             .id(SharedString::from(format!("img-{block_ix}")))
             .max_w_full()
             .max_h(px(480.))

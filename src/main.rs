@@ -1,12 +1,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-//! Entry point for `mdview` — a lightweight, read-only, Zed-styled Markdown viewer built with GPUI.
+//! Entry point for `mdview` — a native, folder-based Markdown knowledge base.
 
 mod about;
 mod app;
 mod diagram;
 mod icons;
 mod inline_math;
+mod note_input;
+mod paste;
 mod render;
 mod scrollbar;
 mod selectable_text;
@@ -23,7 +25,7 @@ use gpui::{
 };
 use gpui_platform::application;
 
-use crate::app::{MdViewApp, Quit};
+use crate::app::MdViewApp;
 use crate::icons::Icons;
 
 /// Coordinates macOS `application:openURLs:` events across cold launch (before `run` fires)
@@ -39,7 +41,7 @@ fn parse_cli_arg() -> Option<PathBuf> {
         match s {
             "-h" | "--help" => {
                 println!(
-                    "mdview {} — Lightweight, read-only, Zed-styled Markdown viewer\n\n\
+                    "mdview {} — Local Markdown knowledge base\n\n\
                      USAGE:\n    mdview [FILE.md | FOLDER]\n\n\
                      OPTIONS:\n    -h, --help       Show this help message\n    -V, --version    Show version",
                     env!("CARGO_PKG_VERSION")
@@ -214,7 +216,7 @@ fn main() {
     });
 
     app.run(move |cx: &mut App| {
-        cx.on_action(|_: &Quit, cx| cx.quit());
+        // Quit is handled per window so unsaved drafts are never bypassed.
 
         let mut startup_paths: Vec<PathBuf> = initial_path.into_iter().collect();
         {
