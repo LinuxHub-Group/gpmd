@@ -1,15 +1,49 @@
 //! Lightweight, zero-dependency configuration and TOML-style persistence.
 //!
-//! Stores user preferences at `~/.config/mdview/config.toml` (honoring `XDG_CONFIG_HOME`,
-//! macOS `~/Library/Application Support/mdview/config.toml`, and Windows `%APPDATA%\mdview\config.toml`).
+//! All stores (preferences, shelf and recovery) share one immutable profile
+//! per process. A host selects it before creating its first window.
 
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::keybindings::{KeyAction, Keybindings};
 use crate::theme::{ThemeMode, ThemePreference};
+
+/// Closed set of directory names, not arbitrary user-supplied paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageProfile {
+    /// Original viewer and early experimental builds.
+    Reader,
+    Workspace,
+}
+
+static PROFILE: OnceLock<StorageProfile> = OnceLock::new();
+
+impl StorageProfile {
+    /// Select before spawning workers. Late switches must never redirect a
+    /// pending save, draft discard, or recovery operation to another store.
+    pub fn select(self) -> Result<(), Self> {
+        PROFILE.set(self)
+    }
+
+    pub fn current() -> Self {
+        *PROFILE.get_or_init(|| Self::Reader)
+    }
+
+    pub const fn directory_name(self) -> &'static str {
+        match self {
+            Self::Reader => "mdview",
+            Self::Workspace => "mdview-workspace",
+        }
+    }
+
+    pub fn under(self, root: &Path) -> PathBuf {
+        root.join(self.directory_name())
+    }
+}
 
 /// Default body font size in logical pixels.
 pub const DEFAULT_FONT_SIZE: f32 = 15.0;
@@ -150,39 +184,21 @@ impl AppConfig {
         self.font_size = DEFAULT_FONT_SIZE;
     }
 
-    /// Returns the platform-appropriate configuration directory for `mdview`.
+    /// Do not fall back to another edition when this profile is empty.
     pub fn config_dir() -> Option<PathBuf> {
-        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-            let trimmed = xdg.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed).join("mdview"));
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            if let Ok(appdata) = env::var("APPDATA") {
-                let trimmed = appdata.trim();
-                if !trimmed.is_empty() {
-                    return Some(PathBuf::from(trimmed).join("mdview"));
-                }
-            }
-            return None;
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            return env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(|home| PathBuf::from(home).join("Library/Application Support/mdview"));
-        }
-
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(|home| PathBuf::from(home).join(".config/mdview"))
-        }
+        let root = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| {
+                #[cfg(windows)]
+                let dir = PathBuf::from(env::var_os("APPDATA")?);
+                #[cfg(target_os = "macos")]
+                let dir = PathBuf::from(env::var_os("HOME")?).join("Library/Application Support");
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let dir = PathBuf::from(env::var_os("HOME")?).join(".config");
+                dir.is_absolute().then_some(dir)
+            })?;
+        Some(StorageProfile::current().under(&root))
     }
 
     /// Returns the default path to `config.toml`.
@@ -478,6 +494,28 @@ fn parse_toml_string(raw: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn profiles_use_distinct_sibling_stores_without_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reader = StorageProfile::Reader.under(tmp.path());
+        let workspace = StorageProfile::Workspace.under(tmp.path());
+        assert_eq!(reader, tmp.path().join("mdview"));
+        assert_eq!(workspace, tmp.path().join("mdview-workspace"));
+        fs::create_dir(&reader).unwrap();
+        fs::write(reader.join("config.toml"), "reader").unwrap();
+        fs::write(reader.join("shelf-v1.json"), "pinned").unwrap();
+        fs::create_dir(reader.join("recovery-v1")).unwrap();
+        AppConfig::default()
+            .save_to(&workspace.join("config.toml"))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(reader.join("config.toml")).unwrap(),
+            "reader"
+        );
+        assert!(!workspace.join("shelf-v1.json").exists());
+        assert!(!workspace.join("recovery-v1").exists());
+    }
 
     #[test]
     fn toml_roundtrip_preserves_fields() {

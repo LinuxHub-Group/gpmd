@@ -39,9 +39,9 @@ Prebuilt binaries for **Windows (x86_64)**, **macOS (Apple Silicon)**, and **Lin
 - **Real text selection & copy** — drag to select, double-click words (UTF-8/CJK aware), triple-click paragraphs or code blocks, Shift+click to extend, and copy with `Ctrl+C` / `Cmd+C` while preserving clickable Markdown links.
 - **Lazy syntax highlighting with hover-only icon toolbar** — zero-dependency highlighter covering 16 languages on a soft borderless GitHub-style surface, computed on demand per visible code block with a bounded LRU cache (`128` entries / `2 MB`), horizontal scrolling (zero truncation), and a hover-only floating top-right icon pill for per-block **Wrap** and one-click **Copy** (plus global `Alt+Z`).
 - **4-tab Settings modal & persistence** — a structured `740×560` modal with clear visual hierarchy (**Appearance** with compact theme swatch cards & reading column width, **Typography** with live preview & searchable font pickers, **General** with grouped editor, file browser & rendering cards, and **Shortcuts** with live key recording & conflict detection). Preferences persist atomically to:
-  - Linux: `$XDG_CONFIG_HOME/mdview/config.toml` (or `~/.config/mdview/config.toml`)
-  - macOS: `~/Library/Application Support/mdview/config.toml`
-  - Windows: `%APPDATA%\mdview\config.toml`
+  - Linux: `$XDG_CONFIG_HOME/mdview-workspace/config.toml` (or `~/.config/mdview-workspace/config.toml`)
+  - macOS: `~/Library/Application Support/mdview-workspace/config.toml`
+  - Windows: `%APPDATA%\mdview-workspace\config.toml`
 - **Async background loading** — file reads, Markdown parsing, editor detection, and math/diagram rasterization run lazily on GPUI's background executor so the UI never freezes on large files.
 - **Navigation & drag-and-drop** — heading Outline sidebar, `#anchor` jumps, relative `.md` links, external URLs, drag-and-drop `.md` files, and offline-safe local image rendering with graceful `[alt]` fallback.
 - **0% idle CPU/GPU** — event-driven rendering with no polling loops, idle timers, or continuous animations.
@@ -58,6 +58,9 @@ mdview path/to/README.md
 # Browse Markdown files in a folder
 mdview ./docs
 
+# Opt into the old, shared storage location for this process
+mdview --legacy-profile ./notes
+
 # CLI flags
 mdview --help
 mdview --version
@@ -71,6 +74,8 @@ mdview --version
 4. **Save** appears for unsaved changes, including in Read view. If an external edit conflicts, inspect **View disk**, **Save copy** or explicitly discard changes and reload. Saving a copy leaves the original draft available for comparison. **File → Recovery** restores a **new** file; it does not rewind an existing note.
 
 ### Data and safety
+
+**Upgrading from an early workspace build?** This branch uses `mdview-workspace` by default, separate from the reader's `mdview` folder. Nothing is automatically copied, moved or deleted. To find earlier drafts, run `mdview --legacy-profile [FOLDER]` and open **File → Recovery**. This opts into **reading and writing** the old settings, shelf and recovery store for the entire process. Close the reader first to avoid competing settings writes. See **Help → About** for the active profile. The notes themselves stay in place. An absolute `XDG_CONFIG_HOME` overrides the platform config root.
 
 - Only writable, regular `.md` notes (case insensitive) with valid UTF-8 and consistent line endings are editable. UTF-8 BOM and LF / CRLF are preserved on save. The editor opens notes up to 4 MiB; the reader rejects files larger than 32 MiB. Use an external editor for larger changes. Nonstandard files, links or unsuitable filesystem permissions can disable editing or prevent opening.
 - The local config directory listed above contains `shelf-v1.json` (up to 24 pinned and 32 recent **paths**) and `recovery-v1/` (**plaintext** drafts, images, previous contents and removed notes). Keep these files private. They are not a substitute for a backup. No automatic upload, encryption, sync or database conversion is performed.

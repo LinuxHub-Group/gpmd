@@ -272,6 +272,15 @@ pub fn render_about_modal(
                 .flex()
                 .flex_col()
                 .child(meta_row(
+                    "Storage profile",
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla_from_rgb(chrome.text))
+                        .child(mdview::config::StorageProfile::current().directory_name())
+                        .into_any_element(),
+                ))
+                .child(meta_divider())
+                .child(meta_row(
                     "License",
                     div()
                         .font_weight(FontWeight::MEDIUM)

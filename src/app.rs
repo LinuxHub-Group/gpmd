@@ -255,7 +255,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 
 > **Tip:** Click the status bar controls in the bottom-right corner to toggle theme, code wrap, reading width, or font size instantly.
 >
-> > Preferences are saved automatically to `~/.config/mdview/config.toml`.
+> > **Storage:** preferences, shelf and recovery use the separate `mdview-workspace` profile. Start with `mdview --legacy-profile` to access early builds' `mdview` data. Nothing is migrated automatically. Check **Help → About** for the active profile.
 
 ## Syntax Highlighting
 

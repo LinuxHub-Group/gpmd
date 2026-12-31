@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explicit version-checked saves, local draft backups with staged images, revision history, conflict actions, close prompts and non-destructive recovery of copies. See README for plaintext storage and limits.
 
 ### Changed
+- Workspace settings, shelf and recovery now use a separate `mdview-workspace` directory. `--legacy-profile` opts into the original `mdview` directory without migrating files.
 - Combined tabs and views into one document bar. Files now has an inline search entry and a folder menu. Editing tools appear in the status bar only in Split and Source.
 - Reading remains the default, with lightweight in-app note editing and the existing external-editor handoff. Automatic reload does not overwrite a dirty tab.
 - A recursive watcher refreshes library search even for notes inside collapsed folders. A manual refresh remains available for filesystems without reliable notifications.

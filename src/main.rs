@@ -25,6 +25,7 @@ use gpui::{
     WindowDecorations, WindowOptions,
 };
 use gpui_platform::application;
+use mdview::config::StorageProfile;
 
 use crate::app::MdViewApp;
 use crate::icons::Icons;
@@ -36,15 +37,26 @@ enum OpenUrlState {
     Launched(AsyncApp),
 }
 
+fn launch_options(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> (StorageProfile, Option<std::ffi::OsString>) {
+    match args.next() {
+        Some(flag) if flag == "--legacy-profile" => (StorageProfile::Reader, args.next()),
+        other => (StorageProfile::Workspace, other),
+    }
+}
+
 fn parse_cli_arg() -> Option<PathBuf> {
-    let arg = std::env::args_os().nth(1)?;
+    let (profile, arg) = launch_options(std::env::args_os().skip(1));
+    profile.select().expect("select storage before startup");
+    let arg = arg?;
     if let Some(s) = arg.to_str() {
         match s {
             "-h" | "--help" => {
                 println!(
                     "mdview {} — Local Markdown knowledge base\n\n\
-                     USAGE:\n    mdview [FILE.md | FOLDER]\n\n\
-                     OPTIONS:\n    -h, --help       Show this help message\n    -V, --version    Show version",
+                     USAGE:\n    mdview [--legacy-profile] [FILE.md | FOLDER]\n\n\
+                     OPTIONS:\n    --legacy-profile  Use the original mdview settings, shelf and drafts instead of mdview-workspace\n    -h, --help        Show this help message\n    -V, --version     Show version",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
@@ -242,8 +254,22 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::file_url_to_path;
+    use super::{file_url_to_path, launch_options, StorageProfile};
     use std::path::PathBuf;
+
+    #[test]
+    fn workspace_profile_is_default_and_legacy_is_explicit() {
+        let parse = |args: &[&str]| launch_options(args.iter().map(Into::into));
+        assert_eq!(parse(&[]), (StorageProfile::Workspace, None));
+        assert_eq!(
+            parse(&["笔记.md"]),
+            (StorageProfile::Workspace, Some("笔记.md".into()))
+        );
+        assert_eq!(
+            parse(&["--legacy-profile", "notes"]),
+            (StorageProfile::Reader, Some("notes".into()))
+        );
+    }
 
     #[test]
     fn file_url_to_path_decodes_spaces_and_cjk() {
