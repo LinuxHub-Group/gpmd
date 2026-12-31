@@ -138,17 +138,17 @@ mod storage {
         if !valid(path) {
             return Err(io::Error::other("Expected an absolute local UTF-8 path"));
         }
-        let mut part = PathBuf::new();
-        for component in path.components() {
-            part.push(component);
-            if !part.is_absolute() {
-                continue;
-            }
-            let meta = match real(&part) {
+        // Rebuilding a verbatim Windows path one component at a time can
+        // lose its drive when RootDir is pushed. Borrow the actual ancestors
+        // instead. Strip trailing separators before checking the final link.
+        let path = path.components().as_path();
+        let ancestors: Vec<_> = path.ancestors().filter(|p| p.is_absolute()).collect();
+        for part in ancestors.into_iter().rev() {
+            let meta = match real(part) {
                 Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
-                    match fs::create_dir(&part) {
+                    match fs::create_dir(part) {
                         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-                        _ => real(&part)?,
+                        _ => real(part)?,
                     }
                 }
                 other => other?,
@@ -321,7 +321,11 @@ mod storage {
                 assert!(transact(&dir, Change::Visit(item(0))).is_err());
                 assert_eq!(fs::read(&path).unwrap(), bad);
             }
-            assert!(!valid(&dir.join("../traversal")));
+            // PathBuf::join normalizes `..` away on a verbatim Windows path.
+            let mut traversal = dir.into_os_string();
+            let sep = std::path::MAIN_SEPARATOR;
+            traversal.push(format!("{sep}..{sep}traversal"));
+            assert!(!valid(Path::new(&traversal)));
         }
 
         #[cfg(unix)]

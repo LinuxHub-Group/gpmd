@@ -165,6 +165,14 @@ pub(super) struct Workspace {
 
 pub(super) fn note_path(path: PathBuf) -> PathBuf {
     let path = std::path::absolute(&path).unwrap_or(path);
+    // Preserve a verbatim drive/UNC prefix as one unit. Pushing RootDir
+    // separately can change its meaning on Windows. Reject remaining parent
+    // components at the storage boundary, rather than folding a verbatim path.
+    #[cfg(windows)]
+    if matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if p.kind().is_verbatim())
+    {
+        return path;
+    }
     let mut out = PathBuf::new();
     for part in path.components() {
         if part == std::path::Component::ParentDir {
@@ -667,6 +675,14 @@ impl MdViewApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn preserve_verbatim_note_paths() {
+        for path in [r"\\?\C:\库\note.md", r"\\?\UNC\server\share\note.md"] {
+            assert_eq!(note_path(PathBuf::from(path)), Path::new(path));
+        }
+    }
+
     fn visit(name: &str) -> Visit {
         Visit {
             path: name.into(),
