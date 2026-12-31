@@ -20,7 +20,8 @@ use gpui::{
     Tiling, UniformListScrollHandle, WeakEntity, Window, WindowAppearance, WindowControlArea,
 };
 use mdview::config::{
-    AppConfig, DEFAULT_FONT_SIZE, DEFAULT_SIDEBAR_WIDTH, MAX_FONT_SIZE, MIN_FONT_SIZE,
+    AppConfig, TextAntialiasing, DEFAULT_FONT_SIZE, DEFAULT_SIDEBAR_WIDTH, MAX_FONT_SIZE,
+    MIN_FONT_SIZE,
 };
 use mdview::editor::{open_in_external_editor, validate_editor_command};
 use mdview::keybindings::{keystroke_has_primary_modifier, KeyAction, Keybindings};
@@ -244,6 +245,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 ## Highlights
 
 - **Light, Dark or System**: select **System** under **Options → Settings → Appearance** to follow your desktop. Toggling the theme manually pins a fixed palette.
+- **Text antialiasing**: on Windows and Linux, compare **Auto**, **Grayscale** and **Subpixel** in **Settings → Appearance → Text Rendering**. The sample and open windows update immediately. Auto follows the platform; unsupported subpixel rendering falls back to grayscale. macOS uses native smoothing.
 - **Browse a folder tree**: use **File → Open Folder…**, drop a directory or run `mdview ./docs`. Click the root to fold it. Unrelated open notes appear above the tree. Hidden and non-Markdown files are shown by default; select **Markdown Only** in **Settings → General** to filter them. Use the heading button on the right or **View → Jump to Heading** for chapters.
 - **Find in document**: press `Ctrl+F` / `Cmd+F`, then `Enter` or `Shift+Enter` to move between highlighted matches. Press `Esc` to close Find.
 - **Live reload**: saved notes refresh in place. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. Unsaved text is never silently merged. If sync software blocks a save, check the original and recovery files before trying a regular local copy.
@@ -774,17 +776,45 @@ impl LoadedDocument {
     }
 }
 
+// GPUI uses one text renderer preference for all windows. Mirror it in each
+// window's config so another window saving preferences cannot undo the change.
+struct TextRendering(TextAntialiasing);
+impl gpui::Global for TextRendering {}
+
+impl TextRendering {
+    fn apply(preference: TextAntialiasing, cx: &mut App) {
+        use gpui::TextRenderingMode;
+        cx.set_text_rendering_mode(match preference {
+            TextAntialiasing::Auto => TextRenderingMode::PlatformDefault,
+            TextAntialiasing::Grayscale => TextRenderingMode::Grayscale,
+            TextAntialiasing::Subpixel => TextRenderingMode::Subpixel,
+        });
+        cx.set_global(Self(preference));
+    }
+}
+
 impl MdViewApp {
     /// Creates the root viewer entity, caching installed system fonts once and loading
     /// an explicit path, the last session or the library home.
     pub(crate) fn new(
         initial_path: Option<PathBuf>,
-        config: AppConfig,
+        mut config: AppConfig,
         session: Option<Session>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         bind_keys(cx, &config.keybindings);
+        if crate::settings::HAS_TEXT_ANTIALIASING {
+            if let Some(current) = cx.try_global::<TextRendering>() {
+                config.text_antialiasing = current.0;
+            } else {
+                TextRendering::apply(config.text_antialiasing, cx);
+            }
+            cx.observe_global::<TextRendering>(|view, cx| {
+                view.config.text_antialiasing = cx.global::<TextRendering>().0;
+            })
+            .detach();
+        }
         let system_mode = appearance_mode(window.appearance());
         let theme = Theme::for_mode(config.theme_mode.resolve(system_mode));
         cx.observe_window_appearance(window, |this, window, cx| {
@@ -2051,6 +2081,7 @@ impl MdViewApp {
         let e_close = entity.clone();
         let e_tab = entity.clone();
         let e_theme = entity.clone();
+        let e_antialiasing = entity.clone();
         let e_width = entity.clone();
         let e_size = entity.clone();
         let e_zoom_in = entity.clone();
@@ -2094,6 +2125,17 @@ impl MdViewApp {
             }),
             on_select_theme: Rc::new(move |mode, _window, cx| {
                 let _ = e_theme.update(cx, |view, cx| view.set_theme_mode(mode, cx));
+            }),
+            on_set_text_antialiasing: Rc::new(move |mode, _window, cx| {
+                let _ = e_antialiasing.update(cx, |view, cx| {
+                    if view.config.text_antialiasing != mode {
+                        view.config.text_antialiasing = mode;
+                        TextRendering::apply(mode, cx);
+                        view.persist_config();
+                        // Repaint cached text too. Glyph metrics and Markdown layout are unchanged.
+                        cx.refresh_windows();
+                    }
+                });
             }),
             on_set_content_width: Rc::new(move |width, _window, cx| {
                 let _ = e_width.update(cx, |view, cx| view.set_content_max_width(width, cx));
@@ -4088,7 +4130,12 @@ impl Render for MdViewApp {
                         Rc::new(|url: &'static str, _window: &mut Window, cx: &mut App| {
                             cx.open_url(url);
                         });
-                    el.child(render_about_modal(self.theme, on_close, on_open_url))
+                    el.child(render_about_modal(
+                        self.theme,
+                        self.config.text_antialiasing,
+                        on_close,
+                        on_open_url,
+                    ))
                 }
                 HelpModal::Shortcuts => el.child(render_shortcuts_modal(
                     self.theme,

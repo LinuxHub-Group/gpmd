@@ -66,11 +66,41 @@ pub const MIN_SIDEBAR_WIDTH: f32 = 160.0;
 /// Maximum supported outline sidebar width in logical pixels.
 pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
 
+/// Requested antialiasing for native text. The renderer may fall back to grayscale.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextAntialiasing {
+    #[default]
+    Auto,
+    Grayscale,
+    Subpixel,
+}
+
+impl TextAntialiasing {
+    /// Display label for the selected preference, not the GPU's effective mode.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Grayscale => "Grayscale",
+            Self::Subpixel => "Subpixel",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Grayscale => "grayscale",
+            Self::Subpixel => "subpixel",
+        }
+    }
+}
+
 /// Persistent viewer preferences.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     /// Fixed light/dark palette or follow the system appearance.
     pub theme_mode: ThemePreference,
+    /// Process-wide text rendering preference; Auto follows the native backend.
+    pub text_antialiasing: TextAntialiasing,
     /// User-chosen prose font family; empty means system sans-serif default.
     pub body_font: String,
     /// User-chosen monospace font family; empty means system monospace default.
@@ -101,6 +131,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme_mode: ThemePreference::Fixed(ThemeMode::Dark),
+            text_antialiasing: TextAntialiasing::Auto,
             body_font: String::new(),
             mono_font: String::new(),
             font_size: DEFAULT_FONT_SIZE,
@@ -263,6 +294,9 @@ impl AppConfig {
         out.push_str("theme_mode = \"");
         out.push_str(self.theme_mode.as_str());
         out.push_str("\"\n");
+        out.push_str("text_antialiasing = \"");
+        out.push_str(self.text_antialiasing.as_str());
+        out.push_str("\"\n");
         out.push_str("body_font = \"");
         push_escaped(&mut out, &self.body_font);
         out.push_str("\"\n");
@@ -335,6 +369,13 @@ impl AppConfig {
                                 cfg.theme_mode = mode;
                             }
                         }
+                    }
+                    "text_antialiasing" => {
+                        cfg.text_antialiasing = match parse_toml_string(val).as_deref() {
+                            Some("grayscale") => TextAntialiasing::Grayscale,
+                            Some("subpixel") => TextAntialiasing::Subpixel,
+                            _ => TextAntialiasing::Auto,
+                        };
                     }
                     "body_font" => {
                         if let Some(s) = parse_toml_string(val) {
@@ -544,6 +585,7 @@ mod tests {
 
         let cfg = AppConfig {
             theme_mode: ThemePreference::Fixed(ThemeMode::Light),
+            text_antialiasing: TextAntialiasing::Grayscale,
             body_font: "Inter \"Display\"".to_string(),
             mono_font: "JetBrains Mono\\NF".to_string(),
             font_size: 17.5,
@@ -603,6 +645,28 @@ mod tests {
         assert_eq!(AppConfig::from_toml(&saved), cfg);
         let mixed = "sidebar_show_all_files = false\nshow_all_files = true";
         assert!(!AppConfig::from_toml(mixed).show_all_files);
+    }
+
+    #[test]
+    fn text_antialiasing_round_trips_the_preference_not_the_fallback() {
+        use TextAntialiasing::*;
+        for (name, mode) in [
+            ("auto", Auto),
+            ("grayscale", Grayscale),
+            ("subpixel", Subpixel),
+        ] {
+            let setting = format!("text_antialiasing = \"{name}\"");
+            let cfg = AppConfig::from_toml(&format!("{setting} # requested mode"));
+            assert_eq!(cfg.text_antialiasing, mode);
+            assert!(cfg.to_toml().contains(&setting));
+        }
+        for invalid in [
+            "",
+            "text_antialiasing = true",
+            "text_antialiasing = \"invalid\"",
+        ] {
+            assert_eq!(AppConfig::from_toml(invalid).text_antialiasing, Auto);
+        }
     }
 
     #[test]
@@ -746,6 +810,7 @@ mod tests {
 
         let cfg = AppConfig {
             theme_mode: ThemePreference::System,
+            text_antialiasing: TextAntialiasing::Subpixel,
             body_font: "SF Pro Text".to_string(),
             mono_font: "Fira Code".to_string(),
             font_size: 16.0,

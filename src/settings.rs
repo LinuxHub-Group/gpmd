@@ -5,6 +5,7 @@
 //! - Reading column width presets (`720px` / `880px` / `1080px` / `1280px`)
 //! - Live typography preview updating immediately with font family, size, and theme
 //! - Searchable Display and Monospace font pickers with virtualized [`uniform_list`] rendering
+//! - Native text antialiasing with a live prose/code sample on Windows and Linux
 //! - Startup session restoration and Files sidebar filtering
 //! - External editor configuration (Auto + lazily-detected editors + custom command input)
 //!   and code block line-wrapping toggle
@@ -18,7 +19,9 @@ use gpui::{
     FontWeight, Hsla, KeyDownEvent, MouseButton, SharedString, Stateful, UniformListScrollHandle,
     Window,
 };
-use mdview::config::{AppConfig, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
+use mdview::config::{
+    AppConfig, TextAntialiasing, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE,
+};
 use mdview::editor::{detected_editors, DetectedEditor};
 use mdview::keybindings::{canonical_from_parts, KeyAction};
 use mdview::theme::{Rgb, Theme, ThemeMode, ThemePreference};
@@ -36,6 +39,9 @@ const COLUMN_WIDTH_PRESETS: [(&str, &str, f32); 4] = [
 ];
 
 // Unified layout & geometry tokens for the Settings modal.
+// GPUI's macOS backend uses the native system smoothing policy.
+pub(crate) const HAS_TEXT_ANTIALIASING: bool = cfg!(any(windows, target_os = "linux"));
+
 const MODAL_WIDTH: f32 = 740.0;
 const MODAL_HEIGHT: f32 = 560.0;
 const HEADER_HEIGHT: f32 = 44.0;
@@ -755,6 +761,7 @@ pub struct SettingsCallbacks {
     pub on_close: SettingsAction,
     pub on_select_tab: SettingsCallback<SettingsTab>,
     pub on_select_theme: SettingsCallback<ThemePreference>,
+    pub on_set_text_antialiasing: SettingsCallback<TextAntialiasing>,
     pub on_set_content_width: SettingsCallback<f32>,
     pub on_set_font_size: SettingsCallback<f32>,
     pub on_zoom_in: SettingsAction,
@@ -949,7 +956,9 @@ pub fn render_settings_modal(
     let on_close_header = Rc::clone(&callbacks.on_close);
 
     let body_content = match state.active_tab {
-        SettingsTab::Appearance => render_appearance_tab(config, theme, system_mode, &callbacks),
+        SettingsTab::Appearance => {
+            render_appearance_tab(state, config, theme, system_mode, &callbacks)
+        }
         SettingsTab::Typography => render_typography_tab(state, config, theme, &callbacks),
         SettingsTab::General => render_general_tab(state, config, theme, &callbacks),
         SettingsTab::Shortcuts => render_shortcuts_tab(state, config, theme, &callbacks),
@@ -1200,26 +1209,29 @@ fn render_sidebar(
 // ---------------------------------------------------------------------------
 
 fn render_appearance_tab(
+    state: &SettingsState,
     config: &AppConfig,
     theme: Theme,
     system_mode: ThemeMode,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
-    tab_scroll_pane("settings-appearance-scroll")
-        .child(tab_header(
-            "Appearance",
-            "Choose a GitHub palette and comfortable reading column width.",
-            theme,
-        ))
+    let content = div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(tab_title("Appearance", theme))
         .child(section_group(
             "THEME",
             theme,
             div()
                 .w_full()
-                .p(px(12.))
+                .px(px(12.))
+                .py(px(9.))
                 .flex()
                 .flex_col()
-                .gap(px(10.))
+                .gap(px(8.))
                 .child(setting_label(
                     "Color Theme",
                     "Choose a fixed palette or follow your system appearance.",
@@ -1250,14 +1262,99 @@ fn render_appearance_tab(
             theme,
             div()
                 .w_full()
-                .p(px(12.))
+                .px(px(12.))
+                .py(px(9.))
                 .child(render_column_width_picker(
                     config.content_max_width,
                     theme,
                     Rc::clone(&callbacks.on_set_content_width),
                 )),
         ))
+        .when(HAS_TEXT_ANTIALIASING, |el| {
+            el.child(section_group(
+                "TEXT RENDERING",
+                theme,
+                render_antialiasing(state, config, theme, callbacks),
+            ))
+        });
+    tab_scroll_pane("settings-appearance-scroll")
+        .py(px(12.))
+        .child(content)
         .into_any_element()
+}
+
+fn render_antialiasing(
+    state: &SettingsState,
+    config: &AppConfig,
+    theme: Theme,
+    callbacks: &SettingsCallbacks,
+) -> impl IntoElement {
+    use TextAntialiasing::*;
+    let modes = [
+        ("settings-aa-auto", Auto),
+        ("settings-aa-grayscale", Grayscale),
+        ("settings-aa-subpixel", Subpixel),
+    ];
+    let buttons = segmented_group(theme)
+        .flex_shrink_0()
+        .children(modes.into_iter().map(|(id, mode)| {
+            let select = Rc::clone(&callbacks.on_set_text_antialiasing);
+            segment_btn(
+                id,
+                mode.label(),
+                config.text_antialiasing == mode,
+                theme,
+                move |window, cx| select(mode, window, cx),
+            )
+        }));
+    let description = match config.text_antialiasing {
+        Auto => "Follow the platform default.",
+        Grayscale => "Smooth edges without color fringing.",
+        Subpixel if cfg!(windows) => "Use ClearType on RGB displays.",
+        Subpixel => "Fall back to grayscale if unsupported.",
+    };
+    div()
+        .w_full()
+        .px(px(12.))
+        .py(px(10.))
+        .flex()
+        .flex_col()
+        .gap(px(8.))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(8.))
+                .child(div().min_w(px(170.)).flex_1().child(setting_label(
+                    "Text Antialiasing",
+                    description,
+                    theme,
+                )))
+                .child(buttons),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(16.))
+                .text_color(hsla_rgb(theme.chrome.text))
+                .text_size(px(config.font_size))
+                .child(
+                    div()
+                        .font_family(state.effective_body_font(config))
+                        .child("Aa 123 · 中文排版"),
+                )
+                .child(
+                    div()
+                        .font_family(state.effective_mono_font(config))
+                        .child("0O 1Il  { x += 2; }"),
+                ),
+        )
 }
 
 fn render_theme_preview_card(
@@ -3134,6 +3231,15 @@ fn setting_row(label: impl IntoElement, control: impl IntoElement) -> AnyElement
         .into_any_element()
 }
 
+fn tab_title(title: &'static str, theme: Theme) -> Div {
+    div()
+        .text_size(px(18.))
+        .line_height(px(22.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(hsla_rgb(theme.chrome.text))
+        .child(title)
+}
+
 fn tab_header(title: &'static str, subtitle: &'static str, theme: Theme) -> AnyElement {
     let chrome = theme.chrome;
     div()
@@ -3144,14 +3250,7 @@ fn tab_header(title: &'static str, subtitle: &'static str, theme: Theme) -> AnyE
         .flex()
         .flex_col()
         .gap(px(3.))
-        .child(
-            div()
-                .text_size(px(18.))
-                .line_height(px(22.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(hsla_rgb(chrome.text))
-                .child(title),
-        )
+        .child(tab_title(title, theme))
         .child(
             div()
                 .text_size(px(12.))

@@ -201,6 +201,7 @@ pub type OpenUrlCallback = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
 /// Renders the centered About `mdview` modal dialog.
 pub fn render_about_modal(
     theme: Theme,
+    antialiasing: mdview::config::TextAntialiasing,
     on_close: ModalCloseCallback,
     on_open_url: OpenUrlCallback,
 ) -> AnyElement {
@@ -299,6 +300,16 @@ pub fn render_about_modal(
                         .child(mdview::config::StorageProfile::current().directory_name())
                         .into_any_element(),
                 ))
+                .when(crate::settings::HAS_TEXT_ANTIALIASING, |el| {
+                    el.child(meta_divider()).child(meta_row(
+                        "Text antialiasing preference",
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla_from_rgb(chrome.text))
+                            .child(antialiasing.label())
+                            .into_any_element(),
+                    ))
+                })
                 .child(meta_divider())
                 .child(meta_row(
                     "License",

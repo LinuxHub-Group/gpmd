@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Windows and Linux: Settings → Appearance → Text Rendering now offers Auto, Grayscale and Subpixel text antialiasing, a live prose/code preview and immediate updates across windows. `text_antialiasing` defaults to `"auto"`; macOS keeps native smoothing.
 - **Dismiss** beside **Open recovery** hides the earlier-draft reminder for the current tab without removing the draft or suppressing conflict warnings.
 - Optional last-window restoration on launch without a path. `session-v1.json` stores paths and layout, not text. Background tabs load on demand. Settings → General → Restore Session opts out.
 - Open notes outside the folder now appear above its collapsible tree. Click a modified note's **M** in the sidebar or on a tab to save just that note without switching views.
