@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Windows keyboard paste reads explicitly offered Markdown, web selections and simple spreadsheet tables without a browser. Unsupported HTML falls back to plain text when available. Ctrl+Shift+V stays plain, and the manual TSV button remains available.
 - Drag across preview paragraphs, code and table cells, including offscreen content. Hold near the edge to scroll or Shift-click to extend. Copy joins virtual chunks and preserves table columns as tabs.
 - Browse Drafts, History and Trash separately in Recovery. Expand older versions by path, compare note sizes and confirm the exact version before restoring or discarding a draft.
 - Developer tooling: generate four offline reading fixtures and measure the Markdown parser, heading index, height estimate and editor buffer independently of GPUI.

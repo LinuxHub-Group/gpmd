@@ -208,12 +208,17 @@ impl NoteInput {
             None => (),
         }
     }
-    fn paste_item(&mut self, item: ClipboardItem, plain: bool, cx: &mut Context<Self>) {
+    fn paste_item(&mut self, item: Option<ClipboardItem>, plain: bool, cx: &mut Context<Self>) {
         if self.style.read_only {
             return;
         }
-        use crate::paste::{clipboard, Paste};
-        match clipboard(item, plain || !self.style.multiline) {
+        use crate::paste::{self, Paste};
+        let plain = plain || !self.style.multiline;
+        let value = match item {
+            Some(item) => paste::clipboard(item, plain),
+            None => paste::read_clipboard(cx, plain),
+        };
+        match value {
             Some(Paste::Text(text)) => self.insert(&text, cx),
             Some(Paste::Image(image)) => cx.emit(InputEvent::PasteImage(image)),
             None => (),
@@ -265,13 +270,7 @@ impl NoteInput {
                     }
                 }
             }
-            "v" if primary => {
-                if writable {
-                    if let Some(item) = cx.read_from_clipboard() {
-                        self.paste_item(item, mods.shift, cx);
-                    }
-                }
-            }
+            "v" if primary => self.paste_item(None, mods.shift, cx),
             "z" | "y" if primary => {
                 if writable && self.doc.undo(mods.shift || key == "y") {
                     self.edited(true, cx);
@@ -512,7 +511,7 @@ impl EntityInputHandler for NoteInput {
         cx.notify();
     }
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
-        self.paste_item(item, false, cx);
+        self.paste_item(Some(item), false, cx);
         self.notify_platform(window);
     }
     fn replace_text_in_range(

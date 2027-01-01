@@ -1,8 +1,14 @@
 //! Clipboard text is synchronous. Stage, validate and publish images on a worker.
 
+#[cfg(any(windows, test))]
+mod formats;
+#[cfg(any(windows, test))]
+mod html;
 mod storage;
 #[cfg(test)]
 mod tests;
+#[cfg(windows)]
+mod windows;
 
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use pulldown_cmark::{Event, Options, Parser, Tag};
@@ -21,6 +27,20 @@ const MAX_DECODED_BYTES: u64 = 128 * 1024 * 1024;
 pub enum Paste {
     Text(String),
     Image(gpui::Image),
+}
+
+/// Only call for an explicit paste in a writable input. GPUI's Windows reader
+/// discards registered rich formats and eagerly copies every representation.
+/// A platform-provided ClipboardItem, in contrast, is already a snapshot;
+/// process that through `clipboard` without ever rereading the OS clipboard.
+pub fn read_clipboard(cx: &gpui::App, plain: bool) -> Option<Paste> {
+    #[cfg(windows)]
+    {
+        let _ = cx;
+        windows::read(plain)
+    }
+    #[cfg(not(windows))]
+    clipboard(cx.read_from_clipboard()?, plain)
 }
 
 /// Use only entries GPUI actually delivered. In particular, `item.text()`
@@ -62,11 +82,24 @@ fn take_image(mut item: gpui::ClipboardItem, index: usize) -> gpui::Image {
     image
 }
 
+const MAX_CELLS: usize = 10_000;
+const MAX_TABLE_BYTES: usize = 1024 * 1024;
+
+fn escape_data(ch: char) -> bool {
+    "\\|`*_~[]<>&$".contains(ch)
+}
+
+fn table_rule(out: &mut String, width: usize) {
+    out.push_str("\n|");
+    for _ in 0..width {
+        out.push_str(" --- |");
+    }
+}
+
 /// Explicit conversion only. Quoted fields may contain newlines and tabs, so
 /// decline those rather than quietly splitting a spreadsheet cell in two.
 pub fn table(text: &str) -> Option<String> {
-    const MAX_CELLS: usize = 10_000;
-    if text.len() > 1024 * 1024 || text.contains(['"', '\0']) {
+    if text.len() > MAX_TABLE_BYTES || text.contains(['"', '\0']) {
         return None;
     }
     let width = text.lines().next()?.split('\t').count();
@@ -88,7 +121,7 @@ pub fn table(text: &str) -> Option<String> {
             out.push(' ');
             for ch in cell.chars() {
                 // Values are data, not Markdown (including links, math and HTML).
-                if "\\|`*_~[]<>&$".contains(ch) {
+                if escape_data(ch) {
                     out.push('\\');
                 }
                 out.push(ch);
@@ -96,10 +129,7 @@ pub fn table(text: &str) -> Option<String> {
             out.push_str(" |");
         }
         if rows == 1 {
-            out.push_str("\n|");
-            for _ in 0..width {
-                out.push_str(" --- |");
-            }
+            table_rule(&mut out, width);
         }
     }
     (rows >= 2).then_some(out)
