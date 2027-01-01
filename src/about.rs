@@ -92,6 +92,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     label: "Recovery: expand a path for older copies. Dismiss keeps the draft.",
                     keys: Vec::new(),
                 },
+                ShortcutRow {
+                    label: "Save copy keeps your draft's BOM and line endings.",
+                    keys: Vec::new(),
+                },
                 action(KeyAction::EditFile),
                 action(KeyAction::ReloadFile),
             ],

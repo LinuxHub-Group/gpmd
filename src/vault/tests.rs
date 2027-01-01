@@ -44,6 +44,32 @@ impl Library {
 }
 
 #[test]
+fn conflict_copies_keep_the_draft_format_not_the_other_writers_format() {
+    for (original, expected) in [
+        (&b"\xef\xbb\xbfA\r\n"[..], &b"\xef\xbb\xbfA\r\nB\r\n"[..]),
+        (b"A\r\n", b"A\r\nB\r\n"),
+        (b"\xef\xbb\xbfA\n", b"\xef\xbb\xbfA\nB\n"),
+        (b"A\n", b"A\nB\n"),
+    ] {
+        let lib = Library::new(original);
+        let base = lib.snapshot();
+        fs::write(&lib.note, b"external\n").unwrap();
+        let copy = save_copy(&lib.root, &lib.note, "副本", &base, "A\nB\n").unwrap();
+        assert!(save_copy(&lib.root, &lib.note, "副本", &base, "replace").is_err());
+        assert!(save_copy(&lib.root, &copy, "other", &base, "wrong base").is_err());
+        assert!(save_copy(&lib.config, &lib.note, "outside", &base, "text").is_err());
+        assert!(save_copy(&lib.root, &lib.note, "../escape", &base, "text").is_err());
+        assert_eq!(fs::read(copy).unwrap(), expected);
+        assert_eq!(fs::read(&lib.note).unwrap(), b"external\n");
+        fs::remove_file(&lib.note).unwrap();
+        assert!(save_copy(&lib.root, &lib.note, "笔记.Md", &base, "restore").is_err());
+        assert!(!lib.note.exists());
+        let rescued = save_copy(&lib.root, &lib.note, "rescue", &base, "A\nB\n").unwrap();
+        assert_eq!(fs::read(rescued).unwrap(), expected);
+    }
+}
+
+#[test]
 fn bounded_reads_use_the_open_handle_and_allow_read_only_preview() {
     let lib = Library::new(b"\xef\xbb\xbfline\r\n");
     let opened = read(&lib.note).unwrap();

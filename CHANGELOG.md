@@ -55,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A recursive watcher refreshes library search even for notes inside collapsed folders. A manual refresh remains available for filesystems without reliable notifications.
 
 ### Fixed
+- Preserve the draft's UTF-8 BOM and line endings when saving a conflict copy, even if another process changed the original.
 - Saving immediately after typing in Split no longer cancels the queued preview update. Editor text revisions are independent of draft cleanup.
 - Settings → Shortcuts now scrolls all actions instead of compressing and clipping the rows. Drag the scrollbar or scroll the list. A conflict keeps the recording row visible below the warning.
 - Remove the gap beside the sidebar without narrowing its resize target. Reveal the active tab when the window or sidebar changes width.

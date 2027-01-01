@@ -271,7 +271,7 @@ impl MdViewApp {
                         }
                         write.check_publication(library.as_deref())?;
                         paste::materialize(&path, &write.text, &write.pending)?;
-                        vault::create_note(&root, &dir, &title, &write.text)
+                        vault::save_copy(&root, &path, &title, &write.base, &write.text)
                     },
                     |this, created, window, cx| {
                         this.refresh_library(cx);

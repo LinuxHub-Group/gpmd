@@ -573,6 +573,29 @@ pub fn create_note(root: &Path, dir: &Path, title: &str, text: &str) -> Result<P
     Ok(dest)
 }
 
+/// Publish a conflict copy beside the original, using the draft's own
+/// encoding even if another window changed or removed the disk version.
+/// Never write back to the old name or replace an existing destination.
+pub fn save_copy(
+    root: &Path,
+    path: &Path,
+    title: &str,
+    base: &Snapshot,
+    text: &str,
+) -> Result<PathBuf> {
+    let path = inside(root, path)?;
+    base.check_path(&path)?;
+    let dest = path.with_file_name(note_name(title)?);
+    require(
+        dest != path
+            && !(cfg!(any(windows, target_os = "macos"))
+                && dest.as_os_str().eq_ignore_ascii_case(path.as_os_str())),
+        "Choose a different name for the copy",
+    )?;
+    create_file(&Dir::open(dir_of(&path)?)?, &dest, &base.encode(text)?)?;
+    Ok(dest)
+}
+
 pub fn create_folder(root: &Path, dir: &Path, name: &str) -> Result<PathBuf> {
     let parent = inside(root, dir)?;
     let dir = Dir::open(&parent)?;
