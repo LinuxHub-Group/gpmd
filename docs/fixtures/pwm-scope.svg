@@ -1,0 +1,11 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 780 348">
+<rect x="0" y="0" width="780" height="348" rx="8" fill="#101c2b"/>
+<g font-family="sans-serif" fill="#e4ebf5"><text x="28" y="38" font-size="21">PWM 同步采样 · ADC 触发窗口</text>
+<text x="620" y="36" font-size="14">20 kHz · 5 μs/div</text>
+<path stroke="#2e4259" stroke-width="1" d="M40 66H740 M40 122H740 M40 178H740 M40 234H740 M40 290H740 M40 66V290 M110 66V290 M180 66V290 M250 66V290 M320 66V290 M390 66V290 M460 66V290 M530 66V290 M600 66V290 M670 66V290 M740 66V290"/>
+<rect x="368" y="65" width="44" height="225" fill="#5dd0a2" fill-opacity="0.18"/>
+<path fill="none" stroke="#60adff" stroke-width="3" d="M40 144H180V82H600V144H740"/>
+<path fill="none" stroke="#67deb5" stroke-width="3" d="M40 250L186 266L600 189L740 220"/>
+<circle cx="390" cy="228" r="6" fill="#eeae56"/>
+<text x="40" y="322" font-size="16" fill="#60adff">CH1 · PWM</text><text x="245" y="322" font-size="16" fill="#67deb5">CH2 · 相电流</text><text x="510" y="322" font-size="16" fill="#eeae56">TIM1_CCR4 · 25 μs</text></g>
+</svg>

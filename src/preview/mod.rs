@@ -1,6 +1,7 @@
 //! Read-only files use the document canvas, never a note snapshot or editor.
 //! Only the active preview retains content. All decoding happens on a worker.
 mod raster;
+mod svg;
 
 use super::*;
 use image::ImageFormat;
@@ -71,11 +72,21 @@ fn decode(path: &Path, bytes: Vec<u8>) -> Result<(Kind, String), &'static str> {
         return Err("Open this PDF in your default viewer.");
     }
     let text = decode_text(bytes).ok_or("Binary data or unsupported text encoding.")?;
+    let svg_file = ext.eq_ignore_ascii_case("svg");
+    if svg_file {
+        if let Some(image) = svg::decode(&text) {
+            return Ok((Kind::Image(image), String::new()));
+        }
+    }
     if text.split('\n').any(|line| line.len() > MAX_LINE) {
         return Err("A line exceeds the 64 KiB text preview limit.");
     }
-    let language = Language::from_info(ext);
-    Ok((Kind::Text(language.display_name()), text))
+    let label = if svg_file {
+        "SVG source"
+    } else {
+        Language::from_info(ext).display_name()
+    };
+    Ok((Kind::Text(label), text))
 }
 
 fn decode_text(bytes: Vec<u8>) -> Option<String> {
