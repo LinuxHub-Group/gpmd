@@ -52,8 +52,8 @@ mod preview;
 use preview::Kind as Preview;
 #[path = "workspace/mod.rs"]
 mod workspace;
-pub(crate) use workspace::Session;
-use workspace::{Navigation, Workspace};
+use workspace::{Navigation, OpenOutcome, Workspace};
+pub(crate) use workspace::{PendingOpen, Session};
 
 #[path = "folder.rs"]
 mod folder;
@@ -232,7 +232,7 @@ pub const WELCOME_MARKDOWN: &str = r#"# mdview
 
 Your Markdown folder is your **personal knowledge base**. No import, server or proprietary notebook format.
 
-Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or press `Ctrl+N` / `Cmd+N` to start writing. **Shelf** lists pinned and recent paths on this device. Launch without a path to reopen the last window. Only the selected file loads immediately. Turn this off under **Settings → General → Restore Session**.
+Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or press `Ctrl+N` / `Cmd+N` to start writing. **Shelf** lists pinned and recent paths on this device. Launch without a path to reopen the last window. An explicit file takes priority and starts loading while the window opens. Only the selected file loads immediately. Turn this off under **Settings → General → Restore Session**.
 
 ## Working with notes
 
@@ -817,7 +817,7 @@ impl MdViewApp {
     /// Creates the root viewer entity, caching installed system fonts once and loading
     /// an explicit path, the last session or the library home.
     pub(crate) fn new(
-        initial_path: Option<PathBuf>,
+        initial: Option<PendingOpen>,
         mut config: AppConfig,
         session: Option<Session>,
         window: &mut Window,
@@ -923,8 +923,8 @@ impl MdViewApp {
         app.guard_window_close(window, cx);
         app.update_window_title(window);
 
-        if let Some(path) = initial_path {
-            app.open_path(path, None, window, cx);
+        if let Some(pending) = initial {
+            app.await_open(pending, Navigation::Open(None), window, cx);
         } else if let Some(session) = session {
             app.resume_session(session, window, cx);
         }
@@ -965,6 +965,18 @@ impl MdViewApp {
         } else {
             self.cached_parse(&path)
         };
+        let pending = PendingOpen::queue(path, &self.config, draft, cached, cx);
+        self.await_open(pending, navigation, window, cx);
+    }
+
+    fn await_open(
+        &mut self,
+        pending: PendingOpen,
+        navigation: Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PendingOpen { path, task: open } = pending;
         self.load_generation = self.load_generation.wrapping_add(1);
         let gen = self.load_generation;
         self.loading = true;
@@ -980,38 +992,9 @@ impl MdViewApp {
         ));
         cx.notify();
 
-        let path_for_bg = path.clone();
-        let font_size = self.config.font_size;
-        let max_width = self.config.content_max_width;
+        // The window task owns the worker and rejects superseded requests.
         let task = cx.spawn_in(window, async move |this, cx| {
-            enum OpenOutcome {
-                Folder,
-                File(workspace::OpenedFile),
-            }
-
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(draft) = draft {
-                        let opened = draft.reopen(&path_for_bg, font_size, max_width);
-                        return Ok(OpenOutcome::File(workspace::OpenedFile::Note(Box::new(
-                            opened,
-                        ))));
-                    }
-                    let metadata = std::fs::metadata(&path_for_bg)?;
-                    if metadata.is_dir() {
-                        return Ok(OpenOutcome::Folder);
-                    }
-                    if !metadata.is_file() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "Not a regular file",
-                        ));
-                    }
-                    workspace::OpenedFile::read_with(&path_for_bg, font_size, max_width, cached)
-                        .map(OpenOutcome::File)
-                })
-                .await;
+            let result = open.await;
 
             let _ = this.update_in(cx, |view, window, cx| {
                 if view.load_generation != gen {

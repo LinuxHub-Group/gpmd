@@ -280,6 +280,54 @@ pub(super) fn read_snapshot(path: &Path) -> io::Result<Snapshot> {
     vault::read(path)
 }
 
+pub(super) enum OpenOutcome {
+    Folder,
+    File(OpenedFile),
+}
+
+/// The worker and its normalized target travel together. A new window has
+/// neither an in-memory draft nor a cache, unlike an in-window navigation.
+pub(crate) struct PendingOpen {
+    pub(super) path: PathBuf,
+    pub(super) task: Task<io::Result<OpenOutcome>>,
+}
+
+impl PendingOpen {
+    pub(crate) fn initial(path: PathBuf, config: &AppConfig, cx: &App) -> Self {
+        Self::queue(note_path(path), config, None, None, cx)
+    }
+
+    pub(super) fn queue(
+        path: PathBuf,
+        config: &AppConfig,
+        draft: Option<Draft>,
+        cached: Option<cache::Candidate>,
+        cx: &App,
+    ) -> Self {
+        let target = path.clone();
+        let font = config.font_size;
+        let width = config.content_max_width;
+        let task = cx.background_executor().spawn(async move {
+            if let Some(draft) = draft {
+                let opened = draft.reopen(&target, font, width);
+                return Ok(OpenOutcome::File(OpenedFile::Note(Box::new(opened))));
+            }
+            let metadata = std::fs::metadata(&target)?;
+            if metadata.is_dir() {
+                return Ok(OpenOutcome::Folder);
+            }
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Not a regular file",
+                ));
+            }
+            OpenedFile::read_with(&target, font, width, cached).map(OpenOutcome::File)
+        });
+        Self { path, task }
+    }
+}
+
 pub(super) enum OpenedFile {
     Note(Box<Opened>),
     Preview(Box<preview::Opened>),
