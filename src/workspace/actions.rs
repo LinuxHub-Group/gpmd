@@ -259,19 +259,25 @@ impl MdViewApp {
                     window,
                     cx,
                     move || {
-                        if dir.join(vault::note_name(&title)?).try_exists()? {
-                            return Err(io::Error::other(
-                                "The copy already exists. Choose another name.",
-                            ));
-                        }
                         if write.path != path || path.parent() != Some(dir.as_path()) {
                             return Err(io::Error::other(
                                 "The active note changed. Save a copy again.",
                             ));
                         }
                         write.check_publication(library.as_deref())?;
-                        paste::materialize(&path, &write.text, &write.pending)?;
-                        vault::save_copy(&root, &path, &title, &write.base, &write.text)
+                        vault::save_copy_with(
+                            &root,
+                            &path,
+                            &title,
+                            &write.base,
+                            &write.text,
+                            || {
+                                if write.pending.is_empty() {
+                                    return Ok(());
+                                }
+                                paste::materialize(&path, &write.text, &write.pending)
+                            },
+                        )
                     },
                     |this, created, window, cx| {
                         this.refresh_library(cx);

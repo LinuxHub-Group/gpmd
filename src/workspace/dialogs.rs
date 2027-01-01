@@ -143,7 +143,7 @@ impl MdViewApp {
                 let mut detail=path.display().to_string();
                 match intent {
                     Intent::Rename => detail.push_str("\nLinks to the old name will not be rewritten."),
-                    Intent::Copy => detail.push_str("\nThe original and its draft will stay open."),
+                    Intent::Copy => detail.push_str("\nChoose a new name. The original tab will stay open."),
                     Intent::Note => detail.push_str("\nThe .md extension is added automatically."),
                     _=>{}
                 }

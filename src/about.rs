@@ -93,7 +93,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     keys: Vec::new(),
                 },
                 ShortcutRow {
-                    label: "Save copy keeps your draft's BOM and line endings.",
+                    label: "Save copy uses a new name and keeps the BOM and line endings.",
                     keys: Vec::new(),
                 },
                 action(KeyAction::EditFile),

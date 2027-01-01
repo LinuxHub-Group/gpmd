@@ -55,6 +55,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A recursive watcher refreshes library search even for notes inside collapsed folders. A manual refresh remains available for filesystems without reliable notifications.
 
 ### Fixed
+- Check the conflict copy's parent, destination and staged contents before publishing attachments. Allow exact rescue of a missing read-only note without overwriting a file.
 - Restore the previous Find selection on IME cancellation, confirm preedit without skipping a result, and move or delete whole graphemes instead of splitting emoji.
 - Preserve the draft's UTF-8 BOM and line endings when saving a conflict copy, even if another process changed the original.
 - Saving immediately after typing in Split no longer cancels the queued preview update. Editor text revisions are independent of draft cleanup.

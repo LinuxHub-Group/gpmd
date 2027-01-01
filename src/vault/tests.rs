@@ -44,6 +44,75 @@ impl Library {
 }
 
 #[test]
+fn copy_preflight_checks_the_parent_even_if_a_folder_replaces_the_note() {
+    let lib = Library::new(b"note");
+    let base = lib.snapshot();
+    fs::remove_file(&lib.note).unwrap();
+    fs::create_dir(&lib.note).unwrap();
+    assert!(
+        save_copy_with(&lib.note, &lib.note, "outside", &base, "draft", || {
+            panic!("must not publish attachments outside the selected root")
+        })
+        .is_err()
+    );
+    assert!(!lib.root.join("outside.md").exists());
+}
+
+#[test]
+fn conflict_copy_only_publishes_after_validating_the_destination_and_text() {
+    let lib = Library::new(b"note");
+    let base = lib.snapshot();
+    let dest = lib.root.join("copy.md");
+    let copy = |title: &str, text: &str, publish: fn() -> Result<()>| {
+        save_copy_with(&lib.root, &lib.note, title, &base, text, publish)
+    };
+    let never = || panic!("unexpected attachment publication");
+    assert!(copy("invalid", "draft\r", never).is_err());
+    assert!(copy("copy", "draft", || Err(io::Error::other(
+        "failed attachment"
+    )))
+    .is_err());
+    assert!(!dest.exists());
+    assert!(
+        save_copy_with(&lib.root, &lib.note, "copy", &base, "draft", || {
+            fs::write(&dest, b"late writer")
+        })
+        .is_err()
+    );
+    assert!(copy("copy", "draft", never).is_err());
+    assert_eq!(fs::read(dest).unwrap(), b"late writer");
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink("absent", lib.root.join("dangling.md")).unwrap();
+        assert!(copy("dangling", "draft", never).is_err());
+        assert!(!lib.root.join("absent").exists());
+    }
+}
+
+#[test]
+fn read_only_rescue_requires_an_exact_round_trip() {
+    for (raw, allowed) in [
+        (&b"\xef\xbb\xbfA\r\n"[..], true),
+        (b"invalid\xff", false),
+        (b"mixed\r\nline\n", false),
+        (b"control\0", false),
+    ] {
+        let lib = Library::new(raw);
+        let path = lib.root.join("lost.markdown");
+        fs::rename(&lib.note, &path).unwrap();
+        let base = read(&path).unwrap();
+        assert!(base.read_only.is_some());
+        fs::remove_file(&path).unwrap();
+        assert!(save_copy(&lib.root, &path, "changed", &base, "other").is_err());
+        let copy = save_copy(&lib.root, &path, "rescue", &base, &base.text);
+        assert_eq!(copy.is_ok(), allowed);
+        if let Ok(file) = copy {
+            assert_eq!(fs::read(file).unwrap(), raw);
+        }
+    }
+}
+
+#[test]
 fn conflict_copies_keep_the_draft_format_not_the_other_writers_format() {
     for (original, expected) in [
         (&b"\xef\xbb\xbfA\r\n"[..], &b"\xef\xbb\xbfA\r\nB\r\n"[..]),
@@ -918,7 +987,12 @@ fn invalid_pdf_with_recomputed_checksum_lists_but_never_creates_assets() {
     let start = bytes.len() - PDF.len();
     bytes[start] = b'!';
     let digest = Sha256::digest(&bytes[65..]);
-    for (pair, byte) in bytes[..64].as_chunks_mut::<2>().0.iter_mut().zip(digest.iter()) {
+    for (pair, byte) in bytes[..64]
+        .as_chunks_mut::<2>()
+        .0
+        .iter_mut()
+        .zip(digest.iter())
+    {
         pair.copy_from_slice(format!("{byte:02x}").as_bytes());
     }
     fs::write(&path, &bytes).unwrap();

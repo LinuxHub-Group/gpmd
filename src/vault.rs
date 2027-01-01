@@ -374,6 +374,15 @@ fn staged(dir: &Dir, data: &[u8]) -> Result<NamedTempFile> {
 }
 
 fn create_file(dir: &Dir, dest: &Path, data: &[u8]) -> Result<()> {
+    create_file_with(dir, dest, data, || Ok(()))
+}
+
+fn create_file_with(
+    dir: &Dir,
+    dest: &Path,
+    data: &[u8],
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let path = dir.child(dest)?;
     // Avoid repeatedly staging a large payload when choosing a free name.
     // persist_noclobber, not this fast path, enforces exclusivity.
@@ -385,6 +394,12 @@ fn create_file(dir: &Dir, dest: &Path, data: &[u8]) -> Result<()> {
     let mut tmp = staged(dir, data)?;
     fsutil::check_stage(&mut tmp)?;
     dir.check()?;
+    let published = publish();
+    // Also validate before cleanup on error. Never remove a substituted
+    // stage. The final noclobber must still win a race with another writer.
+    fsutil::check_stage(&mut tmp)?;
+    dir.check()?;
+    published?;
     tmp.persist_noclobber(path).map_err(|e| e.error)?;
     dir.sync()
 }
@@ -633,16 +648,41 @@ pub fn save_copy(
     base: &Snapshot,
     text: &str,
 ) -> Result<PathBuf> {
-    let path = inside(root, path)?;
-    base.check_path(&path)?;
-    let dest = path.with_file_name(note_name(title)?);
+    save_copy_with(root, path, title, base, text, || Ok(()))
+}
+
+/// Preflight and stage before publishing attachments. As with `save_with`,
+/// a late race can leave published attachments but cannot replace a note.
+pub fn save_copy_with(
+    root: &Path,
+    path: &Path,
+    title: &str,
+    base: &Snapshot,
+    text: &str,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<PathBuf> {
+    let path = absolute(path)?;
+    // Authorize the common parent, not the vanished entry: a directory may
+    // now occupy the old filename, including the selected root itself.
+    let parent = inside(root, dir_of(&path)?)?;
+    require(base.path == path, "Wrong snapshot for this copy")?;
+    let dest = parent.join(note_name(title)?);
     require(
         dest != path
             && !(cfg!(any(windows, target_os = "macos"))
                 && dest.as_os_str().eq_ignore_ascii_case(path.as_os_str())),
         "Choose a different name for the copy",
     )?;
-    create_file(&Dir::open(dir_of(&path)?)?, &dest, &base.encode(text)?)?;
+    let bytes = base.encode(text)?;
+    if base.read_only.is_some() {
+        // Rescue a missing read-only note only if we still have its exact
+        // bytes. Never silently export lossy decoding or mixed line endings.
+        require(
+            !base.lossy && <[u8; 32]>::from(Sha256::digest(&bytes)) == base.digest,
+            "Cannot reconstruct this read-only file exactly. Copy the visible text manually.",
+        )?;
+    }
+    create_file_with(&Dir::open(&parent)?, &dest, &bytes, publish)?;
     Ok(dest)
 }
 

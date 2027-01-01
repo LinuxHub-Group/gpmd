@@ -447,7 +447,11 @@ impl MdViewApp {
             .or_else(|| tab.and_then(|t| t.backup_error.as_deref()))
             .or_else(|| {
                 if conflict {
-                    Some("The file changed on disk. Your draft is still open.")
+                    Some(if tab.is_some_and(|t| t.dirty) {
+                        "The file changed on disk. Your draft is still open."
+                    } else {
+                        "The file changed or is unavailable. This tab still shows the last version."
+                    })
                 } else if recovered {
                     Some("An earlier draft is available.")
                 } else {
