@@ -53,7 +53,7 @@ Prebuilt binaries for **Windows (x86_64)**, **macOS (Apple Silicon)**, and **Lin
   - macOS: `~/Library/Application Support/mdview-workspace/config.toml`
   - Windows: `%APPDATA%\mdview-workspace\config.toml`
 - **Async background loading** — file reads, Markdown parsing, editor detection, and math/diagram rasterization run lazily on GPUI's background executor so the UI never freezes on large files.
-- **Reading history** — Back / Forward and tab switches restore the reading position without moving an existing selection. Session restore remembers the top line in Source and Split (or the end of the note), not the possibly off-screen caret. Read view restores a block offset.
+- **Reading history** — Back / Forward and tab switches restore the reading position without moving an existing selection. Session restore remembers the top line in Source and Split (or the end of the note), not the possibly off-screen caret. Read view restores a block offset even when multiple blocks share a source line. A new editor restored at the end places its caret after the final character, with or without a trailing newline.
 - **Navigation & drag-and-drop** — heading picker on the right of the document bar or under **View → Jump to Heading**, **View → Back / Forward**, `#anchor` jumps, relative note and attachment links, external URLs, drag-and-drop files, and offline-safe local image rendering with graceful `[alt]` fallback.
 - **0% idle CPU/GPU** — event-driven rendering with no polling loops, idle timers, or continuous animations.
 

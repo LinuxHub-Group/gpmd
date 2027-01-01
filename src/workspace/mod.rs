@@ -41,6 +41,7 @@ pub(super) struct Visit {
     path: PathBuf,
     offset: ListOffset,
     top: ReadingTop,
+    from_preview: bool,
 }
 
 pub(super) enum Navigation {
@@ -427,11 +428,15 @@ impl MdViewApp {
         let top = self.reading_top(cx);
         let tab = self.workspace.tabs.iter_mut().find(|t| &t.path == path)?;
         tab.scroll = offset;
-        tab.resume_top = Some(top);
+        let from_preview = tab.mode == View::Preview;
+        // Keep Read's precise block + pixel offset. Multiple virtual blocks
+        // (e.g. adjacent images) may come from the very same source line.
+        tab.resume_top = (!from_preview).then_some(top);
         Some(Visit {
             path: tab.path.clone(),
             offset,
             top,
+            from_preview,
         })
     }
 
@@ -623,7 +628,7 @@ impl MdViewApp {
         let mut line = 0;
         if let Navigation::History { visit, .. } = &navigation {
             offset = visit.offset;
-            resume = Some(visit.top);
+            resume = (!(visit.from_preview && mode == View::Preview)).then_some(visit.top);
         } else if let Navigation::Line(target) = &navigation {
             line = *target;
         }
@@ -642,7 +647,9 @@ impl MdViewApp {
                 target_mode = View::Split;
             }
         }
-        if anchor.is_none() && (!same || line != 0) {
+        if anchor.is_none()
+            && (!same || line != 0 || matches!(navigation, Navigation::History { .. }))
+        {
             offset.item_ix = offset
                 .item_ix
                 .min(self.document.blocks.len().saturating_sub(1));
@@ -656,13 +663,9 @@ impl MdViewApp {
                 // A newly created editor has no selection to preserve. Start
                 // typing in the restored viewport, not on line one off screen.
                 if needs_initial_caret && target_mode != View::Preview {
-                    self.show_source_line(
-                        match top {
-                            ReadingTop::Line(line, _) => line,
-                            ReadingTop::End => usize::MAX,
-                        },
-                        cx,
-                    );
+                    if let Some(input) = self.tab().and_then(|t| t.input.as_ref()) {
+                        input.update(cx, |input, cx| input.place_initial_caret(top, cx));
+                    }
                 }
                 self.restore_reading(top, cx);
             }
@@ -969,6 +972,7 @@ mod tests {
             path: name.into(),
             offset: ListOffset::default(),
             top: ReadingTop::Line(1, 0.),
+            from_preview: true,
         }
     }
     #[test]

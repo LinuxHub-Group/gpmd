@@ -181,7 +181,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     keys: vec!["Shift+Click".to_string()],
                 },
                 ShortcutRow {
-                    label: "Back and Forward return to the reading position, not the caret.",
+                    label: "Back and Forward remember the visible block or source line, not the caret.",
                     keys: Vec::new(),
                 },
                 action(KeyAction::SearchLibrary),

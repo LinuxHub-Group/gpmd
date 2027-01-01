@@ -108,7 +108,12 @@ impl MdViewApp {
     }
 
     pub(super) fn restore_reading(&mut self, top: ReadingTop, cx: &mut Context<Self>) {
-        self.workspace.reading = Reading::default();
+        // Blank source lines have no preview blocks. Keep the restored source
+        // authoritative until a genuine preview gesture chooses a new leader.
+        self.workspace.reading = Reading {
+            source_leads: self.view_mode() == View::Split,
+            ..Reading::default()
+        };
         if self.view_mode() != View::Preview {
             self.position_source(top, cx);
         }

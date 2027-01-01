@@ -168,6 +168,14 @@ impl NoteInput {
     pub fn contains(&self, pt: Point<Pixels>) -> bool {
         self.view.contains(pt)
     }
+    /// Only for a newly created editor: a resumed view has no prior selection.
+    pub fn place_initial_caret(&mut self, top: ReadingTop, cx: &mut Context<Self>) {
+        match top {
+            ReadingTop::Line(line, _) => self.go_to_line(line, cx),
+            ReadingTop::End => self.move_to(Caret::new(self.text().len()), false, cx),
+        }
+    }
+
     pub fn go_to_line(&mut self, one_based: usize, cx: &mut Context<Self>) {
         let line = one_based
             .saturating_sub(1)
