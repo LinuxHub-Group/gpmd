@@ -197,7 +197,7 @@ impl MdViewApp {
                         div()
                             .id("close-tab")
                             .role(gpui::Role::Button)
-                            .aria_label("Close note")
+                            .aria_label("Close file")
                             .size(px(22.))
                             .flex_none()
                             .rounded(px(4.))
@@ -300,13 +300,7 @@ impl MdViewApp {
                     .h(px(1.))
                     .bg(hsla_from_rgb(c.border_subtle)),
             );
-        if tab.is_none() {
-            let title = self
-                .current_path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Welcome guide".into());
+        if self.current_path.is_none() {
             bar = bar
                 .when(!self.workspace.tabs.is_empty(), |el| {
                     el.child(self.tabs(width, cx))
@@ -319,7 +313,7 @@ impl MdViewApp {
                         .truncate()
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(title),
+                        .child("Welcome guide"),
                 )
                 .child(
                     tool("close-document", Icon::WindowClose, "Close").on_click(
@@ -329,7 +323,7 @@ impl MdViewApp {
             return bar.into_any_element();
         }
         bar = bar.child(self.tabs(width, cx));
-        if width >= 480. {
+        if tab.is_some() && width >= 480. {
             bar = bar.child(
                 tool(
                     "pin-current",

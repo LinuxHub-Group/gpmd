@@ -354,12 +354,6 @@ impl MdViewApp {
         let mut files = self
             .workspace
             .open_notes()
-            .chain(
-                self.current_path
-                    .as_deref()
-                    .filter(|p| !is_markdown(p))
-                    .map(|p| (p, false)),
-            )
             .filter(|(path, _)| !in_library(path, root))
             .peekable();
         files.peek()?;

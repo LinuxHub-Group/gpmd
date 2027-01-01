@@ -63,6 +63,7 @@ fn bounded_reads_use_the_open_handle_and_allow_read_only_preview() {
     let linked = read(&link).unwrap();
     assert!(linked.read_only.is_some());
     assert_eq!(linked.text, opened.text);
+    assert!(read_preview_bytes(&link, MAX_NOTE).is_err());
     let preview = lib.root.join("a.markdown");
     fs::write(&preview, [0xff]).unwrap();
     let invalid = read(&preview).unwrap();
@@ -77,6 +78,63 @@ fn bounded_reads_use_the_open_handle_and_allow_read_only_preview() {
     assert!(!lib.config.exists());
 }
 
+#[test]
+fn preview_bytes_preserve_binary_data_without_writes_or_recovery() {
+    let lib = Library::new(b"note");
+    let path = lib.root.join("图.bin");
+    let bytes = b"\xef\xbb\xbf\x00\xff\r\n\x80";
+    fs::write(&path, bytes).unwrap();
+    let original = path.metadata().unwrap().permissions();
+    let mut permissions = original.clone();
+    permissions.set_readonly(true);
+    fs::set_permissions(&path, permissions).unwrap();
+    assert_eq!(read_preview_bytes(&path, bytes.len()).unwrap(), bytes);
+    assert!(path.metadata().unwrap().permissions().readonly());
+    fs::set_permissions(&path, original).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+    assert!(read_preview_bytes(&lib.root, MAX_NOTE).is_err());
+    assert!(read_preview_bytes(&lib.root.join("missing.bin"), MAX_NOTE).is_err());
+    assert_eq!(fs::read_dir(&lib.root).unwrap().count(), 2);
+    assert!(!lib.config.exists());
+}
+
+#[test]
+fn preview_bytes_reject_oversize_instead_of_truncating() {
+    let lib = Library::new(b"");
+    let path = lib.root.join("data.bin");
+    fs::write(&path, []).unwrap();
+    assert!(read_preview_bytes(&path, 0).unwrap().is_empty());
+    fs::write(&path, b"abc").unwrap();
+    for limit in [0, 2] {
+        assert_eq!(
+            read_preview_bytes(&path, limit).unwrap_err().kind(),
+            io::ErrorKind::FileTooLarge
+        );
+    }
+    assert_eq!(read_preview_bytes(&path, usize::MAX).unwrap(), b"abc");
+    File::create(&path)
+        .unwrap()
+        .set_len(MAX_NOTE as u64 + 1)
+        .unwrap();
+    assert_eq!(
+        read_preview_bytes(&path, usize::MAX).unwrap_err().kind(),
+        io::ErrorKind::FileTooLarge
+    );
+    assert!(!lib.config.exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn preview_bytes_enforce_limit_even_when_metadata_reports_zero() {
+    // A nonempty proc file with st_size == 0 exercises the EOF probe without a race.
+    let path = PathBuf::from(format!("/proc/{}/stat", std::process::id()));
+    assert_eq!(path.metadata().unwrap().len(), 0);
+    assert_eq!(
+        read_preview_bytes(&path, 1).unwrap_err().kind(),
+        io::ErrorKind::FileTooLarge
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn preview_rejects_symlinks_fifos_and_swapped_identities() {
@@ -85,9 +143,12 @@ fn preview_rejects_symlinks_fifos_and_swapped_identities() {
     let alias = lib.root.join("alias.md");
     symlink(&lib.note, &alias).unwrap();
     assert!(read(&alias).is_err());
+    assert!(read_preview_bytes(&alias, MAX_NOTE).is_err());
     let folder = lib.root.with_file_name("linked");
     symlink(&lib.root, &folder).unwrap();
-    assert!(read(&folder.join(lib.note.file_name().unwrap())).is_err());
+    let indirect = folder.join(lib.note.file_name().unwrap());
+    assert!(read(&indirect).is_err());
+    assert!(read_preview_bytes(&indirect, MAX_NOTE).is_err());
     let pipe = lib.root.join("pipe.md");
     assert!(std::process::Command::new("mkfifo")
         .arg(&pipe)
@@ -95,6 +156,7 @@ fn preview_rejects_symlinks_fifos_and_swapped_identities() {
         .unwrap()
         .success());
     assert!(read(&pipe).is_err());
+    assert!(read_preview_bytes(&pipe, MAX_NOTE).is_err());
     let (opened, _) = fsutil::open_preview(&lib.note, Ok(())).unwrap();
     let before = opened.metadata().unwrap();
     fs::rename(&lib.note, lib.root.join("old.md")).unwrap();

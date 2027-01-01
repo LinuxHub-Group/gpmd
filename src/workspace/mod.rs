@@ -100,7 +100,8 @@ struct DraftGate {
 
 struct Tab {
     path: PathBuf,
-    // Restored background tabs hold only metadata until first activation.
+    // Deferred notes and all non-Markdown tabs hold only metadata. Only a
+    // loaded Markdown note has a snapshot and can enter the editing pipeline.
     base: Option<Snapshot>,
     resume_line: Option<usize>,
     input: Option<Entity<NoteInput>>,
@@ -121,6 +122,7 @@ struct Tab {
 }
 
 impl Tab {
+    #[cfg(test)]
     fn new(path: PathBuf, base: Snapshot) -> Self {
         Self {
             base: Some(base),
@@ -234,7 +236,7 @@ impl Workspace {
         }
         Some(ReaderTitle {
             name: tab.path.file_name()?,
-            can_split: tab.retained_bytes() <= MAX_EDITOR_BYTES,
+            can_split: tab.base.is_some() && tab.retained_bytes() <= MAX_EDITOR_BYTES,
         })
     }
 }
@@ -265,6 +267,21 @@ pub(super) fn read_snapshot(path: &Path) -> io::Result<Snapshot> {
         return Err(io::Error::other("Choose a Markdown note or a folder"));
     }
     vault::read(path)
+}
+
+pub(super) enum OpenedFile {
+    Note(Box<Opened>),
+    Preview(Box<preview::Opened>),
+}
+
+impl OpenedFile {
+    pub(super) fn read(path: &Path, font: f32, width: f32) -> io::Result<Self> {
+        if folder::is_markdown(path) {
+            Opened::read(path, font, width).map(|note| Self::Note(Box::new(note)))
+        } else {
+            preview::read(path, font, width).map(|file| Self::Preview(Box::new(file)))
+        }
+    }
 }
 
 pub(super) struct Opened {
@@ -363,7 +380,8 @@ impl MdViewApp {
 
     pub(super) fn remember_position(&mut self, cx: &App) -> Option<Visit> {
         let offset = self.list_state.logical_scroll_top();
-        let tab = self.tab_mut()?;
+        let path = self.current_path.as_ref()?;
+        let tab = self.workspace.tabs.iter_mut().find(|t| &t.path == path)?;
         tab.scroll = offset;
         Some(Visit {
             path: tab.path.clone(),
@@ -405,16 +423,52 @@ impl MdViewApp {
         }
     }
 
-    pub(super) fn finish_navigation(
+    pub(super) fn finish_file(
         &mut self,
         path: PathBuf,
-        opened: Opened,
+        opened: OpenedFile,
         navigation: Navigation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let file = match opened {
+            OpenedFile::Note(note) => {
+                return self.finish_navigation(path, *note, navigation, window, cx);
+            }
+            OpenedFile::Preview(file) => *file,
+        };
+        let Some(index) = self.begin_navigation(&path, 0, &navigation, cx) else {
+            return;
+        };
+        let mut offset = match navigation {
+            Navigation::History { visit, .. } => visit.offset,
+            _ => self.workspace.tabs[index].scroll,
+        };
+        self.watch_task = None;
+        self.workspace.hit_line = None;
+        self.apply_loaded_document(file.parsed, Some(path), None, window, cx);
+        self.preview = Some(file.kind);
+        if !self.has_text_canvas() {
+            self.search = search::SearchState::default();
+        }
+        offset.item_ix = offset
+            .item_ix
+            .min(self.document.blocks.len().saturating_sub(1));
+        self.list_state.scroll_to(offset);
+        self.status_notice = None;
+        self.workspace.tab_scroll.scroll_to_item(index);
+        self.library_file_changed(cx);
+        self.focus_handle.focus(window, cx);
+    }
+
+    fn begin_navigation(
+        &mut self,
+        path: &Path,
+        source_bytes: usize,
+        navigation: &Navigation,
+        cx: &App,
+    ) -> Option<usize> {
         let previous = self.remember_position(cx);
-        let same = self.current_path.as_ref() == Some(&path);
         let mut retained_bytes = self
             .workspace
             .tabs
@@ -424,7 +478,7 @@ impl MdViewApp {
             .sum::<usize>();
         let is_new = !self.workspace.tabs.iter().any(|tab| tab.path == path);
         while (is_new && self.workspace.tabs.len() >= MAX_TABS)
-            || retained_bytes + opened.base.text.len() > MAX_TAB_SOURCE_BYTES
+            || retained_bytes + source_bytes > MAX_TAB_SOURCE_BYTES
         {
             // Never evict a draft. Keep a strict cap on retained editors and undo history.
             if let Some(i) = self.workspace.tabs.iter().position(|t| {
@@ -440,13 +494,33 @@ impl MdViewApp {
                 self.error_banner = Some(
                     "Tab or memory limit reached. Close a note before opening another.".into(),
                 );
-                return;
+                return None;
             }
         }
         self.workspace.preview_task = None;
         self.workspace.recheck_task = None;
         self.workspace.pending_recheck = None;
-        self.workspace.history.record(previous, &path, &navigation);
+        self.workspace.history.record(previous, path, navigation);
+        let tabs = &mut self.workspace.tabs;
+        Some(tabs.iter().position(|t| t.path == path).unwrap_or_else(|| {
+            tabs.push(Tab::deferred(path.to_owned()));
+            tabs.len() - 1
+        }))
+    }
+
+    pub(super) fn finish_navigation(
+        &mut self,
+        path: PathBuf,
+        opened: Opened,
+        navigation: Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same = self.current_path.as_ref() == Some(&path);
+        let Some(index) = self.begin_navigation(&path, opened.base.text.len(), &navigation, cx)
+        else {
+            return;
+        };
         let Opened {
             parsed,
             base,
@@ -455,22 +529,14 @@ impl MdViewApp {
             recovered,
         } = opened;
         let lossy = base.lossy();
-        let index = if let Some(index) = self.workspace.tabs.iter().position(|tab| tab.path == path)
-        {
-            let tab = &mut self.workspace.tabs[index];
-            if !tab.dirty && !tab.base.as_ref().is_some_and(|old| old.same_version(&base)) {
-                tab.input = None;
-                tab.subscriptions.clear();
-                tab.pending.clear();
-                tab.images = Rc::default();
-                tab.base = Some(base);
-            }
-            index
-        } else {
-            self.workspace.tabs.push(Tab::new(path.clone(), base));
-            self.workspace.tabs.len() - 1
-        };
         let tab = &mut self.workspace.tabs[index];
+        if !tab.dirty && !tab.base.as_ref().is_some_and(|old| old.same_version(&base)) {
+            tab.input = None;
+            tab.subscriptions.clear();
+            tab.pending.clear();
+            tab.images = Rc::default();
+            tab.base = Some(base);
+        }
         tab.conflict = conflict;
         tab.recovered = recovered;
         if matches!(navigation, Navigation::Created) {
@@ -747,7 +813,7 @@ impl MdViewApp {
 
     pub(super) fn find_in_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Match View → Find in Document: never broaden a document search to the folder.
-        if self.home_visible() || self.unsupported_file.is_some() {
+        if self.home_visible() || !self.has_text_canvas() {
             return;
         }
         if self.view_mode() == View::Source {
@@ -789,6 +855,15 @@ mod tests {
         assert!(reopened.show_draft_notice());
         reopened.backup_error = Some("Disk full".into());
         assert!(!reopened.show_draft_notice());
+    }
+
+    #[test]
+    fn standalone_preview_never_offers_an_editor_or_split() {
+        let path = Path::new("scope.txt");
+        let mut workspace = Workspace::default();
+        workspace.tabs.push(Tab::deferred(path.into()));
+        assert!(!workspace.reader_title(Some(path)).unwrap().can_split);
+        assert!(read_snapshot(path).is_err());
     }
 
     #[test]

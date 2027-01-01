@@ -451,6 +451,8 @@ pub type RenderActionHandler = Rc<dyn Fn(RenderAction<'_>, &mut App)>;
 /// Shared rendering parameters cloned cheaply into GPUI's virtualized `list()` closure.
 #[derive(Clone)]
 pub struct RenderContext {
+    /// A standalone source file, rather than a code fence embedded in prose.
+    pub literal: bool,
     pub theme: Theme,
     pub body_font: SharedString,
     pub mono_font: SharedString,
@@ -539,7 +541,11 @@ pub fn render_block(
         ),
     };
 
-    let top_pad = if block_ix == 0 { px(28.) } else { px(0.) };
+    let top_pad = if block_ix == 0 && !ctx.literal {
+        px(28.)
+    } else {
+        px(0.)
+    };
     let bottom_pad = if block_ix + 1 == ctx.total_blocks {
         px(56.)
     } else {
@@ -558,7 +564,7 @@ pub fn render_block(
                 .w_full()
                 .min_w_0()
                 .max_w(px(ctx.content_max_width))
-                .px(px(36.))
+                .px(px(if ctx.literal { 4. } else { 36. }))
                 .font_family(ctx.body_font.clone())
                 .text_color(hsla_from_rgb(ctx.theme.markdown.text))
                 .child(inner),
@@ -797,7 +803,11 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
         .into_any_element()
     };
 
-    let code_size = (ctx.font_size * 0.88).clamp(11., 24.);
+    let code_size = if ctx.literal {
+        ctx.font_size
+    } else {
+        (ctx.font_size * 0.88).clamp(11., 24.)
+    };
     let code_line_height = (code_size * 1.54).round();
 
     let pt_px = if data.chunk.is_first() { 14. } else { 0. };
@@ -881,7 +891,7 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
         .group(group_name.clone())
         .w_full()
         .min_w_0()
-        .bg(hsla_from_rgb(md.code_block_bg))
+        .when(!ctx.literal, |el| el.bg(hsla_from_rgb(md.code_block_bg)))
         .overflow_hidden()
         .flex()
         .flex_col();
@@ -901,7 +911,7 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
         let code_for_copy: SharedString = Arc::clone(data.copy_text()).into();
 
         // Subtle muted language badge at top-right that gently yields to hover controls.
-        if lang_label != "Text" && !is_copied {
+        if !ctx.literal && lang_label != "Text" && !is_copied {
             card = card.child(
                 div()
                     .absolute()

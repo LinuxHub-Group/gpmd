@@ -31,10 +31,11 @@ Prebuilt binaries for **Windows (x86_64)**, **macOS (Apple Silicon)**, and **Lin
 - **GitHub README aesthetic & frameless titlebar** — crisp Light and Dark themes paired with a custom 36px Zed-style titlebar featuring reorganized **File | View | Options | Help** dropdown menus, a single document bar for tabs and view modes, platform-appropriate window controls (Windows/Linux Min/Max/Close with Windows Snap Layouts support; macOS traffic lights with a separate sidebar toggle to their right), and a clean drag region.
 - **Interactive status bar** — in Read view, click the bottom-right controls to toggle **Wrap / Scroll**, cycle reading column width (`720px → 880px → 1080px → 1280px → 720px`), open the anchored **font size** popover (`−` / `px` / `+` / `Reset` / `Fonts…`), or switch **Light / Dark** theme.
 - **Pure-Rust offline LaTeX math & Mermaid diagrams** — both inline math (`$...$`, with exact typographic baseline alignment via custom `InlineMathFlow`) and display math (`$$...$$` / ```` ```math ```` floating borderless and background-free on the canvas) are typeset via **RaTeX**, while ```` ```mermaid ```` diagrams render via **mermaid-rs-renderer** + **resvg** with CJK font support, smart auto-fit scaling, vibrant Light/Dark pie palettes, and CRLF/BOM normalization. All math and diagram assets render viewport-lazily on a background thread into a bounded LRU cache (`256` entries / `24 MB`), with hover-only floating SVG icon controls (**Source / Preview**, **Copy**), horizontal scrolling, and graceful error fallback.
-- **External editor integration** — open the active file from the external-link icon on wide titlebars, `File → Edit in External Editor`, the right-click context menu, or `Ctrl+E` / `Cmd+E`. Includes lazy installed-editor detection, a custom command template with `{file}` substitution, and loop-safe **Auto** mode (never invokes plain `xdg-open` / `open` on `.md` files).
+- **External editor integration** — open the active note or text file from the external-link icon on wide titlebars, `File → Edit in External Editor`, the right-click context menu, or `Ctrl+E` / `Cmd+E`. Includes lazy installed-editor detection, a custom command template with `{file}` substitution, and loop-safe **Auto** mode (never invokes plain `xdg-open` / `open` on `.md` files).
 - **Virtualized rendering, overflow-safe tables & custom scrollbars** — GPUI `ListState` / `list()` lays out only visible blocks (huge GFM tables are split into 64-row chunks with content-proportional columns and synced horizontal scrollbars), paired with minimal Zed-styled custom scrollbars for the document viewport, sidebar, and overflowing code/table/math/diagram blocks.
 - **Folder browser** — choose **File → Open Folder…**, drop a folder, or pass a directory on the command line. Click the folder name to collapse or expand the tree. Open subfolders on demand. Hidden entries and ordinary files including code, images and PDFs are shown by default; links and reparse points are skipped. Select **Settings → General → Show All Files → Markdown Only** to limit the tree to visible folders and `.md`, `.markdown`, `.mdown`, `.mkd`, `.mdx` notes. Unsupported files offer **Open with Default App**. Native notifications refresh the tree and active search.
 - **Find in document** — press `Ctrl+F` / `Cmd+F` or choose **View → Find in Document…**. Search is literal and case-insensitive. Use **Prev / Next**, `Shift+Enter` / `Enter` or `Shift+F3` / `F3` in the field to cycle through highlighted matches. Search covers prose, headings, list items, quotes, code, table cells and displayed diagram/math source, not text inside rasterized previews. The field holds up to 4,096 UTF-8 bytes; results are capped at 250,000 matches.
+- **Read-only file tabs** — open TXT, source code, logs, config files and extensionless text via the tree, file picker, relative links or command line. Text stays literal (including Markdown and HTML) with selection, copy, wrapping, **Find in Document** and syntax colors for known languages. Supports UTF-8 and BOM-marked UTF-16; rejects invalid encodings, binary controls and lines over 64 KiB. Open PNG, JPEG, GIF, WebP or BMP directly as a fitted still image (first frame or default image; up to 16 MP and 8192 px per side, downsampled above 4096 px per side). The file limit is 32 MiB. Switch back to a tab or use **File → Reload** to read the disk again. These tabs never create a note editor, draft or attachment. **Find in Files** still searches saved Markdown only.
 - **Live reload** — native filesystem events refresh the active clean note in the background, including atomic saves. Reload keeps the current block and offset where possible. If a file disappears, the last good document stays visible. A changed disk version never replaces a dirty editor automatically. Use manual reload on mounts that do not deliver notifications.
 - **System appearance** — choose **Options → Settings → Appearance → System** (`theme_mode = "system"`) to follow Light/Dark changes reported by the desktop. The status bar, menu and theme shortcut switch to a fixed palette. Existing settings and the Dark default are preserved.
 - **Resizable sidebar** — drag either side of the thin divider between `160px` and `420px` (default `230px`); double-click to reset to default, with width persisted once on mouse-up to `config.toml` and CJK-aware UI typography.
@@ -46,7 +47,7 @@ Prebuilt binaries for **Windows (x86_64)**, **macOS (Apple Silicon)**, and **Lin
   - macOS: `~/Library/Application Support/mdview-workspace/config.toml`
   - Windows: `%APPDATA%\mdview-workspace\config.toml`
 - **Async background loading** — file reads, Markdown parsing, editor detection, and math/diagram rasterization run lazily on GPUI's background executor so the UI never freezes on large files.
-- **Navigation & drag-and-drop** — heading picker on the right of the document bar or under **View → Jump to Heading**, **View → Back / Forward**, `#anchor` jumps, relative `.md` links, external URLs, drag-and-drop `.md` files, and offline-safe local image rendering with graceful `[alt]` fallback.
+- **Navigation & drag-and-drop** — heading picker on the right of the document bar or under **View → Jump to Heading**, **View → Back / Forward**, `#anchor` jumps, relative note and attachment links, external URLs, drag-and-drop files, and offline-safe local image rendering with graceful `[alt]` fallback.
 - **0% idle CPU/GPU** — event-driven rendering with no polling loops, idle timers, or continuous animations.
 
 ## Usage
@@ -55,7 +56,7 @@ Prebuilt binaries for **Windows (x86_64)**, **macOS (Apple Silicon)**, and **Lin
 # Resume the last window, or start on Home
 mdview
 
-# Open a Markdown file directly
+# Open a file directly (also works with main.c, notes.txt or scope.png)
 mdview path/to/README.md
 
 # Browse Markdown files in a folder
@@ -71,7 +72,7 @@ mdview --version
 
 ### Resuming work
 
-**Settings → General → Restore Session** is on by default. A normal last-window close saves the window layout, folder and expanded branches, sidebar visibility, tabs, views, wrapping and approximate reading positions. Starting with an explicit file or folder takes priority. Without a path, only the active note is read immediately; other tabs load on selection. Missing paths are skipped, and unavailable volumes can be retried on a later start. Restoring never launches another application or writes a draft into a note.
+**Settings → General → Restore Session** is on by default. A normal last-window close saves the window layout, folder and expanded branches, sidebar visibility, tabs, views, wrapping and approximate reading positions. Starting with an explicit file or folder takes priority. Without a path, only the active file is read immediately; other tabs load on selection. Missing paths are skipped, and unavailable volumes can be retried on a later start. Restoring never launches another application or writes a draft into a note.
 
 `session-v1.json` contains **plaintext paths and layout metadata**, not note contents. Turning restoration off and closing normally clears that snapshot, not recent paths or Recovery. Independent processes do not merge sessions. The last successful write wins. Display placement and maximization depend on the desktop. On upgrade, `sidebar_show_all_files` replaces the old `show_all_files` setting. Select Markdown Only again if desired.
 
@@ -97,7 +98,7 @@ Core shortcuts listed below can be customized interactively in **Options → Set
 
 | Action | Linux / Windows | macOS | Customizable |
 | :--- | :---: | :---: | :---: |
-| Open Markdown file | `Ctrl+O` | `Cmd+O` | Yes |
+| Open file | `Ctrl+O` | `Cmd+O` | Yes |
 | New note | `Ctrl+N` | `Cmd+N` | Yes |
 | New folder | `Ctrl+Shift+N` | `Cmd+Shift+N` | Yes |
 | Save note | `Ctrl+S` | `Cmd+S` | Yes |
@@ -179,7 +180,7 @@ Active stabilization and optimization targets before deciding graduation into a 
 - [x] Explicit saves, external conflict protection, drafts, revisions and Trash
 - [x] Optional LaTeX math and Mermaid diagram rendering (offline, pure-Rust)
 - [x] Windows installer with `.md` file association & macOS `.app` bundle packaging
-- [x] Sidebar directory file browser for opening a folder and switching between `.md` files
+- [x] Sidebar folder browser, Markdown notes and read-only text, source and image tabs
 - [x] In-document search (`Ctrl+F` / `Cmd+F`) with match highlighting and next/prev navigation
 - [x] Automatic live reload via native OS filesystem watcher (`inotify` / `FSEvents` / `ReadDirectoryChangesW`)
 - [x] Follow system Light/Dark appearance automatically

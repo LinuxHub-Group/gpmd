@@ -32,6 +32,7 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
   - `src/workspace/` — tabs, shelf, navigation, toolbars, dialogs, preview updates, guarded file operations and draft lifecycle. Never auto-evict a dirty tab. Only explicit saves can publish edits, and must target the selected note's own path and draft gate.
   - `src/workspace/session.rs` — bounded per-profile last-window metadata, no note contents. Explicit launches win; only load the active tab. Deferred tabs have no base snapshot until activation.
   - `src/note_input.rs`, `src/note_input/` — native source and prompt input, UTF-16 IME, edit buffer and virtual viewport.
+  - `src/preview/` — guarded worker-only text and raster decoding, native still-image canvas. Non-Markdown tabs never have a note snapshot or editor; retain preview content only while active.
   - `src/paste.rs`, `src/paste/` — text, TSV, bounded image staging and publication.
   - `src/search.rs` — background streaming KMP in-document search, `EntityInputHandler` IME input, and host-side reveal handling.
   - `src/search_highlights.rs` — shared hit ranges, highlight painting and reveal callback. Keep rendering independent of `MdViewApp`; `RenderAction` effects are dispatched in `src/app.rs`.

@@ -456,6 +456,18 @@ pub fn parse_with_lines(input: &str) -> (Document, Vec<usize>) {
     parse_document(input, true)
 }
 
+/// Build a literal source view without interpreting fences, links, HTML or directives.
+/// The caller supplies normalized LF text and a trusted language label, if any.
+pub fn literal_text(input: String, language: Option<&str>) -> (Document, Vec<usize>) {
+    let byte_len = input.len();
+    let (lines, words) = count_lines_and_words(&input, 0);
+    let mut builder = DocBuilder::new(0, true);
+    if !input.is_empty() {
+        builder.emit_code_block(language.map(Into::into), input, 64 * 1024);
+    }
+    builder.finish(byte_len, lines, words)
+}
+
 fn parse_document(input: &str, with_lines: bool) -> (Document, Vec<usize>) {
     let byte_len = input.len();
     let (frontmatter, body) = split_frontmatter(input);
@@ -1003,7 +1015,7 @@ impl DocBuilder {
                         }
                     }
                 }
-                self.emit_code_block(language.map(String::into_boxed_str), code);
+                self.emit_code_block(language.map(String::into_boxed_str), code, usize::MAX);
             }
             TagEnd::List(_) => {
                 self.list_stack.pop();
@@ -1079,7 +1091,7 @@ impl DocBuilder {
         }
     }
 
-    fn emit_code_block(&mut self, language: Option<Box<str>>, code: String) {
+    fn emit_code_block(&mut self, language: Option<Box<str>>, code: String, chunk_bytes: usize) {
         let group_id = self.code_block_count;
         self.code_block_count += 1;
 
@@ -1089,7 +1101,8 @@ impl DocBuilder {
             code.bytes().filter(|&b| b == b'\n').count() + 1
         };
 
-        if total_line_count <= MAX_CODE_LINES_PER_BLOCK {
+        // Also bound shaping work for dense literal files (e.g. CSV rows).
+        if total_line_count <= MAX_CODE_LINES_PER_BLOCK && code.len() <= chunk_bytes {
             self.blocks.push(Block::CodeBlock(Box::new(CodeBlockData {
                 language,
                 code: Arc::<str>::from(code),
@@ -1113,7 +1126,7 @@ impl DocBuilder {
         for (idx, &b) in bytes.iter().enumerate() {
             if b == b'\n' {
                 lines_in_chunk += 1;
-                if lines_in_chunk >= MAX_CODE_LINES_PER_BLOCK {
+                if lines_in_chunk >= MAX_CODE_LINES_PER_BLOCK || idx - start >= chunk_bytes {
                     // Strip trailing `\r` if CRLF so chunks don't leave dangling carriage returns.
                     let end = if idx > start && bytes[idx - 1] == b'\r' {
                         idx - 1

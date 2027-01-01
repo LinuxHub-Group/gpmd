@@ -8,6 +8,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Open TXT, source files, logs and other plain text in read-only tabs with literal rendering, syntax highlighting for known languages, selection, copy, wrapping and Find. UTF-8 and BOM-marked UTF-16 are supported.
+- View PNG, JPEG, GIF, WebP and BMP as fitted still images. File previews support relative links, navigation, manual reload and lazy session restore, without enabling note editing or adding files to full-text scans. Unsupported content offers an explicit external-open action.
 - Windows and Linux: Settings → Appearance → Text Rendering now offers Auto, Grayscale and Subpixel text antialiasing, a live prose/code preview and immediate updates across windows. `text_antialiasing` defaults to `"auto"`; macOS keeps native smoothing.
 - **Dismiss** beside **Open recovery** hides the earlier-draft reminder for the current tab without removing the draft or suppressing conflict warnings.
 - Optional last-window restoration on launch without a path. `session-v1.json` stores paths and layout, not text. Background tabs load on demand. Settings → General → Restore Session opts out.

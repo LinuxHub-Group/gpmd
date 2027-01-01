@@ -630,8 +630,7 @@ impl MdViewApp {
             && !self.show_font_popover
     }
     pub(super) fn open_search(&mut self, cx: &mut Context<Self>) {
-        if self.show_settings || self.active_help_modal.is_some() || self.unsupported_file.is_some()
-        {
+        if self.show_settings || self.active_help_modal.is_some() || !self.has_text_canvas() {
             return;
         }
         self.dismiss_menus();

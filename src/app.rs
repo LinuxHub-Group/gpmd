@@ -47,6 +47,9 @@ use crate::settings::{
 };
 use crate::watch::FileWatch;
 use mdview::vault::{self, Snapshot};
+#[path = "preview/mod.rs"]
+mod preview;
+use preview::Kind as Preview;
 #[path = "workspace/mod.rs"]
 mod workspace;
 pub(crate) use workspace::Session;
@@ -229,7 +232,7 @@ pub const WELCOME_MARKDOWN: &str = r#"# mdview
 
 Your Markdown folder is your **personal knowledge base**. No import, server or proprietary notebook format.
 
-Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or press `Ctrl+N` / `Cmd+N` to start writing. **Shelf** lists pinned and recent paths on this device. Launch without a path to reopen the last window. Only the selected note loads immediately. Turn this off under **Settings → General → Restore Session**.
+Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or press `Ctrl+N` / `Cmd+N` to start writing. **Shelf** lists pinned and recent paths on this device. Launch without a path to reopen the last window. Only the selected file loads immediately. Turn this off under **Settings → General → Restore Session**.
 
 ## Working with notes
 
@@ -246,6 +249,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 
 - **Light, Dark or System**: select **System** under **Options → Settings → Appearance** to follow your desktop. Toggling the theme manually pins a fixed palette.
 - **Text antialiasing**: on Windows and Linux, compare **Auto**, **Grayscale** and **Subpixel** in **Settings → Appearance → Text Rendering**. The sample and open windows update immediately. Auto follows the platform; unsupported subpixel rendering falls back to grayscale. macOS uses native smoothing.
+- **Read other files**: open TXT, source code, logs or configs as literal, searchable text. PNG, JPEG, GIF, WebP and BMP open as still images. These tabs are read-only; use **File → Reload** to refresh them. Other formats such as PDF offer **Open with Default App**.
 - **Browse a folder tree**: use **File → Open Folder…**, drop a directory or run `mdview ./docs`. Click the root to fold it. Unrelated open notes appear above the tree. Hidden and non-Markdown files are shown by default; select **Markdown Only** in **Settings → General** to filter them. Use the heading button on the right or **View → Jump to Heading** for chapters.
 - **Find in document**: press `Ctrl+F` / `Cmd+F`, then `Enter` or `Shift+Enter` to move between highlighted matches. Press `Esc` to close Find.
 - **Live reload**: saved notes refresh in place. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. Unsaved text is never silently merged. If sync software blocks a save, check the original and recovery files before trying a regular local copy.
@@ -297,7 +301,7 @@ Inline styles support **bold**, *italic*, ~~strikethrough~~, `inline_code()`, an
 
 | Action | Linux / Windows | macOS |
 | :--- | :---: | ---: |
-| Open Markdown file | `Ctrl+O` | `Cmd+O` |
+| Open file | `Ctrl+O` | `Cmd+O` |
 | New note / folder | `Ctrl+N` / `Ctrl+Shift+N` | `Cmd+N` / `Cmd+Shift+N` |
 | Save / Close tab | `Ctrl+S` / `Ctrl+W` | `Cmd+S` / `Cmd+W` |
 | Back / Forward | `Alt+Left` / `Alt+Right` | `Alt+Left` / `Alt+Right` |
@@ -346,7 +350,7 @@ pub struct OutlineEntry {
 pub enum LinkTarget {
     Anchor(String),
     External(String),
-    LocalMarkdown {
+    LocalFile {
         path: PathBuf,
         anchor: Option<String>,
     },
@@ -742,7 +746,7 @@ pub struct MdViewApp {
     active_help_modal: Option<HelpModal>,
     show_sidebar: bool,
     folder: Option<FolderBrowser>,
-    unsupported_file: Option<PathBuf>,
+    preview: Option<Preview>,
     show_settings: bool,
     loading: bool,
     load_generation: u64,
@@ -892,7 +896,7 @@ impl MdViewApp {
             active_help_modal: None,
             show_sidebar: false,
             folder: None,
-            unsupported_file: None,
+            preview: None,
             show_settings: false,
             loading: false,
             load_generation: 0,
@@ -927,8 +931,7 @@ impl MdViewApp {
         self.current_path.is_none() && self.folder.is_none() && !self.loading
     }
 
-    /// Opens, parses, and builds the heading outline of a Markdown file entirely on the
-    /// background executor without blocking the UI thread.
+    /// Load a note or read-only file preview on the background executor.
     pub fn open_path(
         &mut self,
         path: PathBuf,
@@ -972,18 +975,16 @@ impl MdViewApp {
         let task = cx.spawn_in(window, async move |this, cx| {
             enum OpenOutcome {
                 Folder,
-                Unsupported,
-                Markdown(Box<workspace::Opened>),
+                File(workspace::OpenedFile),
             }
 
             let result = cx
                 .background_executor()
                 .spawn(async move {
                     if let Some(draft) = draft {
-                        return Ok(OpenOutcome::Markdown(Box::new(draft.reopen(
-                            &path_for_bg,
-                            font_size,
-                            max_width,
+                        let opened = draft.reopen(&path_for_bg, font_size, max_width);
+                        return Ok(OpenOutcome::File(workspace::OpenedFile::Note(Box::new(
+                            opened,
                         ))));
                     }
                     let metadata = std::fs::metadata(&path_for_bg)?;
@@ -996,11 +997,8 @@ impl MdViewApp {
                             "Not a regular file",
                         ));
                     }
-                    if !folder::is_markdown(&path_for_bg) {
-                        return Ok(OpenOutcome::Unsupported);
-                    }
-                    workspace::Opened::read(&path_for_bg, font_size, max_width)
-                        .map(|opened| OpenOutcome::Markdown(Box::new(opened)))
+                    workspace::OpenedFile::read(&path_for_bg, font_size, max_width)
+                        .map(OpenOutcome::File)
                 })
                 .await;
 
@@ -1018,11 +1016,8 @@ impl MdViewApp {
                         view.status_notice = None;
                         view.open_folder(path, cx);
                     }
-                    Ok(OpenOutcome::Unsupported) => {
-                        view.show_unsupported_file(path, window, cx);
-                    }
-                    Ok(OpenOutcome::Markdown(opened)) => {
-                        view.finish_navigation(path, *opened, navigation, window, cx);
+                    Ok(OpenOutcome::File(opened)) => {
+                        view.finish_file(path, opened, navigation, window, cx);
                     }
                     Err(err) => {
                         view.error_banner =
@@ -1108,30 +1103,13 @@ impl MdViewApp {
         })
     }
 
-    fn show_unsupported_file(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.remember_jump(cx);
-        self.focus_handle.focus(window, cx);
-        self.watch_task = None;
-        self.text_selection.clear();
-        self.search = search::SearchState::default();
-        self.error_banner = None;
-        self.status_notice = None;
-        self.outline = Arc::new(Vec::new());
-        self.heading_anchors.clear();
-        self.current_path = Some(path.clone());
-        self.unsupported_file = Some(path);
-        self.library_file_changed(cx);
-        self.update_window_title(window);
-        cx.notify();
-    }
-
-    fn open_unsupported_externally(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.unsupported_file.clone() else {
+    fn open_preview_externally(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_menus();
+        let Some(path) = self
+            .current_path
+            .clone()
+            .filter(|_| !self.has_text_canvas())
+        else {
             return;
         };
         let label = path
@@ -1165,8 +1143,7 @@ impl MdViewApp {
     ) {
         let block_count = loaded.doc.blocks.len();
         let estimated_h = loaded.estimated_item_height;
-        let same_doc =
-            path.is_some() && path == self.current_path && self.unsupported_file.is_none();
+        let same_doc = path.is_some() && path == self.current_path && self.has_text_canvas();
         let previous_scroll = same_doc.then(|| self.list_state.logical_scroll_top());
 
         self.highlight_cache.borrow_mut().clear();
@@ -1189,7 +1166,7 @@ impl MdViewApp {
         self.copied_code_group = None;
         self.copied_rich_block = None;
         self.error_banner = None;
-        self.unsupported_file = None;
+        self.preview = None;
         self.current_path = path;
         self.workspace.lines = loaded.lines;
         self.estimated_item_height = estimated_h;
@@ -1269,14 +1246,14 @@ impl MdViewApp {
         window.set_window_title(&title);
     }
 
-    /// Opens the native OS file picker and loads the chosen Markdown file.
+    /// Opens the native OS file picker and loads the selected file.
     pub fn prompt_open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_menus();
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open Markdown File".into()),
+            prompt: Some("Open File".into()),
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1321,7 +1298,7 @@ impl MdViewApp {
         }
     }
 
-    /// Handles clicks on Markdown links (`#anchor`, external URLs, and relative `.md` files).
+    /// Handles clicks on Markdown links (`#anchor`, external URLs and local files).
     pub fn handle_link(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let base_dir = self
             .current_path
@@ -1343,7 +1320,7 @@ impl MdViewApp {
             LinkTarget::External(url) => {
                 cx.open_url(&url);
             }
-            LinkTarget::LocalMarkdown { path, anchor } => {
+            LinkTarget::LocalFile { path, anchor } => {
                 self.open_path(path, anchor, window, cx);
             }
             LinkTarget::Ignored => {}
@@ -1778,8 +1755,8 @@ impl MdViewApp {
     /// Launches the currently open file in the configured (or Auto) external text editor.
     pub fn edit_current_file(&mut self, cx: &mut Context<Self>) {
         self.dismiss_menus();
-        let Some(path) = self.current_path.clone() else {
-            self.set_transient_notice("Open a local Markdown file to edit externally", cx);
+        let Some(path) = self.current_path.clone().filter(|_| self.has_text_canvas()) else {
+            self.set_transient_notice("Open a text file to edit externally", cx);
             cx.notify();
             return;
         };
@@ -2508,16 +2485,19 @@ impl MdViewApp {
                         .on_click(cx.listener(|this, _, window, cx| this.open_shelf(window, cx))),
                     )
                 })
-                .when(has_file && (wide || reader.is_some()), |el| {
-                    el.child(
-                        action(
-                            "titlebar-edit-btn",
-                            Icon::ExternalLink,
-                            "Edit on-disk file in external editor",
+                .when(
+                    has_file && self.has_text_canvas() && (wide || reader.is_some()),
+                    |el| {
+                        el.child(
+                            action(
+                                "titlebar-edit-btn",
+                                Icon::ExternalLink,
+                                "Edit on-disk file in external editor",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.edit_current_file(cx))),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.edit_current_file(cx))),
-                    )
-                }),
+                    },
+                ),
         );
 
         if show_window_controls {
@@ -2569,6 +2549,30 @@ impl MdViewApp {
             .child(drag_region)
             .child(right_controls)
             .into_any_element()
+    }
+
+    fn external_file_item(&self, id: &'static str, cx: &Context<Self>) -> AnyElement {
+        // Never turn the text-editor shortcut into a system file launch.
+        let text = self.has_text_canvas();
+        menu_item(
+            id,
+            if text {
+                "Edit in External Editor"
+            } else {
+                "Open with Default App"
+            },
+            text.then(|| self.config.keybindings.display(KeyAction::EditFile)),
+            false,
+            self.current_path.is_some(),
+            self.theme,
+            cx.listener(move |this, _, _, cx| {
+                if text {
+                    this.edit_current_file(cx);
+                } else {
+                    this.open_preview_externally(cx);
+                }
+            }),
+        )
     }
 
     fn render_menu_dropdown(
@@ -2683,7 +2687,11 @@ impl MdViewApp {
                     ))
                     .child(menu_item(
                         "file-close-note",
-                        "Close Note",
+                        if self.preview.is_some() {
+                            "Close File"
+                        } else {
+                            "Close Note"
+                        },
                         Some(kb.display(KeyAction::CloseNote)),
                         false,
                         !self.home_visible(),
@@ -2699,23 +2707,13 @@ impl MdViewApp {
                         self.theme,
                         cx.listener(|this, _, window, cx| this.show_recovery(window, cx)),
                     ))
-                    .child(menu_item(
-                        "menu-file-edit",
-                        "Edit in External Editor",
-                        Some(kb.display(KeyAction::EditFile)),
-                        false,
-                        has_file,
-                        self.theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.edit_current_file(cx);
-                        }),
-                    ))
+                    .child(self.external_file_item("menu-file-edit", cx))
                     .child(menu_item(
                         "menu-file-reload",
                         "Reload",
                         Some(kb.display(KeyAction::ReloadFile)),
                         false,
-                        has_file && self.unsupported_file.is_none(),
+                        has_file,
                         self.theme,
                         cx.listener(|this, _, window, cx| {
                             this.reload_current_file(window, cx);
@@ -2736,14 +2734,14 @@ impl MdViewApp {
                     ));
             }
             TopMenu::View => {
-                let is_md = self.unsupported_file.is_none() && !self.home_visible();
+                let has_text = self.has_text_canvas() && !self.home_visible();
                 panel = panel
                     .child(menu_item(
                         "menu-view-find",
                         "Find in Document…",
                         Some(kb.display(KeyAction::Find)),
                         false,
-                        is_md,
+                        has_text,
                         self.theme,
                         cx.listener(|this, _, window, cx| this.find_in_note(window, cx)),
                     ))
@@ -2790,7 +2788,7 @@ impl MdViewApp {
                         "Backlinks",
                         None,
                         false,
-                        is_md
+                        self.preview.is_none()
                             && self.current_path.as_deref().is_some_and(|p| {
                                 self.library_root().is_some_and(|r| p.starts_with(r))
                             }),
@@ -2814,7 +2812,7 @@ impl MdViewApp {
                         "Wrap Code Lines",
                         Some(kb.display(KeyAction::ToggleCodeWrap)),
                         self.config.code_wrap,
-                        true,
+                        self.has_text_canvas(),
                         self.theme,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_code_wrap(cx);
@@ -2826,7 +2824,7 @@ impl MdViewApp {
                         "Zoom In",
                         Some(kb.display(KeyAction::ZoomIn)),
                         false,
-                        true,
+                        self.has_text_canvas(),
                         self.theme,
                         cx.listener(|this, _, _, cx| {
                             this.zoom_in(cx);
@@ -2837,7 +2835,7 @@ impl MdViewApp {
                         "Zoom Out",
                         Some(kb.display(KeyAction::ZoomOut)),
                         false,
-                        true,
+                        self.has_text_canvas(),
                         self.theme,
                         cx.listener(|this, _, _, cx| {
                             this.zoom_out(cx);
@@ -2848,7 +2846,7 @@ impl MdViewApp {
                         "Reset Zoom",
                         Some(kb.display(KeyAction::ResetZoom)),
                         false,
-                        true,
+                        self.has_text_canvas(),
                         self.theme,
                         cx.listener(|this, _, _, cx| {
                             this.reset_zoom(cx);
@@ -2859,7 +2857,7 @@ impl MdViewApp {
                         "Scroll to Top",
                         Some(kb.display(KeyAction::ScrollToTop)),
                         false,
-                        is_md,
+                        has_text,
                         self.theme,
                         cx.listener(|this, _, _, cx| {
                             this.scroll_to_top(cx);
@@ -3087,17 +3085,7 @@ impl MdViewApp {
                     this.prompt_open_file(window, cx);
                 }),
             ))
-            .child(menu_item(
-                "ctx-edit-file",
-                "Edit in External Editor",
-                Some(kb.display(KeyAction::EditFile)),
-                false,
-                has_file,
-                self.theme,
-                cx.listener(|this, _, _, cx| {
-                    this.edit_current_file(cx);
-                }),
-            ))
+            .child(self.external_file_item("ctx-edit-file", cx))
             .child(menu_item(
                 "ctx-reload",
                 "Reload",
@@ -3126,7 +3114,7 @@ impl MdViewApp {
                 "Wrap Code Lines",
                 Some(kb.display(KeyAction::ToggleCodeWrap)),
                 self.config.code_wrap,
-                true,
+                self.has_text_canvas(),
                 self.theme,
                 cx.listener(|this, _, _, cx| {
                     this.toggle_code_wrap(cx);
@@ -3149,7 +3137,7 @@ impl MdViewApp {
                 "Scroll to Top",
                 Some(kb.display(KeyAction::ScrollToTop)),
                 false,
-                true,
+                self.has_text_canvas(),
                 self.theme,
                 cx.listener(|this, _, _, cx| {
                     this.scroll_to_top(cx);
@@ -3374,13 +3362,21 @@ impl MdViewApp {
         let width = f32::from(window.viewport_size().width);
         let (stats_text, progress_text) = if home {
             (String::new(), None)
-        } else if let Some(path) = &self.unsupported_file {
-            let ext_hint = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!("Unsupported file (.{e})"))
-                .unwrap_or_else(|| "Unsupported file".to_string());
-            (ext_hint, None)
+        } else if let Some(preview) = &self.preview {
+            match preview {
+                Preview::Text(language) => (
+                    format!(
+                        "Read-only · {language} · {} lines",
+                        self.document.stats.line_count
+                    ),
+                    self.scroll_progress_percent().map(|pct| format!("{pct}%")),
+                ),
+                Preview::Image(image) => (
+                    format!("Read-only · {} × {} px", image.width, image.height),
+                    None,
+                ),
+                Preview::Unsupported(_) => ("Preview unavailable".into(), None),
+            }
         } else {
             let stats = &self.document.stats;
             let size_label = format_byte_size(stats.byte_len);
@@ -3501,7 +3497,7 @@ impl MdViewApp {
                         })
                     })
                     .when(
-                        !home && !editing && self.unsupported_file.is_none() && width >= 600.,
+                        !home && !editing && self.has_text_canvas() && width >= 600.,
                         |el| {
                             el.child(
                                 wrap_btn.tooltip(folder::controls::tip(
@@ -3517,7 +3513,7 @@ impl MdViewApp {
                             )
                         },
                     )
-                    .when(!home, |el| {
+                    .when(!home && self.has_text_canvas(), |el| {
                         el.child(font_btn.tooltip(folder::controls::tip(self.theme, "Font size")))
                     })
                     .child(theme_btn),
@@ -3693,6 +3689,7 @@ impl MdViewApp {
         });
 
         let render_ctx = RenderContext {
+            literal: matches!(self.preview, Some(Preview::Text(_))),
             theme: self.theme,
             body_font: self.settings.effective_body_font(&self.config),
             mono_font: self.settings.effective_mono_font(&self.config),
@@ -3738,15 +3735,16 @@ impl MdViewApp {
             }),
         };
 
-        let viewport: AnyElement = if let Some(path) = self.unsupported_file.as_ref() {
-            let file_name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            let ext_badge = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!(".{}", e.to_ascii_lowercase()));
+        let viewport: AnyElement = if let Some(Preview::Image(image)) = &self.preview {
+            preview::image_view(image.image.clone())
+        } else if let Some(Preview::Unsupported(reason)) = &self.preview {
+            let file_name = self
+                .current_path
+                .as_deref()
+                .and_then(Path::file_name)
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
             div()
                 .size_full()
                 .flex()
@@ -3797,12 +3795,7 @@ impl MdViewApp {
                                     div()
                                         .text_size(px(12.5))
                                         .text_color(hsla_from_rgb(chrome.text_muted))
-                                        .child(match ext_badge {
-                                            Some(ext) => format!(
-                                                "{ext} files aren't supported — mdview only renders Markdown."
-                                            ),
-                                            None => "This file type isn't supported — mdview only renders Markdown.".to_string(),
-                                        }),
+                                        .child(*reason),
                                 ),
                         )
                         .child(
@@ -3822,7 +3815,7 @@ impl MdViewApp {
                                 .cursor_pointer()
                                 .hover(|s| s.opacity(0.9))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_unsupported_externally(cx);
+                                    this.open_preview_externally(cx);
                                 }))
                                 .child(icon_svg(
                                     Icon::ExternalLink,
@@ -3841,7 +3834,11 @@ impl MdViewApp {
                 .justify_center()
                 .text_size(px(13.5))
                 .text_color(hsla_from_rgb(md.text_muted))
-                .child("Empty Markdown document")
+                .child(if self.preview.is_some() {
+                    "Empty text file"
+                } else {
+                    "Empty Markdown document"
+                })
                 .into_any_element()
         } else {
             let list_el = list(self.list_state.clone(), move |ix, _window, cx| {
@@ -3912,7 +3909,7 @@ impl MdViewApp {
                     cx.notify();
                 }
             }))
-            .when(self.search.open && self.unsupported_file.is_none(), |el| {
+            .when(self.search.open && self.has_text_canvas(), |el| {
                 el.child(self.render_search(cx))
             })
             .child(div().flex_1().min_h_0().w_full().child(viewport))
@@ -3949,12 +3946,11 @@ impl Render for MdViewApp {
         let ui_font = self.settings.effective_body_font(&self.config);
         let inner_radii = inner_corner_radii(client_corner_radii(window.window_decorations()));
 
-        let reader =
-            if self.show_sidebar || self.folder.is_some() || self.unsupported_file.is_some() {
-                None
-            } else {
-                self.workspace.reader_title(self.current_path.as_deref())
-            };
+        let reader = if self.show_sidebar || self.folder.is_some() {
+            None
+        } else {
+            self.workspace.reader_title(self.current_path.as_deref())
+        };
         let root = with_corner_radii(
             div()
                 .id("mdview-root")
@@ -4068,7 +4064,9 @@ impl Render for MdViewApp {
             this.copy_selection(cx);
         }))
         .on_action(cx.listener(|this, _: &ToggleCodeWrap, _, cx| {
-            this.toggle_code_wrap(cx);
+            if this.has_text_canvas() {
+                this.toggle_code_wrap(cx);
+            }
         }))
         .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
             this.toggle_theme(cx);
@@ -4081,13 +4079,19 @@ impl Render for MdViewApp {
             this.toggle_outline(cx);
         }))
         .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-            this.zoom_in(cx);
+            if this.has_text_canvas() {
+                this.zoom_in(cx);
+            }
         }))
         .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-            this.zoom_out(cx);
+            if this.has_text_canvas() {
+                this.zoom_out(cx);
+            }
         }))
         .on_action(cx.listener(|this, _: &ResetZoom, _, cx| {
-            this.reset_zoom(cx);
+            if this.has_text_canvas() {
+                this.reset_zoom(cx);
+            }
         }))
         .on_action(cx.listener(|this, _: &ScrollToTop, _, cx| {
             this.scroll_to_top(cx);
@@ -4666,7 +4670,7 @@ pub fn build_outline(doc: &Document) -> (Vec<OutlineEntry>, HashMap<String, usiz
     (entries, anchors)
 }
 
-/// Classifies a Markdown link URL into an internal anchor, external URL, or relative `.md` file.
+/// Classify a link without probing the filesystem or launching file handlers.
 pub fn classify_link(raw_url: &str, base_dir: Option<&Path>) -> LinkTarget {
     let url = raw_url.trim();
     if url.is_empty() {
@@ -4692,15 +4696,11 @@ pub fn classify_link(raw_url: &str, base_dir: Option<&Path>) -> LinkTarget {
     };
 
     let clean_path = path_part.split('?').next().unwrap_or(path_part);
-    let lower = clean_path.to_ascii_lowercase();
-    if [".md", ".markdown", ".mdx", ".mkd", ".mdown"]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
-    {
-        let Ok(decoded) = percent_encoding::percent_decode_str(clean_path).decode_utf8() else {
-            return LinkTarget::Ignored;
-        };
-        let candidate = Path::new(decoded.as_ref());
+    let Ok(decoded) = percent_encoding::percent_decode_str(clean_path).decode_utf8() else {
+        return LinkTarget::Ignored;
+    };
+    let candidate = Path::new(decoded.as_ref());
+    if folder::is_markdown(candidate) {
         let resolved = if candidate.is_absolute() {
             candidate.to_path_buf()
         } else if let Some(dir) = base_dir {
@@ -4708,7 +4708,7 @@ pub fn classify_link(raw_url: &str, base_dir: Option<&Path>) -> LinkTarget {
         } else {
             candidate.to_path_buf()
         };
-        return LinkTarget::LocalMarkdown {
+        return LinkTarget::LocalFile {
             path: resolved,
             anchor: anchor_part.map(|s| {
                 percent_encoding::percent_decode_str(&s)
@@ -4718,6 +4718,20 @@ pub fn classify_link(raw_url: &str, base_dir: Option<&Path>) -> LinkTarget {
         };
     }
 
+    // Non-note links are for explicit clicks on relative local attachments,
+    // never a URL, device or UNC path. Do not dispatch to the OS handler.
+    if let Some(dir) = base_dir {
+        if !decoded.contains([':', '\\', '\0'])
+            && !decoded.starts_with('/')
+            && !decoded.ends_with('/')
+            && candidate.file_name().is_some()
+        {
+            return LinkTarget::LocalFile {
+                path: dir.join(candidate),
+                anchor: None,
+            };
+        }
+    }
     LinkTarget::Ignored
 }
 
@@ -4778,15 +4792,29 @@ mod tests {
         );
         assert_eq!(
             classify_link("../README.md#install", Some(base)),
-            LinkTarget::LocalMarkdown {
+            LinkTarget::LocalFile {
                 path: PathBuf::from("/workspace/docs/../README.md"),
                 anchor: Some("install".into()),
             }
         );
-        assert_eq!(
-            classify_link("diagram.png", Some(base)),
-            LinkTarget::Ignored
-        );
+        for name in ["diagram.png", "source.c", "readme.txt"] {
+            assert_eq!(
+                classify_link(&format!("my%20files/{name}"), Some(base)),
+                LinkTarget::LocalFile {
+                    path: base.join("my files").join(name),
+                    anchor: None
+                }
+            );
+        }
+        for blocked in [
+            "//host/a.png",
+            "file:///a.txt",
+            "%5C%5Chost/a.c",
+            "data:text/plain,x",
+            "/etc/passwd",
+        ] {
+            assert_eq!(classify_link(blocked, Some(base)), LinkTarget::Ignored);
+        }
     }
 
     #[test]

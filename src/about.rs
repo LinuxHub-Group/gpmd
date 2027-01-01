@@ -23,7 +23,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Product description shown beneath the app name and version.
 const APP_DESCRIPTION: &str =
-    "A native local Markdown knowledge base with light editing and optional session restore.";
+    "A native local Markdown knowledge base with light editing and read-only text, code and image previews.";
 
 /// GPUI version displayed in the About metadata card.
 pub const GPUI_VERSION: &str = "0.3.0";
@@ -170,7 +170,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::Find),
                 action(KeyAction::SearchLibrary),
                 ShortcutRow {
-                    label: "Find in Files searches saved Markdown text. The folder magnifier searches names.",
+                    label: "Find works in text and code previews. Find in Files searches saved Markdown only.",
                     keys: Vec::new(),
                 },
                 ShortcutRow {

@@ -75,27 +75,69 @@ pub struct Snapshot {
 /// Preview remains available for read-only files, hard links and non-editable
 /// encodings. No metadata directory is created. Regular disk I/O can block.
 pub fn read(path: &Path) -> Result<Snapshot> {
+    read_guarded(path, ReadMode::Note, |path, bytes, file, editable| {
+        Snapshot::decode(path, bytes, |_| {
+            editable?;
+            fsutil::identity(file, true)
+        })
+    })
+}
+
+/// Read a regular, single-link file on a worker without probing write access.
+/// Returns the original bytes or `FileTooLarge` above `min(limit, 32 MiB)`.
+pub fn read_preview_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    read_guarded(path, ReadMode::Preview(limit), |_, bytes, _, _| bytes)
+}
+
+enum ReadMode {
+    Note,
+    Preview(usize),
+}
+
+fn read_guarded<T>(
+    path: &Path,
+    mode: ReadMode,
+    finish: impl FnOnce(&Path, Vec<u8>, &File, Result<()>) -> T,
+) -> Result<T> {
     let path = absolute(path)?;
     let dir = Dir::open(dir_of(&path)?)?;
     let entry = dir.child(&path)?;
-    let editable = markdown(&path).and_then(|()| dir.writable());
+    let editable = match mode {
+        ReadMode::Note => markdown(&path).and_then(|()| dir.writable()),
+        // An error tells open_preview to skip the write open entirely.
+        ReadMode::Preview(_) => Err(io::ErrorKind::PermissionDenied.into()),
+    };
     let (mut file, editable) = fsutil::open_preview(&entry, editable)?;
     let before = file.metadata()?;
-    let limit = MAX_NOTE as u64;
-    const TOO_LARGE: &str = "Note exceeds the 32 MiB reading limit";
-    require(before.len() <= limit, TOO_LARGE)?;
+    let limit = match mode {
+        ReadMode::Note => MAX_NOTE,
+        ReadMode::Preview(limit) => {
+            fsutil::identity(&file, false)?;
+            limit.min(MAX_NOTE)
+        }
+    } as u64;
+    let too_large = || match mode {
+        ReadMode::Note => io::Error::other("Note exceeds the 32 MiB reading limit"),
+        ReadMode::Preview(_) => io::ErrorKind::FileTooLarge.into(),
+    };
+    if before.len() > limit {
+        return Err(too_large());
+    }
     let mut bytes = Vec::with_capacity(before.len() as usize);
     Read::by_ref(&mut file)
         .take(limit)
         .read_to_end(&mut bytes)?;
-    require(file.read(&mut [0])? == 0, TOO_LARGE)?;
+    if file.read(&mut [0])? != 0 {
+        return Err(too_large());
+    }
     require(bytes.len() as u64 == before.len(), CONFLICT)?;
-    fsutil::check_read(&entry, &before, &file.metadata()?)?;
+    let after = file.metadata()?;
+    if matches!(mode, ReadMode::Preview(_)) && after.len() > limit {
+        return Err(too_large());
+    }
+    fsutil::check_read(&entry, &before, &after)?;
     dir.check()?;
-    Ok(Snapshot::decode(&path, bytes, |_| {
-        editable?;
-        fsutil::identity(&file, true)
-    }))
+    Ok(finish(&path, bytes, &file, editable))
 }
 
 impl Snapshot {

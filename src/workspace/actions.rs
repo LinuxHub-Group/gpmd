@@ -325,11 +325,10 @@ impl MdViewApp {
     }
 
     pub(in crate::app) fn request_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab() else { return };
-        if tab.dirty {
+        if self.unsaved() {
             self.present(Dialog::Reload, window, cx);
-        } else {
-            self.navigate(tab.path.clone(), Navigation::Reload, window, cx);
+        } else if let Some(path) = self.current_path.clone() {
+            self.navigate(path, Navigation::Reload, window, cx);
         }
     }
 
@@ -376,10 +375,10 @@ impl MdViewApp {
         if self.loading || !self.can_navigate(cx) || self.home_visible() {
             return;
         }
-        if let Some(tab) = self.tab() {
-            self.request_close(tab.path.clone(), window, cx);
+        if let Some(path) = self.current_path.clone() {
+            self.request_close(path, window, cx);
         } else {
-            // Guide and unsupported-file previews are not editable tabs.
+            // The Welcome Guide is not a tab.
             self.show_home(window, cx);
             if let Some(next) = self.workspace.tabs.last() {
                 self.navigate(next.path.clone(), Navigation::AfterClose, window, cx);

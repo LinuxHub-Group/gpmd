@@ -127,7 +127,7 @@ impl KeyAction {
         match self {
             Self::NewNote => "New note",
             Self::NewFolder => "New folder",
-            Self::OpenFile => "Open Markdown file",
+            Self::OpenFile => "Open file",
             Self::SaveNote => "Save note",
             Self::CloseNote => "Close note",
             Self::EditFile => "Edit in external editor",
@@ -802,7 +802,7 @@ mod tests {
         let err = kb
             .set(KeyAction::EditFile, "ctrl-o", false)
             .expect_err("duplicate shortcut should error");
-        assert!(err.contains("Open Markdown file"));
+        assert!(err.contains("Open file"));
         assert!(!kb.is_overridden(KeyAction::EditFile));
 
         // Valid custom shortcut stores override.
