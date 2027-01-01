@@ -198,7 +198,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 },
                 action(KeyAction::SearchLibrary),
                 ShortcutRow {
-                    label: "Find in Files searches saved notes on demand, without an index.",
+                    label: "Find in Files scans saved notes. Turn off Aa to ignore case.",
                     keys: Vec::new(),
                 },
                 ShortcutRow {

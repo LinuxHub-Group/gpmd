@@ -40,7 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Accept typing in the focused source editor while a manual save is in progress. Save only the requested snapshot; keep newer edits dirty and restart draft backup against the resulting file version.
 - Reuse syntax highlighting for unchanged code chunks on preview refresh. Results larger than the entire 2 MiB cache budget no longer evict other entries or exceed the cache limit.
 - Restore the visible reading position rather than an off-screen caret on Back, Forward, tab changes and session restore. Keep the source selection when returning to an unchanged tab.
-- Reduce unnecessary per-line searches and ASCII lowercase work in Find in Files without adding an index or changing literal matching.
+- Skip unlikely files in batches for exact and case-insensitive ASCII queries in Find in Files. Preserve Unicode lowercase matching, original snippets and on-demand scanning without an index.
 - List open files and their folders beside the tab strip. Switch with the mouse or arrow keys, or save and close background tabs directly. The unsaved-close prompt now shows the full path.
 - Show or hide line numbers in Source and Split under Settings → General → Rendering. The default stays on; hiding them gives the space back to your text.
 - Reuse clean Markdown parses across up to 20 tabs within a 48 MiB estimated budget. Keep a version stamp instead of retaining the source snapshot in the cache. Ignore late diagram results from earlier visits to a cached document. Recheck file content, identity and access on every open; never substitute a cached parse for an unsaved draft or explicit reload.

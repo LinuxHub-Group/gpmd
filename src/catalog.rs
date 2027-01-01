@@ -253,7 +253,14 @@ fn text_hits(
     cancel: &AtomicBool,
     results: &mut Results,
 ) -> io::Result<()> {
-    if folded.is_none() && !may_contain_literal(text, query, cancel)? {
+    let possible = match folded {
+        None => may_contain_match(text, cancel, |batch| batch.contains(query))?,
+        Some(pattern) => match &mut pattern.ascii_probe {
+            Some(probe) => may_contain_match(text, cancel, |batch| probe.possible(batch))?,
+            None => true,
+        },
+    };
+    if !possible {
         return Ok(());
     }
     for (index, line) in text.lines().enumerate() {
@@ -275,11 +282,15 @@ fn text_hits(
 // Reject misses in batches instead of starting a search on every line. Cut
 // only at LF so a literal within a line can never straddle two batches.
 // On a long line defer to the normal matcher, as for any possible hit.
-fn may_contain_literal(mut text: &str, query: &str, cancel: &AtomicBool) -> io::Result<bool> {
+fn may_contain_match(
+    mut text: &str,
+    cancel: &AtomicBool,
+    mut possible: impl FnMut(&str) -> bool,
+) -> io::Result<bool> {
     loop {
         check(cancel)?;
         let end = text.floor_char_boundary(LITERAL_BATCH_BYTES);
-        if text[..end].contains(query) {
+        if possible(&text[..end]) {
             return Ok(true);
         }
         if end == text.len() {
@@ -296,9 +307,29 @@ fn may_contain_literal(mut text: &str, query: &str, cancel: &AtomicBool) -> io::
 // line. The ring maps matches back to original UTF-8 boundaries: mappings
 // can shrink (K -> k) or expand (İ -> i + combining dot).
 struct FoldedPattern {
+    ascii_probe: Option<AsciiProbe>,
     needle: Vec<char>,
     prefix: Vec<u32>,
     starts: Vec<u32>,
+}
+
+// Only these non-ASCII characters can produce an ASCII scalar under
+// char::to_lowercase. Fall back to the original matcher for the entire note
+// if either occurs. A test checks the full Unicode table on toolchain updates.
+const ASCII_ALIASES: [char; 2] = ['İ', 'K'];
+
+struct AsciiProbe {
+    lower: String,
+    scratch: String,
+}
+
+impl AsciiProbe {
+    fn possible(&mut self, batch: &str) -> bool {
+        self.scratch.clear();
+        self.scratch.push_str(batch);
+        self.scratch.make_ascii_lowercase();
+        self.scratch.contains(&self.lower) || ASCII_ALIASES.iter().any(|&ch| batch.contains(ch))
+    }
 }
 
 impl FoldedPattern {
@@ -327,6 +358,10 @@ impl FoldedPattern {
             prefix.push(matched as u32);
         }
         Ok(Self {
+            ascii_probe: query.is_ascii().then(|| AsciiProbe {
+                lower: query.to_ascii_lowercase(),
+                scratch: String::with_capacity(LITERAL_BATCH_BYTES),
+            }),
             starts: vec![0; needle.len()],
             needle,
             prefix,
@@ -855,10 +890,17 @@ mod tests {
         )
         .repeat(128);
         let mut bytes = 0;
-        for i in 0..512 {
+        let count = if std::env::var_os("GPMD_LARGE_CATALOG").is_some() {
+            4096
+        } else {
+            512
+        };
+        // Hold the number of hits constant so even the larger run scans all notes.
+        let stride = count / 32;
+        for i in 0..count {
             let mut text = format!("# 记录 {i}\n\n{body}");
-            let name = if i % 16 == 0 { "Scope" } else { "Log" };
-            match i % 16 {
+            let name = if i % stride == 0 { "Scope" } else { "Log" };
+            match i % stride {
                 0 => text.push_str("过流保护：TIM1_CCR4 = 32;\n"),
                 1 => text.push_str("tim1_ccr4 = 64;\n"),
                 2 => text.push_str("标签：#Motor\n"),
@@ -872,7 +914,7 @@ mod tests {
             bytes += text.len();
             v.put(&format!("测量{:02}/{name}-{i:04}.md", i / 32), text);
         }
-        println!("512 notes ({bytes} bytes) + manual.md");
+        println!("{count} notes ({bytes} bytes) + manual.md");
 
         use TextCase::{Insensitive, Sensitive};
         // Isolate the matching cost from filesystem and decoding variance.
@@ -887,7 +929,7 @@ mod tests {
             let mut result = Results::default();
             measure(&format!("in-memory miss {query} {case:?}"), || {
                 let start = Instant::now();
-                for _ in 0..512 {
+                for _ in 0..count {
                     text_hits(
                         std::hint::black_box(&body),
                         query,
@@ -1032,6 +1074,37 @@ mod tests {
             hits[0].line + 1
         );
         assert!(v.find(Mode::Text, "过流\r\na").hits.is_empty());
+    }
+
+    #[test]
+    fn every_non_ascii_lowercase_alias_bypasses_the_ascii_probe() {
+        let aliases: Vec<char> = ('\u{80}'..=char::MAX)
+            .filter(|ch| ch.to_lowercase().any(|part| part.is_ascii()))
+            .collect();
+        assert_eq!(aliases, ASCII_ALIASES);
+    }
+
+    #[test]
+    fn ascii_probe_preserves_original_lines_and_unicode_expansions() {
+        let v = Vault::new();
+        let prefix = "x\n".repeat(LITERAL_BATCH_BYTES / 2 - 2);
+        v.put(
+            "note.md",
+            format!("{prefix}标志：KKelvin\r\n标志：İ\r\nTiM1_Ccr4"),
+        );
+        assert_eq!(v.insensitive("kkElvIn").hits[0].snippet, "标志：KKelvin");
+        let matches = v.insensitive("I");
+        assert_eq!(matches.hits.len(), 3);
+        assert_eq!(matches.hits[1].line, LITERAL_BATCH_BYTES / 2);
+        assert_eq!(
+            v.insensitive("TIM1_CCR4").hits[0].line,
+            LITERAL_BATCH_BYTES / 2 + 1
+        );
+        let mut matcher = FoldedPattern::new("tim1_ccr4", &AtomicBool::new(false)).unwrap();
+        let probe = matcher.ascii_probe.as_mut().unwrap();
+        assert!(probe.possible("TiM1_Ccr4"));
+        assert!(!probe.possible("无匹配 TiM1_Ccr1"));
+        assert!(matcher.ascii_probe.unwrap().scratch.capacity() <= LITERAL_BATCH_BYTES);
     }
 
     #[test]
@@ -1299,7 +1372,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
         assert_eq!(
-            may_contain_literal("miss", "needle", &cancel)
+            may_contain_match("miss", &cancel, |batch| batch.contains("needle"))
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::Interrupted
