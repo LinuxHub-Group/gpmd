@@ -787,6 +787,7 @@ pub struct SettingsCallbacks {
     pub on_select_body_font: SettingsCallback<String>,
     pub on_select_mono_font: SettingsCallback<String>,
     pub on_toggle_code_wrap: SettingsCallback<bool>,
+    pub on_toggle_source_line_numbers: SettingsCallback<bool>,
     pub on_toggle_render_math: SettingsCallback<bool>,
     pub on_toggle_render_mermaid: SettingsCallback<bool>,
     pub on_toggle_restore_session: SettingsCallback<bool>,
@@ -2440,6 +2441,8 @@ fn render_general_tab(
 ) -> AnyElement {
     let on_scroll = Rc::clone(&callbacks.on_toggle_code_wrap);
     let on_wrap = Rc::clone(&callbacks.on_toggle_code_wrap);
+    let on_numbers_on = Rc::clone(&callbacks.on_toggle_source_line_numbers);
+    let on_numbers_off = Rc::clone(&callbacks.on_toggle_source_line_numbers);
     let on_math_on = Rc::clone(&callbacks.on_toggle_render_math);
     let on_math_off = Rc::clone(&callbacks.on_toggle_render_math);
     let on_mermaid_on = Rc::clone(&callbacks.on_toggle_render_mermaid);
@@ -2536,6 +2539,32 @@ fn render_general_tab(
                 .w_full()
                 .flex()
                 .flex_col()
+                .child(
+                    div().w_full().px(px(12.)).py(px(10.)).child(setting_row(
+                        setting_label(
+                            "Source Line Numbers",
+                            "Show line numbers in Source and Split views.",
+                            theme,
+                        ),
+                        segmented_group(theme)
+                            .flex_shrink_0()
+                            .child(segment_btn(
+                                "settings-source-line-numbers-on",
+                                "On",
+                                config.source_line_numbers,
+                                theme,
+                                move |window, cx| on_numbers_on(true, window, cx),
+                            ))
+                            .child(segment_btn(
+                                "settings-source-line-numbers-off",
+                                "Off",
+                                !config.source_line_numbers,
+                                theme,
+                                move |window, cx| on_numbers_off(false, window, cx),
+                            )),
+                    )),
+                )
+                .child(hairline_divider(theme))
                 .child(
                     div().w_full().px(px(12.)).py(px(10.)).child(setting_row(
                         setting_label(

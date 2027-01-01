@@ -192,6 +192,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             rows: vec![
                 action(KeyAction::ToggleSettings),
                 ShortcutRow {
+                    label: "Settings → General → Rendering: show or hide source line numbers.",
+                    keys: vec![],
+                },
+                ShortcutRow {
                     label: "Settings → Shortcuts: scroll or drag the scrollbar, then click a key combination to change it.",
                     keys: Vec::new(),
                 },

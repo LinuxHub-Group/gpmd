@@ -30,7 +30,8 @@ impl MdViewApp {
                     || self.show_settings
                     || self.active_help_modal.is_some();
                 editor.update(cx, |input, _| {
-                    input.set_style(self.theme, font, self.config.font_size, tab.wrap, locked)
+                    input.set_style(self.theme, font, self.config.font_size, tab.wrap, locked);
+                    input.set_line_numbers(self.config.source_line_numbers);
                 });
             }
         }

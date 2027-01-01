@@ -39,6 +39,7 @@ struct Style {
     font: SharedString,
     size: f32,
     multiline: bool,
+    line_numbers: bool,
     wrap: bool,
     read_only: bool,
 }
@@ -87,6 +88,7 @@ impl NoteInput {
                 font: ".SystemUIFont".into(),
                 size: 14.,
                 multiline,
+                line_numbers: multiline,
                 wrap: multiline,
                 read_only: false,
             },
@@ -138,8 +140,11 @@ impl NoteInput {
             size,
             wrap,
             read_only,
-            multiline: self.style.multiline,
+            ..self.style
         };
+    }
+    pub fn set_line_numbers(&mut self, enabled: bool) {
+        self.style.line_numbers = self.style.multiline && enabled;
     }
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.doc.select(Selection {

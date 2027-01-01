@@ -256,6 +256,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 - **Virtualized rendering** via GPUI `ListState` with visible Zed-style scrollbars so multi-megabyte documents scroll smoothly.
 - **External editor handoff**: open the active file in your preferred editor via **File → Edit in External Editor** or `Ctrl+E` / `Cmd+E`.
 - **Real text selection & copy**: drag across paragraphs, code and table cells, or Shift-click to extend. Hold near the top or bottom to scroll. Double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
+- **Source line numbers**: show or hide them in Settings → General → Rendering for both Split and Source.
 - **On-demand syntax highlighting** with horizontal scrolling and per-block or global soft-wrap (`Alt+Z`).
 - **Custom typography, reading width & shortcuts**: configure fonts, theme, external editor, and custom keybindings in **Options → Settings** (`Ctrl+,` / `Cmd+,`).
 - **0% idle CPU/GPU**: strictly event-driven rendering with background async file loading.
@@ -2104,6 +2105,7 @@ impl MdViewApp {
         let e_body_font = entity.clone();
         let e_mono_font = entity.clone();
         let e_code_wrap = entity.clone();
+        let e_source_line_numbers = entity.clone();
         let e_render_math = entity.clone();
         let e_render_mermaid = entity.clone();
         let e_restore_session = entity.clone();
@@ -2174,6 +2176,15 @@ impl MdViewApp {
             }),
             on_toggle_code_wrap: Rc::new(move |wrap, _window, cx| {
                 let _ = e_code_wrap.update(cx, |view, cx| view.set_code_wrap(wrap, cx));
+            }),
+            on_toggle_source_line_numbers: Rc::new(move |enabled, _window, cx| {
+                let _ = e_source_line_numbers.update(cx, |view, cx| {
+                    if view.config.source_line_numbers != enabled {
+                        view.config.source_line_numbers = enabled;
+                        view.persist_config();
+                        cx.notify();
+                    }
+                });
             }),
             on_toggle_render_math: Rc::new(move |enabled, _window, cx| {
                 let _ = e_render_math.update(cx, |view, cx| view.set_render_math(enabled, cx));

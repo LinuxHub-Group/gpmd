@@ -109,6 +109,8 @@ pub struct AppConfig {
     pub font_size: f32,
     /// Whether fenced code blocks soft-wrap (`true`) or scroll horizontally (`false`, default).
     pub code_wrap: bool,
+    /// Show the line-number gutter in the Source and Split editors.
+    pub source_line_numbers: bool,
     /// Maximum document reading column width in logical pixels (clamped to `640.0..=1280.0`).
     pub content_max_width: f32,
     /// External editor command template; empty string means Auto / System Text Editor.
@@ -136,6 +138,7 @@ impl Default for AppConfig {
             mono_font: String::new(),
             font_size: DEFAULT_FONT_SIZE,
             code_wrap: false,
+            source_line_numbers: true,
             content_max_width: DEFAULT_CONTENT_WIDTH,
             editor_command: String::new(),
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
@@ -305,6 +308,7 @@ impl AppConfig {
         out.push_str("\"\n");
         push_float_key(&mut out, "font_size", size);
         push_bool_key(&mut out, "code_wrap", self.code_wrap);
+        push_bool_key(&mut out, "source_line_numbers", self.source_line_numbers);
         push_float_key(&mut out, "content_max_width", content_width);
         out.push_str("editor_command = \"");
         push_escaped(&mut out, &self.editor_command);
@@ -396,6 +400,11 @@ impl AppConfig {
                     "code_wrap" => {
                         if let Some(parsed) = parse_toml_bool(val) {
                             cfg.code_wrap = parsed;
+                        }
+                    }
+                    "source_line_numbers" => {
+                        if let Some(parsed) = parse_toml_bool(val) {
+                            cfg.source_line_numbers = parsed;
                         }
                     }
                     "content_max_width" => {
@@ -590,6 +599,7 @@ mod tests {
             mono_font: "JetBrains Mono\\NF".to_string(),
             font_size: 17.5,
             code_wrap: true,
+            source_line_numbers: false,
             content_max_width: 1024.0,
             editor_command: r#"code --reuse-window "{file}""#.to_string(),
             sidebar_width: 280.0,
@@ -600,10 +610,25 @@ mod tests {
             keybindings,
         };
         let serialized = cfg.to_toml();
+        assert!(serialized.contains("source_line_numbers = false\n"));
         assert!(serialized.contains("restore_session = false\n"));
         assert!(serialized.contains("[keybindings]"));
         let parsed = AppConfig::from_toml(&serialized);
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn source_line_numbers_default_to_visible_for_missing_or_invalid_keys() {
+        for input in [
+            "",
+            "source_line_numbers = invalid",
+            "source_line_numbers = 0",
+        ] {
+            let cfg = AppConfig::from_toml(&format!("{input}\ncode_wrap = true"));
+            assert!(cfg.source_line_numbers);
+            assert!(cfg.code_wrap);
+            assert!(cfg.to_toml().contains("source_line_numbers = true\n"));
+        }
     }
 
     #[test]
@@ -815,6 +840,7 @@ mod tests {
             mono_font: "Fira Code".to_string(),
             font_size: 16.0,
             code_wrap: true,
+            source_line_numbers: false,
             content_max_width: 960.0,
             editor_command: "subl".to_string(),
             sidebar_width: 310.0,
