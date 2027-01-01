@@ -53,6 +53,7 @@ pub struct NoteInput {
     focus: FocusHandle,
     blur: Option<gpui::Subscription>,
     doc: Buffer,
+    content_revision: u64,
     style: Style,
     view: Viewport,
     drag: Option<Drag>,
@@ -80,6 +81,7 @@ impl NoteInput {
             focus: cx.focus_handle().tab_stop(true),
             blur: None,
             doc: Buffer::new(if multiline { text } else { clean(&text, false) }),
+            content_revision: 0,
             style: Style {
                 theme: Theme::light(),
                 font: ".SystemUIFont".into(),
@@ -97,7 +99,12 @@ impl NoteInput {
     pub fn text(&self) -> &str {
         &self.doc.text
     }
+    /// Changes only with the editor text, never with draft bookkeeping or Save.
+    pub fn content_revision(&self) -> u64 {
+        self.content_revision
+    }
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.content_revision = self.content_revision.wrapping_add(1);
         self.doc = Buffer::new(if self.style.multiline {
             text
         } else {
@@ -178,6 +185,7 @@ impl NoteInput {
         self.view.invalidate();
         self.native_change = Some(NativeChange::Content);
         if changed {
+            self.content_revision = self.content_revision.wrapping_add(1);
             cx.emit(InputEvent::Changed);
         }
         cx.notify();

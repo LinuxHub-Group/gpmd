@@ -238,8 +238,9 @@ impl MdViewApp {
         let Some(input) = tab.input.clone() else {
             return;
         };
-        let gate = tab.gate.clone();
-        let revision = gate.revision.load(Ordering::Acquire);
+        // A successful save retires the draft gate even when no text changed.
+        // It must not invalidate an in-flight parse of those exact same bytes.
+        let revision = input.read(cx).content_revision();
         let path = tab.path.clone();
         let font = self.config.font_size;
         let width = self.config.content_max_width;
@@ -247,10 +248,11 @@ impl MdViewApp {
             if !delay.is_zero() {
                 cx.background_executor().timer(delay).await;
             }
-            if gate.revision.load(Ordering::Acquire) != revision {
+            let Some(text) = input.read_with(cx, |input, _| {
+                (input.content_revision() == revision).then(|| input.text().to_owned())
+            }) else {
                 return;
-            }
-            let text = input.read_with(cx, |input, _| input.text().to_owned());
+            };
             let parsed = cx
                 .background_executor()
                 .spawn(async move { LoadedDocument::parse(&text, font, width) })
@@ -260,8 +262,7 @@ impl MdViewApp {
                     || !view.tab().is_some_and(|tab| {
                         tab.path == path
                             && tab.input.as_ref() == Some(&input)
-                            && Arc::ptr_eq(&tab.gate, &gate)
-                            && gate.revision.load(Ordering::Acquire) == revision
+                            && input.read(cx).content_revision() == revision
                     })
                 {
                     return;
