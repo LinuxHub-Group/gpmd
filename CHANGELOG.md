@@ -56,6 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A recursive watcher refreshes library search even for notes inside collapsed folders. A manual refresh remains available for filesystems without reliable notifications.
 
 ### Fixed
+- Bound generated TSV tables to 1 MiB including Markdown escapes and separators; automatic paste falls back to plain text when available.
 - Restore keyboard shortcuts and editor focus after dismissing an open error or an earlier-draft reminder.
 - Keep the previous session if a command-line file fails to open and the empty window is closed without opening a replacement.
 - Check the conflict copy's parent, destination and staged contents before publishing attachments. Allow exact rescue of a missing read-only note without overwriting a file.

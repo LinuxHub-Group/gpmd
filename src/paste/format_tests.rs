@@ -293,6 +293,59 @@ fn excel_sections_empty_cells_and_bare_rows() {
 }
 
 #[test]
+fn spreadsheet_values_round_trip_through_the_native_preview() {
+    use mdview::markdown::{parse, plain_text, Block};
+    for value in [
+        r"C:\data\新建",
+        r"A \| B",
+        r"A | B",
+        "🙂",
+        "`x | y`",
+        "$x$",
+        "[adc](local.png)",
+        "TIM1_CCR4",
+        "&lt;",
+        "-42.75",
+        "",
+    ] {
+        let html = format!(
+            "<table><tr><th>ADC</th><th>说明</th></tr><tr><td>{}</td><td>next</td></tr></table>",
+            value.replace('&', "&amp;")
+        );
+        for md in [
+            markdown(&html).unwrap(),
+            table(&format!("ADC\t说明\r\n{value}\tnext\r\n")).unwrap(),
+        ] {
+            let doc = parse(&md);
+            let [Block::Table(data)] = doc.blocks.as_slice() else {
+                panic!("not a table: {md}");
+            };
+            assert_eq!(data.headers.len(), 2);
+            assert_eq!(data.rows.len(), 1);
+            assert_eq!(plain_text(&data.rows[0][0]), value, "{md}");
+            assert_eq!(plain_text(&data.rows[0][1]), "next", "{md}");
+        }
+    }
+}
+
+#[test]
+fn oversized_escaped_tsv_uses_only_the_plain_fallback() {
+    let base = "A\tB\t温度\r\n|\t🙂\t";
+    let room = MAX_TABLE_BYTES - table(base).unwrap().len();
+    let exact = format!("{base}{}", "x".repeat(room));
+    assert_eq!(table(&exact).unwrap().len(), MAX_TABLE_BYTES);
+    assert!(table(&format!("{exact}x")).is_none());
+    let tsv = format!("A\tB\n{}\tx", "|".repeat(MAX_TABLE_BYTES / 2));
+    assert!(table(&tsv).is_none());
+    let text = Text::capture(false, |format, _| match format {
+        Format::Tsv => Some(tsv.as_bytes().to_vec()),
+        Format::Unicode => Some(wide("plain")),
+        _ => None,
+    });
+    assert_eq!(text.resolve().as_deref(), Some("plain"));
+}
+
+#[test]
 fn unsupported_rich_data_falls_back_atomically_not_to_an_alternate_table() {
     let plain = "a\tb\n1\t2";
     let table = "<table><tr><th>A</th><th>B</th></tr><tr><td>X</td><td>Y</td></tr></table>";

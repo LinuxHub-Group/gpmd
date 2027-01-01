@@ -113,15 +113,21 @@ pub fn table(text: &str) -> Option<String> {
         if rows * width > MAX_CELLS || line.contains('\r') || line.split('\t').count() != width {
             return None;
         }
+        // Count the row framing, header rule and data before expanding
+        // escapes. A small enough clipboard can still produce oversized GFM.
+        let framing = 1 + 3 * width + if rows == 1 { 2 + 6 * width } else { 1 };
+        let mut remaining = MAX_TABLE_BYTES.checked_sub(out.len() + framing)?;
         if rows > 1 {
             out.push('\n');
         }
         out.push('|');
         for cell in line.split('\t') {
+            remaining = remaining.checked_sub(cell.len())?;
             out.push(' ');
             for ch in cell.chars() {
                 // Values are data, not Markdown (including links, math and HTML).
                 if escape_data(ch) {
+                    remaining = remaining.checked_sub(1)?;
                     out.push('\\');
                 }
                 out.push(ch);
