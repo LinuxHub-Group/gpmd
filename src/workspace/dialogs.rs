@@ -54,6 +54,13 @@ impl MdViewApp {
 
     pub(in crate::app) fn dismiss_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.workspace.dialog = None;
+        self.restore_workspace_focus(window, cx);
+        cx.notify();
+    }
+
+    // A disappearing focusable action can leave GPUI without an active key
+    // context. Return to the existing editor or viewer without changing selection.
+    pub(super) fn restore_workspace_focus(&self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(input) = self
             .tab()
             .filter(|t| t.mode != View::Preview)
@@ -63,7 +70,6 @@ impl MdViewApp {
         } else {
             self.focus_handle.focus(window, cx);
         }
-        cx.notify();
     }
 
     pub(super) fn name_dialog(

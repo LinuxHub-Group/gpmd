@@ -93,7 +93,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::Forward),
                 action(KeyAction::Recovery),
                 ShortcutRow {
-                    label: "Recovery: expand a path for older copies. Dismiss keeps the draft.",
+                    label: "Recovery: expand a path for older copies. Dismiss keeps the draft and restores focus.",
                     keys: Vec::new(),
                 },
                 ShortcutRow {

@@ -515,9 +515,10 @@ impl MdViewApp {
                             self.theme,
                             "Hide this reminder without deleting the draft",
                         ))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             if let Some(tab) = this.tab_mut() {
                                 tab.draft_notice_dismissed = true;
+                                this.restore_workspace_focus(window, cx);
                                 cx.notify();
                             }
                         })),
@@ -525,8 +526,9 @@ impl MdViewApp {
             })
             .when(self.error_banner.is_some(), |el| {
                 el.child(
-                    action("hide-error", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
+                    action("hide-error", "Dismiss").on_click(cx.listener(|this, _, window, cx| {
                         this.error_banner = None;
+                        this.restore_workspace_focus(window, cx);
                         cx.notify();
                     })),
                 )
