@@ -5,7 +5,9 @@ use super::*;
 use mdview::markdown::{TableCell, TextSpan};
 use std::mem::{size_of, size_of_val};
 
-const MAX_ENTRIES: usize = 3;
+// A three-entry limit repeatedly reparsed small notes interleaved with
+// two large ones even though all five fit the byte budget. See reading-bench.
+const MAX_ENTRIES: usize = 8;
 const MAX_BYTES: usize = 48 * 1024 * 1024;
 
 #[derive(Clone)]
@@ -224,11 +226,13 @@ mod tests {
         std::fs::write(&note, "# Test").unwrap();
         let mut sample = Opened::read(&note, 14., 800.).unwrap().reuse.unwrap();
         let mut cache = Recent::default();
-        for key in ["a", "b", "c", "a", "d"] {
-            cache.replace(Path::new(key), Some(sample.clone()));
+        for ix in 0..MAX_ENTRIES {
+            cache.replace(Path::new(&ix.to_string()), Some(sample.clone()));
         }
-        assert!(cache.lookup(Path::new("b")).is_none());
-        assert!(cache.lookup(Path::new("a")).is_some());
+        cache.replace(Path::new("0"), Some(sample.clone()));
+        cache.replace(Path::new("extra"), Some(sample.clone()));
+        assert!(cache.lookup(Path::new("1")).is_none());
+        assert!(cache.lookup(Path::new("0")).is_some());
         sample.bytes = MAX_BYTES;
         assert_eq!(
             cache.replace(Path::new("large"), Some(sample)).len(),

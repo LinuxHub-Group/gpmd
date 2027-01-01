@@ -252,7 +252,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 - **Read other files**: open TXT, source code, logs or configs as literal, searchable text. PNG, JPEG, GIF, WebP, BMP and simple self-contained SVG drawings open as still images. Unsupported SVG features fall back to literal source within the text preview limits. These tabs are read-only; use **File → Reload** to refresh them. Other formats such as PDF offer **Open with Default App**.
 - **Browse a folder tree**: use **File → Open Folder…**, drop a directory or run `mdview ./docs`. Click the root to fold it. Unrelated open notes appear above the tree. Hidden and non-Markdown files are shown by default; select **Markdown Only** in **Settings → General** to filter them. Use the heading button on the right or **View → Jump to Heading** for chapters.
 - **Find in document**: press `Ctrl+F` / `Cmd+F`, then `Enter` or `Shift+Enter` to move between highlighted matches. Press `Esc` to close Find.
-- **Live reload**: saved notes refresh in place. Switching back to a recent note rechecks the file before reusing parsed content. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. Unsaved text is never silently merged. If sync software blocks a save, check the original and recovery files before trying a regular local copy.
+- **Live reload**: saved notes refresh in place. Switching back to a recent note rechecks the file before reusing parsed content. Up to eight parsed notes can share a fixed memory budget. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. Unsaved text is never silently merged. If sync software blocks a save, check the original and recovery files before trying a regular local copy.
 - **Virtualized rendering** via GPUI `ListState` with visible Zed-style scrollbars so multi-megabyte documents scroll smoothly.
 - **External editor handoff**: open the active file in your preferred editor via **File → Edit in External Editor** or `Ctrl+E` / `Cmd+E`.
 - **Common HTML labels**: <kbd>Ctrl</kbd> + <kbd>S</kbd>, <mark>important</mark>, V<sub>1</sub> and t<sup>2</sup>. Details and summaries stay expanded so their text is searchable.
@@ -724,6 +724,7 @@ pub struct MdViewApp {
     theme: Theme,
     system_mode: ThemeMode,
     document: Arc<Document>,
+    document_generation: u64,
     current_path: Option<PathBuf>,
     workspace: Workspace,
     outline: Arc<Vec<OutlineEntry>>,
@@ -876,6 +877,7 @@ impl MdViewApp {
             theme,
             system_mode,
             document: Arc::new(initial_doc),
+            document_generation: 0,
             current_path: None,
             workspace: Workspace::default(),
             outline: Arc::new(outline),
@@ -1191,6 +1193,7 @@ impl MdViewApp {
 
         let old_outline = std::mem::replace(&mut self.outline, loaded.outline);
         let old_anchors = std::mem::replace(&mut self.heading_anchors, loaded.heading_anchors);
+        self.document_generation = self.document_generation.wrapping_add(1);
         let old_doc = std::mem::replace(&mut self.document, loaded.doc);
 
         // Drop previous large document structures off the UI thread so switching files stays instant.
@@ -1455,7 +1458,9 @@ impl MdViewApp {
         font_size: f32,
         cx: &mut Context<Self>,
     ) {
-        let document = Arc::downgrade(&self.document);
+        // A → B → A may return the very same cached Arc. A result belongs
+        // to the specific application of the document that requested it.
+        let generation = self.document_generation;
         let theme = self.theme;
         let kind = key.kind;
 
@@ -1468,7 +1473,7 @@ impl MdViewApp {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if !document.ptr_eq(&Arc::downgrade(&view.document)) {
+                if generation != view.document_generation {
                     return;
                 }
                 match result.and_then(|raster| raster.into_render_image()) {
