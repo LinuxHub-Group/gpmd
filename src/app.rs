@@ -255,7 +255,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 - **Live reload**: saved notes refresh in place. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. Unsaved text is never silently merged. If sync software blocks a save, check the original and recovery files before trying a regular local copy.
 - **Virtualized rendering** via GPUI `ListState` with visible Zed-style scrollbars so multi-megabyte documents scroll smoothly.
 - **External editor handoff**: open the active file in your preferred editor via **File → Edit in External Editor** or `Ctrl+E` / `Cmd+E`.
-- **Real text selection & copy**: drag to select, double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
+- **Real text selection & copy**: drag across paragraphs, code and table cells, or Shift-click to extend. Hold near the top or bottom to scroll. Double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
 - **On-demand syntax highlighting** with horizontal scrolling and per-block or global soft-wrap (`Alt+Z`).
 - **Custom typography, reading width & shortcuts**: configure fonts, theme, external editor, and custom keybindings in **Options → Settings** (`Ctrl+,` / `Cmd+,`).
 - **0% idle CPU/GPU**: strictly event-driven rendering with background async file loading.
@@ -3687,7 +3687,7 @@ impl MdViewApp {
             .into_any_element()
     }
 
-    fn render_document_canvas(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_document_canvas(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         if self.workspace.preview_pending.is_some() {
             return div()
                 .flex_1()
@@ -3706,6 +3706,20 @@ impl MdViewApp {
         let md = self.theme.markdown;
         let doc = Arc::clone(&self.document);
         let app_weak = cx.entity().downgrade();
+        let selection = self.text_selection.for_preview(&doc, self.focus_handle.clone());
+        if selection.dragging_preview() && !self.modal() {
+            let map = selection.clone();
+            let view = app_weak.clone();
+            window.on_next_frame(move |window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    if let Some(delta) = map.edge_scroll(window, &view.list_state) {
+                        view.list_state.scroll_by(delta);
+                        view.preview_scrolled(cx);
+                        cx.notify();
+                    }
+                });
+            });
+        }
         let app_for_sel = app_weak.clone();
         let on_selection_change: SelectionChangeHandler = Rc::new(move |_window, cx| {
             let _ = app_for_sel.update(cx, |_view, cx| {
@@ -3733,7 +3747,7 @@ impl MdViewApp {
             total_blocks: doc.blocks.len(),
             highlight_cache: Rc::clone(&self.highlight_cache),
             inline_cache: Rc::clone(&self.inline_cache),
-            text_selection: self.text_selection.clone(),
+            text_selection: selection,
             search: self.search.highlights(self.theme.mode, app_weak.clone()),
             pending_images: self.preview_images(),
             on_selection_change,

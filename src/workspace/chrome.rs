@@ -558,7 +558,7 @@ impl MdViewApp {
                     .flex()
                     .when(vertical, |el| el.flex_col())
                     .when(mode != View::Source, |el| {
-                        el.child(self.render_document_canvas(cx))
+                        el.child(self.render_document_canvas(window, cx))
                     })
                     .when(mode == View::Split, |el| {
                         el.child(

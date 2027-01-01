@@ -168,6 +168,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             title: "FIND & SELECTION",
             rows: vec![
                 action(KeyAction::Find),
+                ShortcutRow {
+                    label: "Extend a preview selection across paragraphs, code and tables",
+                    keys: vec!["Shift+Click".to_string()],
+                },
                 action(KeyAction::SearchLibrary),
                 ShortcutRow {
                     label: "Find works in text and code previews. Find in Files searches saved Markdown only.",

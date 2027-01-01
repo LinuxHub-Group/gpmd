@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Drag across preview paragraphs, code and table cells, including offscreen content. Hold near the edge to scroll or Shift-click to extend. Copy joins virtual chunks and preserves table columns as tabs.
 - Browse Drafts, History and Trash separately in Recovery. Expand older versions by path, compare note sizes and confirm the exact version before restoring or discarding a draft.
 - Developer tooling: generate four offline reading fixtures and measure the Markdown parser, heading index, height estimate and editor buffer independently of GPUI.
 - Keep your reading position when switching Read / Split / Source. Scrolling either Split pane now guides the other using source lines and measured block heights, without selecting text or moving the caret.

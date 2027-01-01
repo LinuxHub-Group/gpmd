@@ -63,6 +63,17 @@ pub const fn selectable_text_id(block_ix: usize, sub_ix: u32) -> u64 {
     ((block_ix as u64) << 24) | ((sub_ix as u64) & 0x00FF_FFFF)
 }
 
+/// IDs sort in document order, including row-major table cells. Keep decoding here
+/// so clipboard traversal and rendering cannot diverge on the bit layout.
+pub(crate) const fn selectable_block_index(id: u64) -> usize {
+    (id >> 24) as usize
+}
+
+/// Row zero is reserved for the header even in headerless continuation chunks.
+pub(crate) fn table_cell_id(block_ix: usize, row: usize, col: usize, width: usize) -> u64 {
+    selectable_text_id(block_ix, (row * width + col) as u32)
+}
+
 /// Cached syntax-highlighted code runs for a single rendered code chunk.
 ///
 /// Precomputes non-plain GPUI [`HighlightStyle`] runs once per `(block_ix, theme_mode)` so
@@ -467,6 +478,8 @@ pub struct RenderContext {
     pub total_blocks: usize,
     pub highlight_cache: Rc<RefCell<HighlightCache>>,
     pub inline_cache: Rc<RefCell<InlineRenderCache>>,
+    /// Use `TextSelection::for_preview` once per list render to share one hit map
+    /// across the visible blocks without keeping their layouts on the app.
     pub text_selection: TextSelection,
     pub(crate) search: Option<SearchHighlights>,
     pub on_selection_change: SelectionChangeHandler,
@@ -1192,7 +1205,7 @@ fn render_table(
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(div().w_full().min_w_0().child(render_spans(
                         block_ix,
-                        selectable_text_id(block_ix, col_ix as u32),
+                        table_cell_id(block_ix, 0, col_ix, col_count),
                         cell_spans,
                         cell_font_size,
                         cell_line_height,
@@ -1230,7 +1243,6 @@ fn render_table(
         for col_ix in 0..col_count {
             let cell_spans = row.get(col_ix).map(Box::as_ref).unwrap_or(&[]);
             let align = alignments.get(col_ix).copied().unwrap_or(TableAlign::None);
-            let sub_ix = ((row_ix + 1).saturating_mul(col_count) + col_ix) as u32;
             let mut cell = style_cell(
                 col_ix,
                 div()
@@ -1241,7 +1253,7 @@ fn render_table(
                     .line_height(px(cell_line_height))
                     .child(div().w_full().min_w_0().child(render_spans(
                         block_ix,
-                        selectable_text_id(block_ix, sub_ix),
+                        table_cell_id(block_ix, row_ix + 1, col_ix, col_count),
                         cell_spans,
                         cell_font_size,
                         cell_line_height,
