@@ -7,7 +7,8 @@ mod pointer;
 use crate::search_highlights::SearchHighlights;
 use document::{Position, Selection};
 use mdview::markdown::Document;
-use pointer::{PreviewFrame, Target};
+use pointer::PreviewFrame;
+pub(crate) use pointer::{Layout, Target};
 use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
@@ -25,10 +26,7 @@ struct SelectionInner {
     selection: Option<Selection>,
     dragging: bool,
     moved: bool,
-    pressed_link: Option<usize>,
-    // InlineMathFlow has a separate hit tester and copies rendered math as $LaTeX$.
-    // Its private offsets need the exact string it supplied, not flattened spans.
-    inline_text: Option<SharedString>,
+    pressed_link: Option<(usize, Point<Pixels>)>,
 }
 
 /// The app owns only logical endpoints and a weak reference to its immutable document.
@@ -68,12 +66,7 @@ impl TextSelection {
 
     pub fn selected_text(&self) -> Option<String> {
         let inner = self.inner.borrow();
-        let selection = inner.selection?;
-        if let Some(text) = &inner.inline_text {
-            let range = selection.range_for(selection.anchor.id, text.len())?;
-            return Some(text[range].to_owned());
-        }
-        selection.copy(inner.document.upgrade()?.as_ref())
+        inner.selection?.copy(inner.document.upgrade()?.as_ref())
     }
 
     pub fn clear(&self) -> bool {
@@ -81,8 +74,8 @@ impl TextSelection {
         let mut inner = self.inner.borrow_mut();
         inner.selection = None;
         inner.dragging = false;
+        inner.moved = false;
         inner.pressed_link = None;
-        inner.inline_text = None;
         visible
     }
 
@@ -93,16 +86,12 @@ impl TextSelection {
             .is_some_and(|s| s.anchor != s.head)
     }
 
-    pub fn active_id(&self) -> Option<u64> {
+    fn active_id(&self) -> Option<u64> {
         self.inner.borrow().selection.map(|s| s.anchor.id)
     }
 
-    // InlineMathFlow clips the range against each of its laid-out items. For an
-    // intermediate flow the whole run is selected, regardless of math image state.
-    pub fn selection_for(&self, id: u64) -> Option<Range<usize>> {
-        let inner = self.inner.borrow();
-        let len = inner.inline_text.as_ref().map_or(usize::MAX, |s| s.len());
-        inner.selection?.range_for(id, len)
+    pub(crate) fn selection_for(&self, id: u64, len: usize) -> Option<Range<usize>> {
+        self.inner.borrow().selection?.range_for(id, len)
     }
 
     fn move_head(&self, head: Position) -> bool {
@@ -122,52 +111,8 @@ impl TextSelection {
     pub fn end_drag(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.dragging = false;
+        inner.moved = false;
         inner.pressed_link = None;
-    }
-
-    // InlineMathFlow drives its own single-element gestures. Keep them independent
-    // from the frame-wide StyledText listener to avoid competing drag updates.
-    pub fn is_dragging(&self, id: u64) -> bool {
-        let inner = self.inner.borrow();
-        inner.dragging
-            && inner.inline_text.is_some()
-            && inner.selection.is_some_and(|s| s.anchor.id == id)
-    }
-
-    pub fn begin_drag(&self, id: u64, text: SharedString, anchor: usize, head: usize) {
-        self.set_selection(id, text, anchor, head);
-        self.inner.borrow_mut().dragging = true;
-    }
-
-    pub fn set_selection(&self, id: u64, text: SharedString, anchor: usize, head: usize) {
-        let pos = |byte| Position {
-            id,
-            byte: clamp_to_char_boundary(&text, byte),
-        };
-        let mut inner = self.inner.borrow_mut();
-        inner.selection = Some(Selection {
-            anchor: pos(anchor),
-            head: pos(head),
-        });
-        inner.inline_text = Some(text);
-        inner.dragging = false;
-        inner.pressed_link = None;
-    }
-
-    pub fn extend_from_anchor(&self, id: u64, head: usize) -> bool {
-        if self.active_id() != Some(id) || self.inner.borrow().inline_text.is_none() {
-            return false;
-        }
-        self.inner.borrow_mut().dragging = true;
-        self.update_drag(id, head)
-    }
-
-    pub fn update_drag(&self, id: u64, head: usize) -> bool {
-        if !self.is_dragging(id) {
-            return false;
-        }
-        let byte = clamp_to_char_boundary(self.inner.borrow().inline_text.as_ref().unwrap(), head);
-        self.move_head(Position { id, byte })
     }
 }
 
@@ -257,7 +202,7 @@ pub fn word_range_at(text: &str, byte_idx: usize) -> Range<usize> {
     start..end
 }
 
-type LinkClickHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+pub(crate) type LinkClickHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 /// Shared callback invoked when a [`SelectableText`] selection starts, updates, or clears.
 pub type SelectionChangeHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -534,8 +479,7 @@ impl Element for SelectableText {
                 search.paint(rect, active, window, cx);
             });
         }
-        let selected = self.selection.inner.borrow().selection;
-        if let Some(range) = selected.and_then(|s| s.range_for(self.id, layout.len())) {
+        if let Some(range) = self.selection.selection_for(self.id, layout.len()) {
             paint_selection_quads(&layout, std::iter::once((range, false)), |rect, _| {
                 window.paint_quad(fill(rect, self.selection_color));
             });
@@ -544,21 +488,15 @@ impl Element for SelectableText {
         // 3. Paint foreground glyphs and decorations.
         let _ = layout.paint_foreground(window, cx);
 
-        // Register only painted, unclipped text. The frame listener outlives an
-        // individual list item even when the drag anchor scrolls out of view.
-        let visible = hitbox.bounds.intersect(&hitbox.content_mask.bounds);
-        if !visible.is_empty() {
-            let target = Target {
-                id: self.id,
-                layout,
-                visible,
-                hitbox: hitbox.clone(),
-                links: std::mem::take(&mut self.link_ranges),
-                on_click: self.on_link_click.take(),
-            };
-            self.selection
-                .register(target, self.on_selection_change.take(), window);
-        }
+        let target = Target::new(
+            self.id,
+            Layout::Text(layout),
+            hitbox,
+            std::mem::take(&mut self.link_ranges),
+            self.on_link_click.take(),
+        );
+        self.selection
+            .register(target, self.on_selection_change.take(), window);
     }
 }
 
@@ -622,24 +560,36 @@ mod tests {
         assert_eq!(sel.selected_text(), None);
         assert!(!sel.clear());
 
-        let sample: SharedString = "Hi 🦀 世界".into();
-        // Reverse drag from end to byte 4 (mid-emoji -> clamps to 3)
-        sel.begin_drag(42, sample.clone(), sample.len(), 4);
-        assert!(sel.is_dragging(42));
-        assert!(!sel.is_dragging(99));
+        let sample = "Hi 🦀 世界";
+        let doc = Arc::new(mdview::markdown::parse(sample));
+        sel.bind_document(&doc);
+        let id = crate::render::selectable_text_id(0, 0);
+        let pos = |byte| Position { id, byte };
+        let anchor = pos(sample.len());
+        sel.press(
+            Selection {
+                anchor,
+                head: anchor,
+            },
+            false,
+            true,
+            None,
+        );
+        assert!(sel.move_head(pos(3)));
         assert!(sel.has_selection());
-        assert_eq!(sel.selection_for(42), Some(3..sample.len()));
-        assert_eq!(sel.selection_for(99), None);
+        assert_eq!(sel.selection_for(id, sample.len()), Some(3..sample.len()));
+        assert_eq!(sel.selection_for(id + 1, sample.len()), None);
         assert_eq!(sel.selected_text().as_deref(), Some("🦀 世界"));
 
-        // Updating drag to same clamped offset returns false (no redundant redraw)
-        assert!(!sel.update_drag(42, 4));
-        // Updating drag to 0 returns true
-        assert!(sel.update_drag(42, 0));
-        assert_eq!(sel.selected_text().as_deref(), Some("Hi 🦀 世界"));
+        assert!(!sel.move_head(pos(3)));
+        // Even a stale mid-emoji endpoint must clamp safely on copy.
+        assert!(sel.move_head(pos(4)));
+        assert_eq!(sel.selected_text().as_deref(), Some("🦀 世界"));
+        assert!(sel.move_head(pos(0)));
+        assert_eq!(sel.selected_text().as_deref(), Some(sample));
 
         sel.end_drag();
-        assert!(!sel.is_dragging(42));
+        assert!(!sel.inner.borrow().dragging);
         assert!(sel.has_selection());
 
         // Clear returns true once, then false

@@ -5,6 +5,7 @@ use super::{
     closest_index_for_position, find_link_range_index, word_range_at, LinkClickHandler, Position,
     Selection, SelectionChangeHandler, TextSelection,
 };
+use crate::inline_math::FlowLayout;
 use crate::render::selectable_block_index;
 use gpui::{
     px, App, Bounds, CursorStyle, DispatchPhase, FocusHandle, Hitbox, MouseButton, MouseDownEvent,
@@ -14,16 +15,70 @@ use std::cell::{Cell, RefCell};
 use std::ops::Range;
 use std::rc::Rc;
 
-pub(super) struct Target {
-    pub id: u64,
-    pub layout: TextLayout,
-    pub visible: Bounds<Pixels>,
-    pub hitbox: Hitbox,
-    pub links: Vec<Range<usize>>,
-    pub on_click: Option<LinkClickHandler>,
+/// Both kinds of painted layout report offsets in the document's formatted text.
+pub(crate) enum Layout {
+    Text(TextLayout),
+    Flow(Rc<FlowLayout>),
+}
+
+impl Layout {
+    fn len(&self) -> usize {
+        match self {
+            Self::Text(text) => text.len(),
+            Self::Flow(flow) => flow.len(),
+        }
+    }
+
+    fn closest_byte(&self, point: Point<Pixels>) -> usize {
+        match self {
+            Self::Text(text) => closest_index_for_position(text, point).min(text.len()),
+            Self::Flow(flow) => flow.closest_byte(point),
+        }
+    }
+
+    fn word_range(&self, point: Point<Pixels>, byte: usize) -> Range<usize> {
+        match self {
+            Self::Text(text) => word_range_at(&text.text(), byte),
+            Self::Flow(flow) => flow.word_range(point, byte),
+        }
+    }
+
+    // Link activation requires an exact hit, unlike a drag in the margins.
+    fn link_byte(&self, point: Point<Pixels>) -> Option<usize> {
+        match self {
+            Self::Text(text) => text.index_for_position(point).ok(),
+            Self::Flow(flow) => flow.link_byte(point),
+        }
+    }
+}
+
+pub(crate) struct Target {
+    id: u64,
+    layout: Layout,
+    visible: Bounds<Pixels>,
+    hitbox: Hitbox,
+    links: Vec<Range<usize>>,
+    on_click: Option<LinkClickHandler>,
 }
 
 impl Target {
+    pub(crate) fn new(
+        id: u64,
+        layout: Layout,
+        hitbox: &Hitbox,
+        links: Vec<Range<usize>>,
+        on_click: Option<LinkClickHandler>,
+    ) -> Self {
+        Self {
+            id,
+            layout,
+            visible: hitbox.bounds.intersect(&hitbox.content_mask.bounds),
+            hitbox: hitbox.clone(),
+            links,
+            on_click,
+        }
+    }
+
     fn position(&self, mut point: Point<Pixels>) -> Position {
         // A code chunk can be much taller/wider than its scroll viewport. Don't
         // select hidden lines just because the pointer moved onto adjacent chrome.
@@ -34,7 +89,7 @@ impl Target {
             .clamp(mask.top(), (mask.bottom() - px(0.01)).max(mask.top()));
         Position {
             id: self.id,
-            byte: closest_index_for_position(&self.layout, point).min(self.layout.len()),
+            byte: self.layout.closest_byte(point),
         }
     }
 
@@ -42,10 +97,7 @@ impl Target {
         if self.links.is_empty() || !self.hitbox.is_hovered(window) {
             return None;
         }
-        let byte = self
-            .layout
-            .index_for_position(window.mouse_position())
-            .ok()?;
+        let byte = self.layout.link_byte(window.mouse_position())?;
         find_link_range_index(&self.links, byte)
     }
 }
@@ -131,11 +183,11 @@ fn notify(callback: &Option<SelectionChangeHandler>, window: &mut Window, cx: &m
 
 impl TextSelection {
     /// Called after the latest visible rows have registered their hit boxes.
-    /// Never start scrolling for a click, an inline formula gesture, or after
-    /// release. A held pointer at the edge can advance even without mouse moves.
+    /// Never start scrolling for a click or after release. A held pointer at
+    /// the edge can advance even without mouse moves.
     pub fn edge_scroll(&self, window: &Window, list: &gpui::ListState) -> Option<Pixels> {
         let frame = self.frame.as_ref()?;
-        if !self.preview_dragging() || !self.inner.borrow().moved || !window.is_window_active() {
+        if !self.dragging_preview() || !window.is_window_active() {
             return None;
         }
         let point = window.mouse_position();
@@ -155,30 +207,45 @@ impl TextSelection {
     }
 
     pub fn dragging_preview(&self) -> bool {
-        self.preview_dragging() && self.inner.borrow().moved
-    }
-
-    fn preview_dragging(&self) -> bool {
         let inner = self.inner.borrow();
-        inner.dragging && inner.inline_text.is_none()
+        inner.dragging && inner.moved
     }
 
-    fn press(&self, range: Selection, shift: bool, dragging: bool, link: Option<usize>) {
+    pub(super) fn press(
+        &self,
+        range: Selection,
+        shift: bool,
+        dragging: bool,
+        link: Option<(usize, Point<Pixels>)>,
+    ) {
         let mut inner = self.inner.borrow_mut();
         let mut next = range;
-        if shift && dragging && inner.inline_text.is_none() {
+        if shift && dragging {
             if let Some(previous) = inner.selection {
                 next.anchor = previous.anchor;
             }
         }
         inner.selection = Some(next);
-        inner.inline_text = None;
         inner.dragging = dragging;
         inner.moved = false;
         inner.pressed_link = if dragging && !shift { link } else { None };
     }
 
-    pub(super) fn register(
+    /// A wide formula has only two caret stops. A drag can therefore travel
+    /// a long way without ever changing the selection head. Allow a little
+    /// click jitter, but never re-arm a link after leaving the click radius.
+    fn track_link(&self, point: Point<Pixels>) -> Option<usize> {
+        let mut inner = self.inner.borrow_mut();
+        let (link, start) = inner.pressed_link?;
+        let delta = point - start;
+        if f32::from(delta.x).abs().max(f32::from(delta.y).abs()) > 3.0 {
+            inner.pressed_link = None;
+            return None;
+        }
+        Some(link)
+    }
+
+    pub(crate) fn register(
         &self,
         target: Target,
         callback: Option<SelectionChangeHandler>,
@@ -188,6 +255,11 @@ impl TextSelection {
             // A detached paint (without a preview document) has no hit map.
             return;
         };
+        // Retain only painted, visible targets for this frame. A drag anchor
+        // itself need not be visible, or even laid out, in the next frame.
+        if target.visible.is_empty() {
+            return;
+        }
         let mut targets = frame.targets.borrow_mut();
         if targets.is_empty() {
             self.listen(frame, callback, window);
@@ -195,7 +267,7 @@ impl TextSelection {
         if !target.links.is_empty() {
             frame.links.borrow_mut().push(targets.len());
         }
-        let cursor = if !self.preview_dragging() && target.link_at(window).is_some() {
+        let cursor = if !self.inner.borrow().dragging && target.link_at(window).is_some() {
             frame.hovered_link.set(Some(target.id));
             CursorStyle::PointingHand
         } else {
@@ -227,7 +299,7 @@ impl TextSelection {
                 let hit = target.position(event.position);
                 let bytes = match event.click_count {
                     3.. => 0..target.layout.len(),
-                    2 => word_range_at(&target.layout.text(), hit.byte),
+                    2 => target.layout.word_range(event.position, hit.byte),
                     _ => hit.byte..hit.byte,
                 };
                 let range = Selection {
@@ -244,7 +316,7 @@ impl TextSelection {
                     range,
                     event.modifiers.shift,
                     event.click_count < 2,
-                    target.link_at(window),
+                    target.link_at(window).map(|link| (link, event.position)),
                 );
                 // The canvas bubble handler clears selections on whitespace; it
                 // won't run here. Explicitly return Ctrl+C to preview in split mode.
@@ -261,7 +333,7 @@ impl TextSelection {
                 if phase != DispatchPhase::Capture {
                     return;
                 }
-                if !selection.preview_dragging() {
+                if !selection.inner.borrow().dragging {
                     frame.update_cursor(window);
                     return;
                 }
@@ -270,6 +342,7 @@ impl TextSelection {
                     frame.update_cursor(window);
                 } else {
                     selection.inner.borrow_mut().moved = true;
+                    let _ = selection.track_link(event.position);
                     if let Some(p) = frame.nearest(event.position) {
                         selection.move_head(p);
                     }
@@ -283,7 +356,7 @@ impl TextSelection {
         window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
             if phase != DispatchPhase::Capture
                 || event.button != MouseButton::Left
-                || !selection.preview_dragging()
+                || !selection.inner.borrow().dragging
             {
                 return;
             }
@@ -291,7 +364,7 @@ impl TextSelection {
             let changed = frame
                 .nearest(event.position)
                 .is_some_and(|p| selection.move_head(p));
-            let link = selection.inner.borrow().pressed_link;
+            let link = selection.track_link(event.position);
             selection.end_drag();
             if changed {
                 notify(&callback, window, cx);
@@ -339,7 +412,7 @@ mod tests {
             },
             false,
             true,
-            Some(0),
+            Some((0, Point::default())),
         );
         assert!(selection.move_head(head));
         assert!(!selection.move_head(head));
@@ -355,7 +428,7 @@ mod tests {
             },
             true,
             true,
-            Some(0),
+            Some((0, Point::default())),
         );
         assert_eq!(
             selection.selected_text().as_deref(),
@@ -365,7 +438,85 @@ mod tests {
         assert_eq!(Arc::strong_count(&doc), 1);
         selection.bind_document(&Arc::new(parse("other")));
         assert_eq!(selection.selected_text(), None);
-        assert!(!selection.preview_dragging());
+        assert!(!selection.inner.borrow().dragging);
+    }
+
+    #[test]
+    fn reverse_and_shift_extension_share_formatted_math_endpoints() {
+        let doc = Arc::new(parse("Top\n\nSee $x^2$ now\n\nBottom"));
+        let selection = TextSelection::new();
+        selection.bind_document(&doc);
+        let at = |block, byte| Position {
+            id: selectable_text_id(block, 0),
+            byte,
+        };
+        let start = at(1, "See ".len());
+        let end = at(1, "See x²".len());
+        let click = |anchor, shift| {
+            selection.press(
+                Selection {
+                    anchor,
+                    head: anchor,
+                },
+                shift,
+                true,
+                None,
+            );
+        };
+        click(end, false);
+        assert!(selection.move_head(at(0, 1)));
+        assert_eq!(
+            selection.selected_text().as_deref(),
+            Some("op\n\nSee $x^2$")
+        );
+        selection.end_drag();
+        click(at(2, 3), true);
+        assert_eq!(selection.selected_text().as_deref(), Some(" now\n\nBot"));
+        selection.end_drag();
+        click(at(0, 1), false);
+        click(end, true);
+        assert_eq!(
+            selection.selected_text().as_deref(),
+            Some("op\n\nSee $x^2$")
+        );
+        click(start, false);
+        assert!(selection.move_head(at(2, 3)));
+        assert_eq!(
+            selection.selected_text().as_deref(),
+            Some("$x^2$ now\n\nBot")
+        );
+        selection.press(
+            Selection {
+                anchor: start,
+                head: end,
+            },
+            false,
+            false,
+            Some((1, Point::default())),
+        );
+        assert_eq!(selection.selected_text().as_deref(), Some("$x^2$"));
+        assert!(!selection.inner.borrow().dragging);
+        assert!(selection.inner.borrow().pressed_link.is_none());
+    }
+
+    #[test]
+    fn link_drag_within_one_formula_half_is_not_a_click() {
+        let selection = TextSelection::new();
+        let anchor = Position { id: 0, byte: 2 };
+        let start = point(px(40.), px(20.));
+        selection.press(
+            Selection {
+                anchor,
+                head: anchor,
+            },
+            false,
+            true,
+            Some((3, start)),
+        );
+        assert_eq!(selection.track_link(point(px(41.), px(20.))), Some(3));
+        assert_eq!(selection.track_link(point(px(51.), px(20.))), None);
+        assert_eq!(selection.track_link(start), None);
+        assert!(!selection.has_selection());
     }
 
     #[test]
@@ -379,11 +530,11 @@ mod tests {
             },
             false,
             true,
-            Some(3),
+            Some((3, Point::default())),
         );
-        assert_eq!(selection.inner.borrow().pressed_link, Some(3));
+        assert_eq!(selection.track_link(Point::default()), Some(3));
         assert!(!selection.move_head(anchor));
-        assert_eq!(selection.inner.borrow().pressed_link, Some(3));
+        assert_eq!(selection.track_link(Point::default()), Some(3));
         selection.move_head(Position {
             id: selectable_text_id(1, 0),
             byte: 0,

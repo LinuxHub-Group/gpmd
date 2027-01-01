@@ -15,21 +15,20 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    fill, point, px, size, App, AvailableSpace, Bounds, Corners, CursorStyle, DispatchPhase,
-    Element, ElementId, Font, FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox,
-    HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Point, RenderImage, ShapedLine, SharedString,
+    fill, point, px, size, App, AvailableSpace, Bounds, Corners, Element, ElementId, Font,
+    FontFeatures, FontStyle, FontWeight, GlobalElementId, Hitbox, HitboxBehavior, Hsla,
+    InspectorElementId, LayoutId, Pixels, Point, RenderImage, ShapedLine, SharedString,
     StrikethroughStyle, Style, TextAlign, TextRun, UnderlineStyle, Window,
 };
 use mdview::markdown::{format_inline_math, TextSpan};
 use mdview::theme::Theme;
 
 use crate::diagram::{RichKind, RichRenderEntry, RichRenderKey};
-use crate::render::{
-    hsla_from_rgb, hsla_from_rgba, RenderAction, RenderActionHandler, RenderContext,
-};
+use crate::render::{hsla_from_rgb, hsla_from_rgba, RenderAction, RenderContext};
 use crate::search_highlights::SearchHighlights;
-use crate::selectable_text::{word_range_at, SelectionChangeHandler, TextSelection};
+use crate::selectable_text::{
+    word_range_at, Layout, LinkClickHandler, SelectionChangeHandler, Target, TextSelection,
+};
 
 /// Horizontal breathing room (logical px) placed on each side of an inline `RaTeX` formula so
 /// equations never collide with adjacent Latin or CJK glyphs.
@@ -46,7 +45,7 @@ enum FlowToken {
         text: SharedString,
         run: TextRun,
         is_whitespace: bool,
-        link: Option<Arc<str>>,
+        is_math: bool,
         byte_range: Range<usize>,
     },
     MathImage {
@@ -54,7 +53,6 @@ enum FlowToken {
         logical_w: f32,
         logical_h: f32,
         baseline_px: f32,
-        link: Option<Arc<str>>,
         byte_range: Range<usize>,
     },
     LineBreak {
@@ -66,7 +64,7 @@ enum PlacedItem {
     Text {
         shaped: Box<ShapedLine>,
         x: f32,
-        link: Option<Arc<str>>,
+        is_math: bool,
         byte_range: Range<usize>,
     },
     MathImage {
@@ -75,12 +73,32 @@ enum PlacedItem {
         w: f32,
         h: f32,
         baseline_px: f32,
-        link: Option<Arc<str>>,
         byte_range: Range<usize>,
     },
 }
 
 impl PlacedItem {
+    /// Identical ink boxes for painting and link hit testing. Padding, line
+    /// leading and the extra height of neighboring fractions aren't links.
+    fn bounds(&self, baseline: Point<Pixels>) -> Bounds<Pixels> {
+        match self {
+            Self::Text { shaped, x, .. } => Bounds::new(
+                point(baseline.x + px(*x), baseline.y - shaped.ascent),
+                size(shaped.width, shaped.ascent + shaped.descent),
+            ),
+            Self::MathImage {
+                x,
+                w,
+                h,
+                baseline_px,
+                ..
+            } => Bounds::new(
+                point(baseline.x + px(*x), baseline.y - px(*baseline_px)),
+                size(px(*w), px(*h)),
+            ),
+        }
+    }
+
     fn byte_range(&self) -> Range<usize> {
         match self {
             Self::Text { byte_range, .. } | Self::MathImage { byte_range, .. } => {
@@ -106,9 +124,11 @@ struct ComputedFlow {
     lines: Vec<PlacedLine>,
 }
 
-struct LinkHit {
-    bounds: Bounds<Pixels>,
-    url: Arc<str>,
+/// Immutable geometry shared by paint and the current frame's hit map only.
+pub(crate) struct FlowLayout {
+    flow: ComputedFlow,
+    origin: Point<Pixels>,
+    text: SharedString,
 }
 
 /// Custom GPUI [`Element`] that wraps prose (Latin + CJK) and baseline-aligned `RaTeX` inline
@@ -124,9 +144,9 @@ pub struct InlineMathFlow {
     selection: TextSelection,
     selection_bg: Hsla,
     search: Option<SearchHighlights>,
-    search_offsets: Vec<(Range<usize>, Range<usize>)>,
+    link_ranges: Vec<Range<usize>>,
+    on_link_click: Option<LinkClickHandler>,
     on_selection_change: SelectionChangeHandler,
-    on_action: RenderActionHandler,
     computed: Rc<RefCell<Option<ComputedFlow>>>,
 }
 
@@ -146,17 +166,36 @@ impl InlineMathFlow {
         ctx: &RenderContext,
         gpui_cx: &mut App,
     ) -> Self {
-        let mut search_offsets = Vec::new();
-        let (tokens, plain_text) = build_flow_tokens(
-            &mut search_offsets,
-            block_ix,
+        let FlowContent {
+            tokens,
+            plain_text,
+            link_ranges,
+            link_urls,
+        } = build_flow_tokens(
             spans,
-            font_size,
+            ctx.theme,
+            &ctx.body_font,
+            &ctx.mono_font,
             base_weight,
             muted,
-            ctx,
-            gpui_cx,
+            |latex| {
+                let key =
+                    RichRenderKey::new(RichKind::InlineMath, latex, ctx.theme.mode, font_size);
+                ctx.rich_entry(key, gpui_cx, |key| {
+                    RenderAction::RequestInlineMath(block_ix, key, Arc::from(latex), font_size)
+                })
+            },
         );
+        let on_link_click: Option<LinkClickHandler> = if link_urls.is_empty() {
+            None
+        } else {
+            let on_action = Rc::clone(&ctx.on_action);
+            Some(Rc::new(move |index, window, cx| {
+                if let Some(url) = link_urls.get(index) {
+                    on_action(RenderAction::OpenLink(url, window), cx);
+                }
+            }))
+        };
         let base_font = Font {
             family: ctx.body_font.clone(),
             features: FontFeatures::default(),
@@ -175,9 +214,9 @@ impl InlineMathFlow {
             selection: ctx.text_selection.clone(),
             selection_bg: hsla_from_rgb(ctx.theme.chrome.selection_bg),
             search: ctx.search.clone(),
-            search_offsets,
+            link_ranges,
+            on_link_click,
             on_selection_change: Rc::clone(&ctx.on_selection_change),
-            on_action: Rc::clone(&ctx.on_action),
             computed: Rc::new(RefCell::new(None)),
         }
     }
@@ -185,7 +224,7 @@ impl InlineMathFlow {
 
 pub struct InlineMathPrepaintState {
     hitbox: Hitbox,
-    links: Vec<LinkHit>,
+    layout: Rc<FlowLayout>,
 }
 
 impl Element for InlineMathFlow {
@@ -262,265 +301,97 @@ impl Element for InlineMathFlow {
         _cx: &mut App,
     ) -> Self::PrepaintState {
         let target_w = f32::from(bounds.size.width).max(1.0);
-        let needs_relayout = self
+        let flow = self
             .computed
-            .borrow()
-            .as_ref()
-            .map(|c| !c.max_width.is_finite() || (c.max_width - target_w).abs() > 0.5)
-            .unwrap_or(true);
-        if needs_relayout {
-            let flow = layout_flow_tokens(
-                &self.tokens,
-                &self.base_font,
-                self.font_size,
-                self.min_line_height,
-                target_w,
-                window,
-            );
-            *self.computed.borrow_mut() = Some(flow);
+            .borrow_mut()
+            .take()
+            .filter(|flow| (flow.max_width - target_w).abs() <= 0.5)
+            .unwrap_or_else(|| {
+                layout_flow_tokens(
+                    &self.tokens,
+                    &self.base_font,
+                    self.font_size,
+                    self.min_line_height,
+                    target_w,
+                    window,
+                )
+            });
+        InlineMathPrepaintState {
+            hitbox: window.insert_hitbox(bounds, HitboxBehavior::Normal),
+            layout: Rc::new(FlowLayout {
+                flow,
+                origin: bounds.origin,
+                text: self.plain_text.clone(),
+            }),
         }
-
-        let mut links = Vec::new();
-        if let Some(flow) = self.computed.borrow().as_ref() {
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
-            for line in &flow.lines {
-                let baseline_y = oy + line.top_y + line.baseline_offset;
-                for item in &line.items {
-                    match item {
-                        PlacedItem::Text {
-                            shaped,
-                            x,
-                            link: Some(url),
-                            ..
-                        } => {
-                            let h = f32::from(shaped.ascent + shaped.descent).max(1.0);
-                            let y = baseline_y - f32::from(shaped.ascent);
-                            links.push(LinkHit {
-                                bounds: Bounds {
-                                    origin: point(px(ox + *x), px(y)),
-                                    size: size(shaped.width, px(h)),
-                                },
-                                url: Arc::clone(url),
-                            });
-                        }
-                        PlacedItem::MathImage {
-                            x,
-                            w,
-                            h,
-                            baseline_px,
-                            link: Some(url),
-                            ..
-                        } => {
-                            let y = baseline_y - *baseline_px;
-                            links.push(LinkHit {
-                                bounds: Bounds {
-                                    origin: point(px(ox + *x), px(y)),
-                                    size: size(px(*w), px(*h)),
-                                },
-                                url: Arc::clone(url),
-                            });
-                        }
-                        _ => {}
-                    }
-                }
-            }
-        }
-
-        let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
-
-        InlineMathPrepaintState { hitbox, links }
     }
 
     fn paint(
         &mut self,
         _id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
+        _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
         prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        let mouse_pos = window.mouse_position();
-        if prepaint.hitbox.is_hovered(window) {
-            let over_link = prepaint.links.iter().any(|l| l.bounds.contains(&mouse_pos));
-            window.set_cursor_style(
-                if over_link {
-                    CursorStyle::PointingHand
-                } else {
-                    CursorStyle::IBeam
-                },
-                &prepaint.hitbox,
-            );
+        let layout = &prepaint.layout;
+
+        // 1. Search and selection share formatted bytes and highlight geometry.
+        if let Some(search) = &self.search {
+            for (range, active) in search.ranges(self.text_id) {
+                for rect in layout.highlight_rects(range) {
+                    search.paint(rect, active, window, cx);
+                }
+            }
+        }
+        if let Some(range) = self.selection.selection_for(self.text_id, layout.len()) {
+            for rect in layout.highlight_rects(range) {
+                window.paint_quad(fill(rect, self.selection_bg));
+            }
         }
 
-        if let Some(flow) = self.computed.borrow().as_ref() {
-            let ox = f32::from(bounds.origin.x);
-            let oy = f32::from(bounds.origin.y);
-
-            // 1. Paint selection highlight quads behind text and math formulas.
-            if let Some(search) = &self.search {
-                for (range, active) in search.ranges(self.text_id) {
-                    let mapped = map_search_range(range, &self.search_offsets);
-                    let first = flow
-                        .lines
-                        .partition_point(|line| line.byte_end <= mapped.start);
-                    for line in flow.lines[first..]
-                        .iter()
-                        .take_while(|line| line.byte_start < mapped.end)
-                    {
-                        if let Some((left, right)) = line_selection_x_span(line, &mapped) {
-                            let rect = Bounds::new(
-                                point(px(ox + left), px(oy + line.top_y)),
-                                size(px(right - left), px(line.height)),
-                            );
-                            search.paint(rect, active, window, cx);
-                        }
+        // 2. Paint prose lines and inline RaTeX images aligned to the shared baseline.
+        for line in &layout.flow.lines {
+            let baseline = layout.baseline(line);
+            for item in &line.items {
+                let rect = item.bounds(baseline);
+                match item {
+                    PlacedItem::Text { shaped, .. } => {
+                        let _ = shaped.paint(
+                            rect.origin,
+                            rect.size.height,
+                            TextAlign::Left,
+                            None,
+                            window,
+                            cx,
+                        );
                     }
-                }
-            }
-            if let Some(sel) = self.selection.selection_for(self.text_id) {
-                for line in &flow.lines {
-                    if let Some((start_x, end_x)) = line_selection_x_span(line, &sel) {
-                        if end_x > start_x {
-                            let rect = Bounds {
-                                origin: point(px(ox + start_x), px(oy + line.top_y)),
-                                size: size(px(end_x - start_x), px(line.height)),
-                            };
-                            window.paint_quad(fill(rect, self.selection_bg));
-                        }
-                    }
-                }
-            }
-
-            // 2. Paint prose lines and inline RaTeX images aligned to the shared baseline.
-            for line in &flow.lines {
-                let baseline_y = oy + line.top_y + line.baseline_offset;
-                for item in &line.items {
-                    match item {
-                        PlacedItem::Text { shaped, x, .. } => {
-                            let lh = shaped.ascent + shaped.descent;
-                            let origin = point(px(ox + *x), px(baseline_y) - shaped.ascent);
-                            let _ = shaped.paint(origin, lh, TextAlign::Left, None, window, cx);
-                        }
-                        PlacedItem::MathImage {
-                            image,
-                            x,
-                            w,
-                            h,
-                            baseline_px,
-                            ..
-                        } => {
-                            let img_bounds = Bounds {
-                                origin: point(px(ox + *x), px(baseline_y - *baseline_px)),
-                                size: size(px(*w), px(*h)),
-                            };
-                            let _ = window.paint_image(
-                                img_bounds,
-                                img_bounds,
-                                Corners::default(),
-                                Arc::clone(image),
-                                0,
-                                false,
-                            );
-                        }
+                    PlacedItem::MathImage { image, .. } => {
+                        let _ = window.paint_image(
+                            rect,
+                            rect,
+                            Corners::default(),
+                            Arc::clone(image),
+                            0,
+                            false,
+                        );
                     }
                 }
             }
         }
 
-        // 3. Mouse interaction: drag selection, Shift+click, double/triple click, and link clicks.
-        let text_id = self.text_id;
-        let plain_text = self.plain_text.clone();
-        let selection_down = self.selection.clone();
-        let computed_down = Rc::clone(&self.computed);
-        let notify_down = Rc::clone(&self.on_selection_change);
-        let hitbox_down = prepaint.hitbox.clone();
-
-        window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble
-                || event.button != MouseButton::Left
-                || !hitbox_down.is_hovered(window)
-            {
-                return;
-            }
-            let flow_ref = computed_down.borrow();
-            let Some(flow) = flow_ref.as_ref() else {
-                return;
-            };
-            let hit_idx = position_to_byte_index(event.position, bounds, flow, plain_text.len());
-            let prev_visible = selection_down.has_selection();
-
-            if event.click_count >= 3 {
-                selection_down.set_selection(text_id, plain_text.clone(), 0, plain_text.len());
-                notify_down(window, cx);
-            } else if event.click_count == 2 {
-                let range = math_item_range_at(event.position, bounds, flow)
-                    .unwrap_or_else(|| word_range_at(&plain_text, hit_idx));
-                selection_down.set_selection(text_id, plain_text.clone(), range.start, range.end);
-                notify_down(window, cx);
-            } else if event.modifiers.shift && selection_down.active_id() == Some(text_id) {
-                if selection_down.extend_from_anchor(text_id, hit_idx) {
-                    notify_down(window, cx);
-                }
-            } else {
-                selection_down.begin_drag(text_id, plain_text.clone(), hit_idx, hit_idx);
-                if prev_visible {
-                    notify_down(window, cx);
-                }
-            }
-            cx.stop_propagation();
-        });
-
-        let selection_move = self.selection.clone();
-        let computed_move = Rc::clone(&self.computed);
-        let notify_move = Rc::clone(&self.on_selection_change);
-        let total_len_move = self.plain_text.len();
-
-        window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || !selection_move.is_dragging(text_id) {
-                return;
-            }
-            if event.pressed_button != Some(MouseButton::Left) {
-                selection_move.end_drag();
-                return;
-            }
-            let flow_ref = computed_move.borrow();
-            let Some(flow) = flow_ref.as_ref() else {
-                return;
-            };
-            let idx = position_to_byte_index(event.position, bounds, flow, total_len_move);
-            if selection_move.update_drag(text_id, idx) {
-                notify_move(window, cx);
-            }
-        });
-
-        let selection_up = self.selection.clone();
-        let links: Vec<(Bounds<Pixels>, Arc<str>)> = prepaint
-            .links
-            .iter()
-            .map(|l| (l.bounds, Arc::clone(&l.url)))
-            .collect();
-        let on_action = Rc::clone(&self.on_action);
-
-        window.on_mouse_event(move |event: &MouseUpEvent, phase, window, cx| {
-            if phase != DispatchPhase::Bubble || event.button != MouseButton::Left {
-                return;
-            }
-            let was_dragging_me = selection_up.is_dragging(text_id);
-            let is_click_without_drag =
-                was_dragging_me && selection_up.selection_for(text_id).is_none();
-            if was_dragging_me {
-                selection_up.end_drag();
-            }
-            if is_click_without_drag {
-                if let Some((_, url)) = links.iter().find(|(b, _)| b.contains(&event.position)) {
-                    on_action(RenderAction::OpenLink(url, window), cx);
-                    cx.stop_propagation();
-                }
-            }
-        });
+        // 3. Share the preview's drag, focus, multi-click and link handling.
+        let target = Target::new(
+            self.text_id,
+            Layout::Flow(Rc::clone(layout)),
+            &prepaint.hitbox,
+            std::mem::take(&mut self.link_ranges),
+            self.on_link_click.take(),
+        );
+        self.selection
+            .register(target, Some(Rc::clone(&self.on_selection_change)), window);
     }
 }
 
@@ -559,153 +430,167 @@ fn line_selection_x_span(line: &PlacedLine, sel: &Range<usize>) -> Option<(f32, 
     }
 }
 
-/// Maps a window-space pointer coordinate to the nearest UTF-8 byte index in `plain_text`.
-fn position_to_byte_index(
-    pos: Point<Pixels>,
-    bounds: Bounds<Pixels>,
-    flow: &ComputedFlow,
-    total_len: usize,
-) -> usize {
-    if flow.lines.is_empty() {
-        return 0;
-    }
-    let rel_x = f32::from(pos.x - bounds.origin.x);
-    let rel_y = f32::from(pos.y - bounds.origin.y);
-
-    if rel_y < 0.0 {
-        return 0;
-    }
-    if rel_y >= flow.height {
-        return total_len;
+impl FlowLayout {
+    pub(crate) fn len(&self) -> usize {
+        self.text.len()
     }
 
-    let line = flow
-        .lines
-        .iter()
-        .find(|l| rel_y >= l.top_y && rel_y < l.top_y + l.height)
-        .unwrap_or_else(|| flow.lines.last().unwrap());
-
-    if line.items.is_empty() {
-        return line.byte_start;
+    fn highlight_rects(&self, range: Range<usize>) -> impl Iterator<Item = Bounds<Pixels>> + '_ {
+        let lines = &self.flow.lines;
+        let first = lines.partition_point(|line| line.byte_end <= range.start);
+        let end = range.end;
+        lines[first..]
+            .iter()
+            .take_while(move |line| line.byte_start < end)
+            .filter_map(move |line| {
+                let (left, right) = line_selection_x_span(line, &range)?;
+                Some(Bounds::new(
+                    point(self.origin.x + px(left), self.origin.y + px(line.top_y)),
+                    size(px(right - left), px(line.height)),
+                ))
+            })
     }
 
-    for item in &line.items {
-        match item {
-            PlacedItem::Text {
-                shaped,
-                x,
-                byte_range,
-                ..
-            } => {
-                let w = f32::from(shaped.width);
-                if rel_x < *x {
-                    return byte_range.start;
+    fn baseline(&self, line: &PlacedLine) -> Point<Pixels> {
+        point(
+            self.origin.x,
+            self.origin.y + px(line.top_y + line.baseline_offset),
+        )
+    }
+
+    fn line_at(&self, y: Pixels) -> Option<&PlacedLine> {
+        let y = f32::from(y - self.origin.y);
+        let lines = &self.flow.lines;
+        let i = lines.partition_point(|l| l.top_y + l.height <= y);
+        lines.get(i).filter(|l| l.top_y <= y)
+    }
+
+    /// Tokens never straddle spans, so the first byte identifies the link
+    /// even on the right half of a formula where the caret snaps to its end.
+    pub(crate) fn link_byte(&self, pos: Point<Pixels>) -> Option<usize> {
+        let line = self.line_at(pos.y)?;
+        let baseline = self.baseline(line);
+        let range = line
+            .items
+            .iter()
+            .find(|item| item.bounds(baseline).contains(&pos))?
+            .byte_range();
+        (!range.is_empty()).then_some(range.start)
+    }
+
+    /// Maps a window-space pointer coordinate to the nearest formatted byte.
+    pub(crate) fn closest_byte(&self, pos: Point<Pixels>) -> usize {
+        let Some(line) = self.line_at(pos.y) else {
+            return if pos.y < self.origin.y { 0 } else { self.len() };
+        };
+        let rel_x = f32::from(pos.x - self.origin.x);
+
+        if line.items.is_empty() {
+            return line.byte_start;
+        }
+
+        for item in &line.items {
+            match item {
+                PlacedItem::Text {
+                    shaped,
+                    x,
+                    byte_range,
+                    ..
+                } => {
+                    let w = f32::from(shaped.width);
+                    if rel_x < *x {
+                        return byte_range.start;
+                    }
+                    if rel_x <= *x + w {
+                        let local = shaped.closest_index_for_x(px(rel_x - *x));
+                        return byte_range.start + local.min(byte_range.len());
+                    }
                 }
-                if rel_x <= *x + w {
-                    let local = shaped.closest_index_for_x(px(rel_x - *x));
-                    return byte_range.start + local.min(byte_range.len());
+                PlacedItem::MathImage {
+                    x, w, byte_range, ..
+                } => {
+                    if rel_x < *x {
+                        return byte_range.start;
+                    }
+                    if rel_x <= *x + *w {
+                        return if rel_x < *x + *w * 0.5 {
+                            byte_range.start
+                        } else {
+                            byte_range.end
+                        };
+                    }
                 }
             }
-            PlacedItem::MathImage {
-                x, w, byte_range, ..
-            } => {
-                if rel_x < *x {
-                    return byte_range.start;
+        }
+
+        line.byte_end
+    }
+
+    /// A double-click selects a whole formula (including its text fallback).
+    /// Don't let an adjacent identifier swallow it when there are no spaces.
+    pub(crate) fn word_range(&self, pos: Point<Pixels>, byte: usize) -> Range<usize> {
+        let mut prose = 0..self.len();
+        let y = f32::from(pos.y - self.origin.y);
+        'lines: for line in &self.flow.lines {
+            for item in &line.items {
+                if matches!(item, PlacedItem::Text { is_math: false, .. }) {
+                    continue;
                 }
-                if rel_x <= *x + *w {
-                    return if rel_x < *x + *w * 0.5 {
-                        byte_range.start
-                    } else {
-                        byte_range.end
-                    };
+                let range = item.byte_range();
+                if (range.start..=range.end).contains(&byte)
+                    && (line.top_y..line.top_y + line.height).contains(&y)
+                {
+                    let rect = item.bounds(self.baseline(line));
+                    if (rect.left()..=rect.right()).contains(&pos.x) {
+                        return range;
+                    }
+                }
+                if range.end <= byte {
+                    prose.start = range.end;
+                } else if range.start >= byte {
+                    prose.end = range.start;
+                    break 'lines;
                 }
             }
         }
+        let word = word_range_at(&self.text[prose.clone()], byte - prose.start);
+        prose.start + word.start..prose.start + word.end
     }
-
-    line.byte_end
 }
 
-/// If the pointer is directly over a rendered inline `MathImage`, returns its full byte range so
-/// double-clicking an inline formula selects the entire `$...$` expression cleanly.
-fn math_item_range_at(
-    pos: Point<Pixels>,
-    bounds: Bounds<Pixels>,
-    flow: &ComputedFlow,
-) -> Option<Range<usize>> {
-    let rel_x = f32::from(pos.x - bounds.origin.x);
-    let rel_y = f32::from(pos.y - bounds.origin.y);
-    let line = flow
-        .lines
-        .iter()
-        .find(|l| rel_y >= l.top_y && rel_y < l.top_y + l.height)?;
-    for item in &line.items {
-        if let PlacedItem::MathImage {
-            x, w, byte_range, ..
-        } = item
-        {
-            if rel_x >= *x && rel_x <= *x + *w {
-                return Some(byte_range.clone());
-            }
-        }
-    }
-    None
+struct FlowContent {
+    tokens: Vec<FlowToken>,
+    plain_text: SharedString,
+    link_ranges: Vec<Range<usize>>,
+    link_urls: Vec<Arc<str>>,
 }
 
-#[test]
-fn search_offsets_preserve_prose_after_rendered_formulas() {
-    let offsets = [(3..6, 3..10), (9..12, 13..22)];
-    assert_eq!(map_search_range(0..3, &offsets), 0..3);
-    assert_eq!(map_search_range(4..5, &offsets), 3..10);
-    assert_eq!(map_search_range(6..9, &offsets), 10..13);
-    assert_eq!(map_search_range(8..14, &offsets), 12..24);
-}
-
-fn map_search_range(range: Range<usize>, offsets: &[(Range<usize>, Range<usize>)]) -> Range<usize> {
-    let map = |index, end| {
-        let count = offsets.partition_point(|(src, _)| src.start < index);
-        if count == 0 {
-            return index;
-        }
-        let (src, dst) = &offsets[count - 1];
-        if index >= src.end {
-            dst.end + (index - src.end)
-        } else if end {
-            dst.end
-        } else {
-            dst.start
-        }
-    };
-    map(range.start, false)..map(range.end, true)
-}
-
-#[allow(clippy::too_many_arguments)]
 fn build_flow_tokens(
-    search_offsets: &mut Vec<(Range<usize>, Range<usize>)>,
-    block_ix: usize,
     spans: &[TextSpan],
-    font_size: f32,
+    theme: Theme,
+    body_font: &SharedString,
+    mono_font: &SharedString,
     base_weight: Option<FontWeight>,
     muted: bool,
-    ctx: &RenderContext,
-    gpui_cx: &mut App,
-) -> (Vec<FlowToken>, SharedString) {
+    mut entry_for: impl FnMut(&str) -> RichRenderEntry,
+) -> FlowContent {
     let mut tokens = Vec::with_capacity(spans.len() * 4);
     let mut plain = String::new();
+    let mut link_ranges = Vec::new();
+    let mut link_urls = Vec::new();
 
     for span in spans {
         if span.text.is_empty() {
             continue;
         }
+        let start = plain.len();
         if span.math {
-            let key =
-                RichRenderKey::new(RichKind::InlineMath, &span.text, ctx.theme.mode, font_size);
-            let entry = ctx.rich_entry(key, gpui_cx, |key| {
-                let source = Arc::from(span.text.as_ref());
-                RenderAction::RequestInlineMath(block_ix, key, source, font_size)
-            });
-
-            match entry {
+            // Match markdown::plain_text and search regardless of raster state.
+            // Selection converts complete formulas back to LaTeX only on copy.
+            let formatted = format_inline_math(&span.text);
+            plain.push_str(&formatted);
+            let byte_range = start..plain.len();
+            match entry_for(&span.text) {
                 RichRenderEntry::Ready {
                     image,
                     logical_w,
@@ -713,42 +598,24 @@ fn build_flow_tokens(
                     baseline_px,
                     ..
                 } => {
-                    let start = plain.len();
-                    plain.push('$');
-                    plain.push_str(&span.text);
-                    plain.push('$');
-                    let end = plain.len();
-                    // Search indexes formatted math, but selection copies the original LaTeX.
-                    if ctx.search.is_some() {
-                        let pos = search_offsets
-                            .last()
-                            .map_or(start, |(src, dst)| src.end + (start - dst.end));
-                        search_offsets
-                            .push((pos..pos + format_inline_math(&span.text).len(), start..end));
-                    }
                     tokens.push(FlowToken::MathImage {
                         image,
                         logical_w,
                         logical_h,
                         baseline_px,
-                        link: span.link.clone(),
-                        byte_range: start..end,
+                        byte_range,
                     });
                 }
                 RichRenderEntry::Pending | RichRenderEntry::Error(_) => {
                     // Clean borderless italic Unicode math fallback (never a grey code box).
-                    let formatted = format_inline_math(&span.text);
                     if !formatted.is_empty() {
-                        let start = plain.len();
-                        plain.push_str(&formatted);
-                        let end = plain.len();
                         let run = make_text_run(
                             formatted.len(),
                             span,
                             true,
-                            ctx.theme,
-                            &ctx.body_font,
-                            &ctx.mono_font,
+                            theme,
+                            body_font,
+                            mono_font,
                             base_weight,
                             muted,
                         );
@@ -756,29 +623,37 @@ fn build_flow_tokens(
                             text: SharedString::from(formatted),
                             run,
                             is_whitespace: false,
-                            link: span.link.clone(),
-                            byte_range: start..end,
+                            is_math: true,
+                            byte_range,
                         });
                     }
                 }
             }
-            continue;
+        } else {
+            push_prose_tokens(
+                &span.text,
+                span,
+                theme,
+                body_font,
+                mono_font,
+                base_weight,
+                muted,
+                &mut plain,
+                &mut tokens,
+            );
         }
-
-        push_prose_tokens(
-            &span.text,
-            span,
-            ctx.theme,
-            &ctx.body_font,
-            &ctx.mono_font,
-            base_weight,
-            muted,
-            &mut plain,
-            &mut tokens,
-        );
+        if let Some(url) = &span.link {
+            link_ranges.push(start..plain.len());
+            link_urls.push(Arc::clone(url));
+        }
     }
 
-    (tokens, SharedString::from(plain))
+    FlowContent {
+        tokens,
+        plain_text: SharedString::from(plain),
+        link_ranges,
+        link_urls,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -887,7 +762,7 @@ fn push_prose_tokens(
             text: SharedString::from(slice.to_string()),
             run,
             is_whitespace: is_ws,
-            link: span.link.clone(),
+            is_math: false,
             byte_range: b_start..b_end,
         });
     };
@@ -1054,7 +929,7 @@ fn layout_flow_tokens(
                 text,
                 run,
                 is_whitespace,
-                link,
+                is_math,
                 byte_range,
             } => {
                 // Trim leading spaces at the start of a wrapped line.
@@ -1085,7 +960,7 @@ fn layout_flow_tokens(
                 cur.items.push(PlacedItem::Text {
                     shaped: Box::new(shaped),
                     x,
-                    link: link.clone(),
+                    is_math: *is_math,
                     byte_range: byte_range.clone(),
                 });
             }
@@ -1094,7 +969,6 @@ fn layout_flow_tokens(
                 logical_w,
                 logical_h,
                 baseline_px,
-                link,
                 byte_range,
             } => {
                 let avail_for_math = if max_width.is_finite() {
@@ -1110,7 +984,11 @@ fn layout_flow_tokens(
                 let w = *logical_w * scale;
                 let h = *logical_h * scale;
                 let base = *baseline_px * scale;
-                let lead_pad = if cur.items.is_empty() { 0.0 } else { MATH_H_PAD };
+                let lead_pad = if cur.items.is_empty() {
+                    0.0
+                } else {
+                    MATH_H_PAD
+                };
                 let total_advance = lead_pad + w + MATH_H_PAD;
 
                 if !cur.items.is_empty() && cur.cursor_x + total_advance > max_width {
@@ -1122,7 +1000,11 @@ fn layout_flow_tokens(
                         byte_range.start,
                     );
                 }
-                let actual_lead = if cur.items.is_empty() { 0.0 } else { MATH_H_PAD };
+                let actual_lead = if cur.items.is_empty() {
+                    0.0
+                } else {
+                    MATH_H_PAD
+                };
                 let x = cur.cursor_x + actual_lead;
                 cur.ascent = cur.ascent.max(base);
                 cur.descent = cur.descent.max((h - base).max(0.0));
@@ -1133,7 +1015,6 @@ fn layout_flow_tokens(
                     w,
                     h,
                     baseline_px: base,
-                    link: link.clone(),
                     byte_range: byte_range.clone(),
                 });
             }
@@ -1142,7 +1023,13 @@ fn layout_flow_tokens(
 
     if !cur.items.is_empty() || lines.is_empty() {
         let end_off = cur.fallback_offset;
-        finish_line(&mut cur, &mut lines, &mut cursor_y, &mut widest_line, end_off);
+        finish_line(
+            &mut cur,
+            &mut lines,
+            &mut cursor_y,
+            &mut widest_line,
+            end_off,
+        );
     }
 
     ComputedFlow {
@@ -1150,5 +1037,152 @@ fn layout_flow_tokens(
         width: widest_line,
         height: cursor_y,
         lines,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mdview::markdown::plain_text;
+
+    fn image() -> Arc<RenderImage> {
+        let frame = image::Frame::new(image::RgbaImage::new(1, 1));
+        Arc::new(RenderImage::new(smallvec::smallvec![frame]))
+    }
+
+    #[test]
+    fn search_selection_and_link_ranges_never_depend_on_raster_state() {
+        let spans = [
+            TextSpan::plain("前"),
+            TextSpan {
+                math: true,
+                link: Some(Arc::from("one")),
+                ..TextSpan::plain(r"\sqrt{\pi}")
+            },
+            TextSpan::plain("and"),
+            TextSpan {
+                math: true,
+                ..TextSpan::plain("x^2")
+            },
+            TextSpan {
+                link: Some(Arc::from("two")),
+                ..TextSpan::plain("after")
+            },
+        ];
+        let expected = plain_text(&spans);
+        let font = SharedString::new_static("test");
+        let ready = RichRenderEntry::Ready {
+            image: image(),
+            logical_w: 20.,
+            logical_h: 10.,
+            baseline_px: 8.,
+            pixel_bytes: 4,
+        };
+        for entry in [
+            RichRenderEntry::Pending,
+            RichRenderEntry::Error("test".into()),
+            ready,
+        ] {
+            let flow = build_flow_tokens(&spans, Theme::light(), &font, &font, None, false, |_| {
+                entry.clone()
+            });
+            assert_eq!(&*flow.plain_text, expected.as_str());
+            assert_eq!(flow.tokens.len(), 5);
+            assert_eq!(
+                matches!(&flow.tokens[1], FlowToken::MathImage { .. }),
+                matches!(entry, RichRenderEntry::Ready { .. })
+            );
+            let parts: Vec<_> = flow
+                .tokens
+                .iter()
+                .map(|token| match token {
+                    FlowToken::Text {
+                        byte_range,
+                        is_math,
+                        text,
+                        ..
+                    } => {
+                        assert_eq!(&expected[byte_range.clone()], &**text);
+                        (&expected[byte_range.clone()], *is_math)
+                    }
+                    FlowToken::MathImage { byte_range, .. } => {
+                        (&expected[byte_range.clone()], true)
+                    }
+                    FlowToken::LineBreak { .. } => unreachable!(),
+                })
+                .collect();
+            assert_eq!(
+                parts,
+                [
+                    ("前", false),
+                    ("√π", true),
+                    ("and", false),
+                    ("x²", true),
+                    ("after", false)
+                ]
+            );
+            assert_eq!(&expected[flow.link_ranges[0].clone()], "√π");
+            assert_eq!(&expected[flow.link_ranges[1].clone()], "after");
+            assert_eq!(&*flow.link_urls[1], "two");
+        }
+    }
+
+    #[test]
+    fn rendered_math_snaps_to_edges_but_double_click_and_search_use_whole_box() {
+        let text = "prex²post";
+        let formula = "pre".len().."prex²".len();
+        let line = PlacedLine {
+            top_y: 0.,
+            height: 24.,
+            baseline_offset: 16.,
+            byte_start: 0,
+            byte_end: text.len(),
+            items: vec![PlacedItem::MathImage {
+                image: image(),
+                x: 20.,
+                w: 30.,
+                h: 12.,
+                baseline_px: 10.,
+                byte_range: formula.clone(),
+            }],
+        };
+        let layout = FlowLayout {
+            origin: point(px(100.), px(40.)),
+            text: text.into(),
+            flow: ComputedFlow {
+                max_width: 90.,
+                width: 90.,
+                height: 24.,
+                lines: vec![line],
+            },
+        };
+        let left = point(px(121.), px(51.));
+        let right = point(px(149.), px(51.));
+        assert_eq!(layout.closest_byte(left), formula.start);
+        assert_eq!(layout.closest_byte(right), formula.end);
+        assert_eq!(layout.closest_byte(point(px(125.), px(39.))), 0);
+        assert_eq!(layout.closest_byte(point(px(125.), px(65.))), text.len());
+        for pos in [left, right] {
+            assert_eq!(layout.word_range(pos, layout.closest_byte(pos)), formula);
+            assert_eq!(layout.link_byte(pos), Some(formula.start));
+        }
+        assert_eq!(layout.link_byte(point(px(130.), px(41.))), None);
+        assert_eq!(layout.link_byte(point(px(119.), px(51.))), None);
+        assert_eq!(
+            layout.word_range(point(px(119.), px(51.)), formula.start),
+            0..formula.start
+        );
+        assert_eq!(
+            layout.word_range(point(px(151.), px(51.)), formula.end),
+            formula.end..text.len()
+        );
+        let rect = Bounds::new(point(px(120.), px(40.)), size(px(30.), px(24.)));
+        assert_eq!(
+            layout
+                .highlight_rects(formula.start + 1..formula.end)
+                .next(),
+            Some(rect)
+        );
+        assert_eq!(layout.highlight_rects(formula.end..text.len()).next(), None);
     }
 }

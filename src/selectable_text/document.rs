@@ -4,8 +4,7 @@ use super::clamp_to_char_boundary;
 use crate::render::{
     selectable_block_index, selectable_text_id, table_cell_id, table_column_count,
 };
-use mdview::markdown::{plain_text, Block, Document, TableBlock, TextSpan};
-use std::borrow::Cow;
+use mdview::markdown::{format_inline_math, Block, Document, TableBlock, TextSpan};
 use std::ops::Range;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -54,10 +53,40 @@ impl Selection {
     }
 
     fn append(self, output: &mut String, id: u64, text: &str) {
-        let range = self.local_range(id, text.len());
-        let start = clamp_to_char_boundary(text, range.start);
-        let end = clamp_to_char_boundary(text, range.end);
-        output.push_str(&text[start..end]);
+        append_range(output, text, self.local_range(id, text.len()));
+    }
+
+    /// Endpoints count formatted UTF-8 bytes, never the length of the clipboard
+    /// representation. Only partially selected formulas copy as Unicode text.
+    fn append_spans(self, output: &mut String, id: u64, spans: &[TextSpan]) {
+        let mut range = self.local_range(id, usize::MAX);
+        for span in spans {
+            if range.is_empty() {
+                break;
+            }
+            // No need to format formulas in the fully selected middle of a
+            // document, or anywhere beyond the last endpoint.
+            if range.start == 0 && range.end == usize::MAX {
+                append_span(output, span);
+                continue;
+            }
+            let formatted;
+            let text = if span.math {
+                formatted = format_inline_math(&span.text);
+                formatted.as_str()
+            } else {
+                span.text.as_ref()
+            };
+            if range.start == 0 && range.end >= text.len() {
+                append_span(output, span);
+            } else if range.start < text.len() {
+                append_range(output, text, range.clone());
+            }
+            range.start = range.start.saturating_sub(text.len());
+            if range.end != usize::MAX {
+                range.end = range.end.saturating_sub(text.len());
+            }
+        }
     }
 
     fn append_table(self, output: &mut String, ix: usize, table: &TableBlock) {
@@ -79,7 +108,7 @@ impl Selection {
                 }
                 previous_row = Some(row);
                 if let Some(spans) = cells.get(col) {
-                    self.append(output, id, &span_text(spans));
+                    self.append_spans(output, id, spans);
                 }
             }
         }
@@ -108,9 +137,7 @@ impl Selection {
                 Block::Heading { spans, .. }
                 | Block::Paragraph { spans }
                 | Block::BlockQuote { spans, .. }
-                | Block::ListItem { spans, .. } => {
-                    ordered.append(&mut output, id, &span_text(spans))
-                }
+                | Block::ListItem { spans, .. } => ordered.append_spans(&mut output, id, spans),
                 // `full_code` would duplicate all subsequent chunks. Use the exact
                 // displayed slice, never the copy button, syntax runs or line numbers.
                 Block::CodeBlock(code) => {
@@ -145,10 +172,19 @@ impl Selection {
     }
 }
 
-fn span_text(spans: &[TextSpan]) -> Cow<'_, str> {
-    match spans {
-        [span] if !span.math => Cow::Borrowed(&span.text),
-        _ => Cow::Owned(plain_text(spans)),
+fn append_range(output: &mut String, text: &str, range: Range<usize>) {
+    let start = clamp_to_char_boundary(text, range.start);
+    let end = clamp_to_char_boundary(text, range.end);
+    output.push_str(&text[start..end]);
+}
+
+fn append_span(output: &mut String, span: &TextSpan) {
+    if span.math {
+        output.push('$');
+        output.push_str(&span.text);
+        output.push('$');
+    } else {
+        output.push_str(&span.text);
     }
 }
 
@@ -194,6 +230,50 @@ mod tests {
         assert_eq!(selection.range_for(at(0, 0).id, 7), Some(1..7));
         assert_eq!(selection.range_for(at(2, 0).id, 5), Some(0..5));
         assert_eq!(selection.range_for(at(5, 0).id, 6), None);
+    }
+
+    #[test]
+    fn math_copy_uses_formatted_offsets_but_preserves_complete_source() {
+        let doc = parse(r"前 $\sqrt{\pi}$ and $x^2$ 尾");
+        let copy = |start, end| {
+            Selection {
+                anchor: at(0, end),
+                head: at(0, start),
+            }
+            .copy(&doc)
+        };
+        let first = "前 ".len();
+        let second = "前 √π and ".len();
+        assert_eq!(
+            copy(first, first + "√π".len()).as_deref(),
+            Some(r"$\sqrt{\pi}$")
+        );
+        assert_eq!(
+            copy(first + "√".len(), second + 1).as_deref(),
+            Some("π and x")
+        );
+        assert_eq!(copy(second, second + "x²".len()).as_deref(), Some("$x^2$"));
+        assert_eq!(
+            copy(first, "前 √π and x² 尾".len()).as_deref(),
+            Some(r"$\sqrt{\pi}$ and $x^2$ 尾")
+        );
+    }
+
+    #[test]
+    fn formula_endpoints_and_intermediate_cells_copy_source_in_document_order() {
+        let doc = parse("Start $x^2$\n\nText $y_1$\n\n|A|B|\n|---|---|\n|$x^3$|值 $\\pi$ end|\n");
+        let selection = Selection {
+            anchor: Position {
+                id: table_cell_id(2, 1, 1, 2),
+                byte: "值 π".len(),
+            },
+            head: at(0, "Start ".len()),
+        };
+        assert_eq!(
+            selection.copy(&doc).as_deref(),
+            Some("$x^2$\n\nText $y_1$\n\nA\tB\n$x^3$\t值 $\\pi$")
+        );
+        assert_eq!(selection.ordered().copy(&doc), selection.copy(&doc));
     }
 
     #[test]

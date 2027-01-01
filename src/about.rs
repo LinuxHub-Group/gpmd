@@ -177,7 +177,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             rows: vec![
                 action(KeyAction::Find),
                 ShortcutRow {
-                    label: "Extend a preview selection across paragraphs, code and tables",
+                    label: "Extend a preview selection across paragraphs, inline equations, code and tables",
                     keys: vec!["Shift+Click".to_string()],
                 },
                 ShortcutRow {
