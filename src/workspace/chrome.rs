@@ -39,6 +39,12 @@ impl MdViewApp {
     pub(in crate::app) fn unsaved(&self) -> bool {
         self.tab().is_some_and(|t| t.dirty)
     }
+    pub(in crate::app) fn source_stats(&self, cx: &App) -> Option<(usize, usize)> {
+        let tab = self.tab().filter(|t| t.mode == View::Source)?;
+        let input = tab.input.as_ref()?.read(cx);
+        Some((input.line_count(), input.text().len()))
+    }
+
     pub(in crate::app) fn writing(&self) -> bool {
         self.view_mode() != View::Preview
     }
@@ -49,8 +55,12 @@ impl MdViewApp {
     }
 
     pub(in crate::app) fn show_headings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.outline.is_empty() {
+        if self.workspace.preview_stale {
+            self.refresh_preview(drafts::PreviewDemand::Headings, window, cx);
+        } else if !self.outline.is_empty() {
             self.present(dialogs::Dialog::Headings, window, cx);
+        } else {
+            self.set_transient_notice("No headings in this note", cx);
         }
     }
 
@@ -338,7 +348,7 @@ impl MdViewApp {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
             );
         }
-        if width >= 390. && !self.outline.is_empty() {
+        if width >= 390. && (!self.outline.is_empty() || self.workspace.preview_stale) {
             bar = bar.child(
                 tool("tools-outline", Icon::List, "Jump to heading")
                     .on_click(cx.listener(|this, _, window, cx| this.show_headings(window, cx))),

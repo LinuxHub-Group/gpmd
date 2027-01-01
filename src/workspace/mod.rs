@@ -198,6 +198,8 @@ pub(super) struct Workspace {
     recheck_task: Option<Task<()>>,
     dialog: Option<dialogs::Dialog>,
     preview_task: Option<Task<()>>,
+    pub(super) preview_stale: bool,
+    pub(super) preview_pending: Option<crate::note_input::ReadingTop>,
     pub(super) reading: reading::Reading,
 }
 
@@ -806,6 +808,7 @@ impl MdViewApp {
         }
         if let Some(top) = top {
             self.restore_reading(top, cx);
+            self.refresh_preview(drafts::PreviewDemand::Switch, window, cx);
         }
         cx.notify();
     }

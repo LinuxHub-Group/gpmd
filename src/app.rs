@@ -236,7 +236,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 
 ## Working with notes
 
-- **Read · Split · Source**: a single standalone note opens without a tab bar. The top line marks the current tab. Use the switch on the right to change views; in very narrow panes, click the single view icon to cycle. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Scroll either pane to guide the other. Switching views keeps your reading position without moving an existing selection. Unsaved notes show **M** in the sidebar and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note.
+- **Read · Split · Source**: a single standalone note opens without a tab bar. The top line marks the current tab. Use the switch on the right to change views; in very narrow panes, click the single view icon to cycle. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Scroll either pane to guide the other. Switching views keeps your reading position without moving an existing selection. Source shows live lines and size; open the heading picker or return to Split or Read to refresh the preview. Unsaved notes show **M** in the sidebar and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note.
 - **Find connections**: click the magnifier beside **+** on the root folder to search file names and paths. Choose **View → Find in Files** to search the saved text of Markdown notes across the folder. The inline menu also offers Tags and Backlinks. An empty Name or Text field keeps the folder tree visible. In **Text**, turn off **Aa** to ignore case. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with **View → Back / Forward** or `Alt+Left` and `Alt+Right`.
 - **Collect material**: paste text into a writable `.md` note. Open its folder as a library to paste screenshots or drop local images. Only referenced images go into `assets/` on save. Use the bottom-left table button in Split or Source for copied TSV cells.
 - **Recovery**: **File → Recovery** groups Drafts, History and Trash by path. Expand a note for older copies. History shows pre-save versions, with times in UTC and changes in note size. **Dismiss** hides the earlier-draft reminder for this tab without deleting anything. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
@@ -1170,6 +1170,8 @@ impl MdViewApp {
         self.preview = None;
         self.current_path = path;
         self.workspace.reading = Default::default();
+        self.workspace.preview_stale = false;
+        self.workspace.preview_pending = None;
         self.workspace.lines = loaded.lines;
         self.estimated_item_height = estimated_h;
 
@@ -2786,7 +2788,7 @@ impl MdViewApp {
                         "Jump to Heading…",
                         None,
                         false,
-                        !self.outline.is_empty(),
+                        !self.outline.is_empty() || self.workspace.preview_stale,
                         self.theme,
                         cx.listener(|this, _, window, cx| this.show_headings(window, cx)),
                     ))
@@ -3384,6 +3386,8 @@ impl MdViewApp {
                 ),
                 Preview::Unsupported(_) => ("Preview unavailable".into(), None),
             }
+        } else if let Some((lines, bytes)) = self.source_stats(cx) {
+            (format!("{lines} lines · {}", format_byte_size(bytes)), None)
         } else {
             let stats = &self.document.stats;
             let size_label = format_byte_size(stats.byte_len);
@@ -3684,6 +3688,20 @@ impl MdViewApp {
     }
 
     fn render_document_canvas(&self, cx: &mut Context<Self>) -> AnyElement {
+        if self.workspace.preview_pending.is_some() {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .bg(hsla_from_rgb(self.theme.markdown.canvas_bg))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(hsla_from_rgb(self.theme.markdown.text_muted))
+                .child("Updating preview…")
+                .into_any_element();
+        }
         let chrome = self.theme.chrome;
         let md = self.theme.markdown;
         let doc = Arc::clone(&self.document);

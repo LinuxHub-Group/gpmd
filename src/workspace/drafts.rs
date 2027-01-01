@@ -113,6 +113,45 @@ fn stale_draft_jobs_cannot_write_discard_or_authorize_close() {
     assert_eq!(std::fs::read_to_string(path).unwrap(), "before");
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum PreviewDemand {
+    Edit,
+    Switch,
+    Headings,
+}
+
+impl PreviewDemand {
+    fn delay(self, stale: bool, mode: View) -> Option<Duration> {
+        if !stale || (mode == View::Source && !matches!(self, Self::Headings)) {
+            return None;
+        }
+        Some(if matches!(self, Self::Edit) {
+            Duration::from_millis(160)
+        } else {
+            Duration::ZERO
+        })
+    }
+}
+
+#[test]
+fn source_typing_defers_parsing_until_the_document_is_needed() {
+    use PreviewDemand::*;
+    for mode in [View::Source, View::Split, View::Preview] {
+        for request in [Edit, Switch, Headings] {
+            assert_eq!(request.delay(false, mode), None);
+        }
+        assert_eq!(Headings.delay(true, mode), Some(Duration::ZERO));
+    }
+    assert_eq!(Edit.delay(true, View::Source), None);
+    assert_eq!(Switch.delay(true, View::Source), None);
+    assert_eq!(
+        Edit.delay(true, View::Split),
+        Some(Duration::from_millis(160))
+    );
+    assert_eq!(Switch.delay(true, View::Split), Some(Duration::ZERO));
+    assert_eq!(Switch.delay(true, View::Preview), Some(Duration::ZERO));
+}
+
 impl MdViewApp {
     pub(super) fn note_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.status_notice.as_deref() == Some("Saved") {
@@ -125,8 +164,7 @@ impl MdViewApp {
         tab.dirty = input.read(cx).text() != tab.base().text.as_ref();
         let revision = tab.gate.revision.fetch_add(1, Ordering::AcqRel) + 1;
         let gate = tab.gate.clone();
-        let path = tab.path.clone();
-        let target = path.clone();
+        let target = tab.path.clone();
         if !tab.dirty {
             tab.backup_task = None;
             tab.backup_error = None;
@@ -178,42 +216,73 @@ impl MdViewApp {
                 });
             }));
         }
-        // Reparse after typing settles, including in Source so the outline and
-        // statistics stay current. Never queue a new parse per keypress.
+        // The draft timer above is independent of preview demand. Source-only
+        // typing must not snapshot and parse the entire file just for the UI.
+        self.workspace.preview_stale = true;
+        self.refresh_preview(PreviewDemand::Edit, window, cx);
+        self.update_window_title(window);
+        cx.notify();
+    }
+
+    pub(super) fn refresh_preview(
+        &mut self,
+        demand: PreviewDemand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.workspace.preview_task = None;
+        let Some(delay) = demand.delay(self.workspace.preview_stale, self.view_mode()) else {
+            return;
+        };
+        let Some(tab) = self.tab() else { return };
+        let Some(input) = tab.input.clone() else {
+            return;
+        };
+        let gate = tab.gate.clone();
+        let revision = gate.revision.load(Ordering::Acquire);
+        let path = tab.path.clone();
         let font = self.config.font_size;
         let width = self.config.content_max_width;
         self.workspace.preview_task = Some(cx.spawn_in(window, async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(160))
-                .await;
+            if !delay.is_zero() {
+                cx.background_executor().timer(delay).await;
+            }
+            if gate.revision.load(Ordering::Acquire) != revision {
+                return;
+            }
             let text = input.read_with(cx, |input, _| input.text().to_owned());
             let parsed = cx
                 .background_executor()
                 .spawn(async move { LoadedDocument::parse(&text, font, width) })
                 .await;
             let _ = this.update_in(cx, |view, window, cx| {
-                if view.current_path.as_ref() == Some(&path)
-                    && view.tab().is_some_and(|t| t.input.as_ref() == Some(&input))
+                if !view.workspace.preview_stale
+                    || !view.tab().is_some_and(|tab| {
+                        tab.path == path
+                            && tab.input.as_ref() == Some(&input)
+                            && Arc::ptr_eq(&tab.gate, &gate)
+                            && gate.revision.load(Ordering::Acquire) == revision
+                    })
                 {
-                    let error = view.error_banner.take();
-                    view.apply_loaded_document(parsed, Some(path), None, window, cx);
-                    // Keep the edited block in view without continually linking
-                    // the panes' scroll positions during independent reading.
-                    if view.view_mode() == View::Split
-                        && view.source_focused(window, cx)
-                        && !view.workspace.lines.is_empty()
-                    {
-                        let line = input.read(cx).line();
-                        view.list_state
-                            .scroll_to_reveal_item(block_for_line(&view.workspace.lines, line));
-                    }
-                    view.error_banner = error;
-                    cx.notify();
+                    return;
                 }
+                let top = if view.view_mode() == View::Split && view.source_focused(window, cx) {
+                    input.read(cx).reading_top()
+                } else {
+                    view.reading_top(cx)
+                };
+                let error = view.error_banner.take();
+                view.apply_loaded_document(parsed, Some(path), None, window, cx);
+                view.error_banner = error;
+                if view.view_mode() != View::Source {
+                    view.restore_preview(top, cx);
+                }
+                if matches!(demand, PreviewDemand::Headings) && !view.modal() {
+                    view.show_headings(window, cx);
+                }
+                cx.notify();
             });
         }));
-        self.update_window_title(window);
-        cx.notify();
     }
 
     pub(in crate::app) fn save_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {

@@ -159,6 +159,10 @@ impl NoteInput {
     pub fn line(&self) -> usize {
         1 + self.doc.line(self.doc.part(self.doc.sel.head))
     }
+    pub fn line_count(&self) -> usize {
+        self.doc.line(self.doc.count() - 1) + 1
+            - usize::from(self.text().ends_with('\n') || self.text().is_empty())
+    }
     pub fn reading_top(&self) -> ReadingTop {
         self.view.reading_top(&self.doc)
     }

@@ -59,7 +59,11 @@ impl MdViewApp {
     }
 
     pub(super) fn reading_top(&self, cx: &App) -> ReadingTop {
-        if let Some(top) = self.workspace.reading.restoring {
+        if let Some(top) = self
+            .workspace
+            .preview_pending
+            .or(self.workspace.reading.restoring)
+        {
             return top;
         }
         if self.view_mode() == View::Source
@@ -108,21 +112,30 @@ impl MdViewApp {
         if self.view_mode() != View::Preview {
             self.position_source(top, cx);
         }
+        self.workspace.preview_pending = None;
         if self.view_mode() != View::Source {
-            self.position_preview(top);
-            self.workspace.reading.restoring = Some(top);
-            self.workspace.reading.settle = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(120))
-                    .await;
-                let _ = this.update(cx, |view, cx| {
-                    if let Some(top) = view.workspace.reading.restoring.take() {
-                        view.position_preview(top);
-                        cx.notify();
-                    }
-                });
-            }));
+            if self.workspace.preview_stale {
+                self.workspace.preview_pending = Some(top);
+            } else {
+                self.restore_preview(top, cx);
+            }
         }
+    }
+
+    pub(super) fn restore_preview(&mut self, top: ReadingTop, cx: &mut Context<Self>) {
+        self.position_preview(top);
+        self.workspace.reading.restoring = Some(top);
+        self.workspace.reading.settle = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if let Some(top) = view.workspace.reading.restoring.take() {
+                    view.position_preview(top);
+                    cx.notify();
+                }
+            });
+        }));
     }
 
     fn follow_leader(&self, cx: &mut Context<Self>) {
@@ -145,6 +158,15 @@ impl MdViewApp {
     pub(super) fn pane_scrolled(&mut self, source: bool, cx: &mut Context<Self>) {
         // This can run in the ListState wheel handler while GPUI still holds
         // a mutable borrow of the list. Only inspect the list in the timer.
+        if self.workspace.preview_pending.is_some() {
+            if source {
+                self.workspace.preview_pending = self
+                    .tab()
+                    .and_then(|tab| tab.input.as_ref())
+                    .map(|i| i.read(cx).reading_top());
+            }
+            return;
+        }
         if self.view_mode() != View::Split {
             self.workspace.reading = Reading::default();
             return;

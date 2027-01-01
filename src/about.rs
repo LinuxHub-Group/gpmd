@@ -97,7 +97,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             rows: vec![
                 action(KeyAction::CycleView),
                 ShortcutRow {
-                    label: "Split: scroll either pane to guide the other. Views keep your place.",
+                    label: "Split: scroll either pane. Source refreshes headings on demand.",
                     keys: Vec::new(),
                 },
                 ShortcutRow {
