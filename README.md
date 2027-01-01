@@ -152,6 +152,8 @@ cargo clippy --all-targets -- -D warnings
 cargo test --release --lib benchmark_markdown_parse -- --ignored --nocapture
 ```
 
+For reproducible offline fixtures and separate timings for parsing, outlines, layout estimates and edits, see the [native reading benchmark](docs/reading-bench.md). It does not measure GPUI rendering or desktop startup.
+
 ## Roadmap & Non-Goals
 
 ### Non-Goals

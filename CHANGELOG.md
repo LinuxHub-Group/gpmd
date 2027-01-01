@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Developer tooling: generate four offline reading fixtures and measure the Markdown parser, heading index, height estimate and editor buffer independently of GPUI.
 - Keep your reading position when switching Read / Split / Source. Scrolling either Split pane now guides the other using source lines and measured block heights, without selecting text or moving the caret.
 - Open TXT, source files, logs and other plain text in read-only tabs with literal rendering, syntax highlighting for known languages, selection, copy, wrapping and Find. UTF-8 and BOM-marked UTF-16 are supported.
 - View PNG, JPEG, GIF, WebP and BMP as fitted still images. File previews support relative links, navigation, manual reload and lazy session restore, without enabling note editing or adding files to full-text scans. Unsupported content offers an explicit external-open action.
