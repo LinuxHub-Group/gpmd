@@ -4,7 +4,7 @@
 
 use super::{
     absolute, child_name, create_file, dir_of, inside, markdown, open_file, require, Dir, Snapshot,
-    MAX_NOTE,
+    MAX_ATTACHMENTS, MAX_ATTACHMENT_BYTES, MAX_NOTE,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,7 +17,6 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use tempfile::NamedTempFile;
 
-const ASSET_LIMIT: usize = 16 * 1024 * 1024;
 const HEADER_LIMIT: usize = 64 * 1024;
 const CORRUPT: &str = "Damaged or changed recovery record";
 const FULL: &str = "Local recovery storage is full. Original and existing drafts kept.";
@@ -55,6 +54,7 @@ pub struct Record {
     pub kind: Kind,
     pub modified: SystemTime,
     note_bytes: usize,
+    has_pdf: bool,
     name: String,
     digest: String,
     size: u64,
@@ -64,6 +64,12 @@ impl Record {
     /// Original note payload, excluding the recovery envelope and staged assets.
     pub fn note_bytes(&self) -> usize {
         self.note_bytes
+    }
+
+    /// Derived from the listed asset names, not PDF-like links in the note.
+    /// Restore rechecks this flag against the verified record before writing.
+    pub fn has_pdf(&self) -> bool {
+        self.has_pdf
     }
 }
 
@@ -75,30 +81,71 @@ struct Header {
     assets: Vec<(String, usize)>,
 }
 
+impl Header {
+    // Only for verified bodies: check_assets and the total length check bound
+    // each slice before either payload validation or exclusive publication.
+    fn payloads<'a>(&'a self, body: &'a [u8]) -> impl Iterator<Item = (&'a str, &'a [u8])> {
+        let mut offset = self.len;
+        self.assets.iter().map(move |(key, len)| {
+            let start = offset;
+            offset += len;
+            (key.as_str(), &body[start..offset])
+        })
+    }
+}
+
+fn is_pdf(key: &str) -> bool {
+    key.rsplit_once('.')
+        .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("pdf"))
+}
+
+fn check_payload(key: &str, bytes: &[u8]) -> Result<()> {
+    if is_pdf(key) {
+        super::validate_pdf(bytes)?;
+    }
+    Ok(())
+}
+
 fn check_assets<'a>(assets: impl Iterator<Item = (&'a str, usize)>) -> Result<usize> {
     let mut seen = Vec::new();
     let mut total: usize = 0;
     for (key, len) in assets {
         let name = key
             .strip_prefix("assets/")
-            .ok_or_else(|| io::Error::other("Invalid image path"))?;
+            .ok_or_else(|| io::Error::other("Invalid attachment path"))?;
         child_name(name)?;
         let lower = name.to_ascii_lowercase();
         require(
-            lower
-                .rsplit_once('.')
-                .is_some_and(|(_, ext)| matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "webp"))
-                && !seen.contains(&lower),
-            "Invalid or duplicate draft image",
+            lower.rsplit_once('.').is_some_and(|(_, ext)| {
+                matches!(ext, "png" | "jpg" | "jpeg" | "gif" | "webp" | "pdf")
+            }) && !seen.contains(&lower),
+            "Invalid or duplicate draft attachment",
         )?;
         seen.push(lower);
         total = total.saturating_add(len);
         require(
-            seen.len() <= 32 && total <= ASSET_LIMIT,
-            "Draft images exceed 32 items or 16 MiB",
+            seen.len() <= MAX_ATTACHMENTS && total <= MAX_ATTACHMENT_BYTES,
+            "Draft attachments exceed 32 items or 16 MiB",
         )?;
     }
     Ok(total)
+}
+
+// Validate before opening (and possibly creating) the recovery store.
+#[derive(Default)]
+struct CheckedAssets<'a> {
+    files: &'a [(&'a str, &'a [u8])],
+    total: usize,
+}
+
+impl<'a> CheckedAssets<'a> {
+    fn new(files: &'a [(&'a str, &'a [u8])]) -> Result<Self> {
+        let total = check_assets(files.iter().map(|(key, b)| (*key, b.len())))?;
+        for (key, bytes) in files {
+            check_payload(key, bytes)?;
+        }
+        Ok(Self { files, total })
+    }
 }
 
 pub(super) fn unique() -> String {
@@ -286,12 +333,16 @@ impl Store {
                 .chain_update(&body)
                 .finalize();
             require(body.len() == len && hex(&actual) == digest, CORRUPT)?;
+            for (key, bytes) in header.payloads(&body) {
+                check_payload(key, bytes)?;
+            }
         }
         let record = Record {
             path: header.path.clone(),
             kind: header.kind,
             modified: meta.modified()?,
             note_bytes: header.len,
+            has_pdf: header.assets.iter().any(|(key, _)| is_pdf(key)),
             name: name.to_owned(),
             digest: digest.to_owned(),
             size: meta.len(),
@@ -301,13 +352,7 @@ impl Store {
 
     fn checked(&self, record: &Record) -> Result<(Header, Vec<u8>)> {
         let (current, header, body) = self.read(&record.name, true)?;
-        require(
-            current.path == record.path
-                && current.kind == record.kind
-                && current.digest == record.digest
-                && current.modified == record.modified,
-            CORRUPT,
-        )?;
+        require(current == *record, CORRUPT)?;
         Ok((header, body))
     }
 
@@ -367,7 +412,7 @@ impl Store {
     }
 
     pub(super) fn archive(&self, path: &Path, kind: Kind, data: &[u8]) -> Result<()> {
-        self.put(path, kind, &unique(), data, &[])
+        self.put(path, kind, &unique(), data, CheckedAssets::default())
             .map_err(|e| super::fsutil::storage_error("Cannot archive the original note", e))
     }
 
@@ -377,14 +422,14 @@ impl Store {
         kind: Kind,
         slot: &str,
         data: &[u8],
-        assets: &[(&str, &[u8])],
+        assets: CheckedAssets<'_>,
     ) -> Result<()> {
-        let total = check_assets(assets.iter().map(|(key, b)| (*key, b.len())))?;
+        let CheckedAssets { files, total } = assets;
         let header = Header {
             path: path.to_owned(),
             kind,
             len: data.len(),
-            assets: assets
+            assets: files
                 .iter()
                 .map(|(s, b)| (s.to_string(), b.len()))
                 .collect(),
@@ -396,8 +441,8 @@ impl Store {
             "Recovery record too large",
         )?;
         let mut hash = Sha256::new().chain_update(&line).chain_update(data);
-        for (_, image) in assets {
-            hash.update(image);
+        for (_, bytes) in files {
+            hash.update(bytes);
         }
         let digest = hex(&hash.finalize());
         let name = filename(path, kind, slot);
@@ -405,8 +450,8 @@ impl Store {
         writeln!(temp, "{digest}")?;
         temp.write_all(&line)?;
         temp.write_all(data)?;
-        for (_, image) in assets {
-            temp.write_all(image)?;
+        for (_, bytes) in files {
+            temp.write_all(bytes)?;
         }
         temp.as_file().sync_all()?;
         // A staging failure (e.g. disk full) should not roll off old history.
@@ -432,7 +477,13 @@ fn quota_can_roll_history_but_never_evicts_drafts_or_trash() {
     let store = Store::open().unwrap();
     for kind in [Kind::Draft, Kind::Trash, Kind::History] {
         store
-            .put(&root.join("n.md"), kind, &unique(), b"keep", &[])
+            .put(
+                &root.join("n.md"),
+                kind,
+                &unique(),
+                b"keep",
+                CheckedAssets::default(),
+            )
             .unwrap();
         // Simulate a reservation consuming the entire quota, without writing
         // gigabytes of test data. Only history may evict to accommodate it.
@@ -491,7 +542,9 @@ fn damaged_records_consume_quota_but_are_not_evicted_or_overwritten() {
     let slot = unique();
     let path = |kind| store.dir.location().join(filename(&note, kind, &slot));
     fs::write(path(Kind::Draft), b"broken").unwrap();
-    assert!(store.put(&note, Kind::Draft, &slot, b"new", &[]).is_err());
+    assert!(store
+        .put(&note, Kind::Draft, &slot, b"new", CheckedAssets::default())
+        .is_err());
     assert_eq!(fs::read(path(Kind::Draft)).unwrap(), b"broken");
 
     fs::write(path(Kind::History), b"bad").unwrap();
@@ -547,6 +600,7 @@ pub fn backup_draft(
     let path = absolute(path)?;
     base.check_path(&path)?;
     let bytes = base.encode(text)?;
+    let assets = CheckedAssets::new(assets)?;
     Store::open()?.put(&path, Kind::Draft, &base.slot, &bytes, assets)
 }
 
@@ -611,7 +665,7 @@ pub fn recovery(root: &Path) -> Result<Vec<Record>> {
     Ok(records)
 }
 
-fn restore_images(parent: &Path, header: &Header, body: &[u8]) -> Result<()> {
+fn restore_assets(parent: &Path, header: &Header, body: &[u8]) -> Result<()> {
     if header.assets.is_empty() {
         return Ok(());
     }
@@ -625,20 +679,17 @@ fn restore_images(parent: &Path, header: &Header, body: &[u8]) -> Result<()> {
         }
     }
     let dir = Dir::open(&location)?;
-    let mut offset = header.len;
     let mut missing = Vec::new();
-    for (key, len) in &header.assets {
+    for (key, data) in header.payloads(body) {
         let dest = parent.join(key);
-        let data = &body[offset..offset + len];
-        offset += len;
         match open_file(&dir.child(&dest)?, false) {
             Err(err) if err.kind() == io::ErrorKind::NotFound => missing.push((dest, data)),
             Err(err) => return Err(err),
             Ok((mut file, _)) => {
                 // Reuse identical assets from a prior restore, never clobber
-                // an unrelated image. Preflight the whole set before writing.
+                // an unrelated file. Preflight the whole set before writing.
                 super::verify_bytes(&mut file, data).map_err(|_| {
-                    io::Error::other("A different image already exists at the recovery destination")
+                    io::Error::other("A different file already exists at the recovery destination")
                 })?;
             }
         }
@@ -662,7 +713,7 @@ pub fn restore(root: &Path, record: &Record) -> Result<PathBuf> {
         }
         result => result?,
     };
-    restore_images(&parent, &header, &body)?;
+    restore_assets(&parent, &header, &body)?;
     let stem = original
         .file_stem()
         .and_then(|s| s.to_str())

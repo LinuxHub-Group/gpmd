@@ -777,7 +777,7 @@ impl MdViewApp {
                         cx.notify();
                     }
                     InputEvent::PasteImage(image) => {
-                        this.stage_image(Some(image.clone()), None, window, cx)
+                        this.stage_attachment(Some(image.clone()), None, window, cx)
                     }
                     InputEvent::Submit => {}
                 }

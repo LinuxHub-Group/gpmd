@@ -1,4 +1,4 @@
-//! Clipboard text is synchronous. Stage, validate and publish images on a worker.
+//! Clipboard text is synchronous. Stage, validate and publish attachments on a worker.
 
 #[cfg(any(windows, test))]
 mod formats;
@@ -11,7 +11,8 @@ mod tests;
 mod windows;
 
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
-use pulldown_cmark::{Event, Options, Parser, Tag};
+use mdview::vault::{self, MAX_ATTACHMENT_BYTES as MAX_BYTES};
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
 use std::collections::HashMap;
 use std::fmt;
 use std::hash::{BuildHasher, RandomState};
@@ -19,7 +20,6 @@ use std::io::{self, Cursor};
 use std::path::Path;
 use std::sync::Arc;
 
-const MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_PIXELS: u64 = 24 * 1024 * 1024;
 const MAX_FRAMES: usize = 512;
 const MAX_DECODED_BYTES: u64 = 128 * 1024 * 1024;
@@ -153,8 +153,29 @@ impl fmt::Debug for Attachment {
 }
 
 impl Attachment {
+    fn new(prefix: &str, ext: &str, bytes: Vec<u8>) -> Self {
+        let random = RandomState::new();
+        let url = format!(
+            "assets/{prefix}-{:016x}{:016x}.{ext}",
+            random.hash_one(0),
+            random.hash_one(1)
+        );
+        Self {
+            url,
+            bytes: bytes.into(),
+        }
+    }
+
+    pub fn is_pdf(&self) -> bool {
+        self.url.ends_with(".pdf")
+    }
+
     pub fn markdown(&self) -> String {
-        format!("![image]({})", self.url)
+        if self.is_pdf() {
+            format!("[PDF]({})", self.url)
+        } else {
+            format!("![image]({})", self.url)
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -185,6 +206,46 @@ pub fn from_file(path: &Path) -> io::Result<Attachment> {
         _ => return Err(io::Error::other("Drop a PNG, JPEG, GIF or WebP file")),
     };
     stage(storage::read_file(path)?, format)
+}
+
+// Reject URLs and network/device namespaces lexically, before any filesystem
+// lookup. On Windows even a relative path could inherit a UNC working folder.
+fn local_pdf_path(path: &Path) -> bool {
+    let Some(raw) = path.to_str() else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        path.is_absolute()
+            && !raw.contains("://")
+            && matches!(path.components().next(), Some(Component::Prefix(p))
+                if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_)))
+    }
+    #[cfg(not(windows))]
+    {
+        !raw.starts_with('\\')
+            && !raw.starts_with("//")
+            && !raw.starts_with("/\\")
+            && !raw.split('/').next().unwrap_or_default().contains(':')
+    }
+}
+
+/// Explicit file import only; never route PDF data through the image decoder.
+pub fn from_pdf_file(path: &Path) -> io::Result<Attachment> {
+    if !local_pdf_path(path)
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf"))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Drop a local .pdf file",
+        ));
+    }
+    let bytes = vault::read_preview_bytes(path, MAX_BYTES)?;
+    vault::validate_pdf(&bytes)?;
+    Ok(Attachment::new("pdf", "pdf", bytes))
 }
 
 // GPUI 0.3 enables these raster codecs on our existing image dependency.
@@ -333,16 +394,7 @@ fn stage(mut bytes: Vec<u8>, format: ImageFormat) -> io::Result<Attachment> {
             }
         }
     };
-    let random = RandomState::new();
-    let url = format!(
-        "assets/image-{:016x}{:016x}.{ext}",
-        random.hash_one(0),
-        random.hash_one(1)
-    );
-    Ok(Attachment {
-        url,
-        bytes: bytes.into(),
-    })
+    Ok(Attachment::new("image", ext, bytes))
 }
 
 /// Match actual Markdown destinations, including reference links and edited
@@ -359,18 +411,34 @@ pub fn referenced<'a>(text: &str, pending: &'a [Attachment]) -> Vec<&'a Attachme
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
         | Options::ENABLE_MATH;
+    let mut images = 0usize;
     for event in Parser::new_ext(mdview::markdown::strip_frontmatter(text), options) {
-        if let Event::Start(Tag::Image { dest_url, .. } | Tag::Link { dest_url, .. }) = event {
-            let path = dest_url.split(['?', '#']).next().unwrap_or_default();
-            let Ok(url) = percent_encoding::percent_decode_str(path).decode_utf8() else {
+        let dest_url = match event {
+            Event::Start(Tag::Image { dest_url, .. }) => {
+                images += 1;
+                dest_url
+            }
+            Event::End(TagEnd::Image) => {
+                images -= 1;
                 continue;
-            };
-            let url = url.strip_prefix("./").unwrap_or(&url);
-            if let Some(asset) = remaining.remove(url) {
-                result.push(asset);
-                if remaining.is_empty() {
-                    break;
-                }
+            }
+            Event::Start(Tag::Link { dest_url, .. }) => dest_url,
+            _ => continue,
+        };
+        let path = dest_url.split(['?', '#']).next().unwrap_or_default();
+        let Ok(url) = percent_encoding::percent_decode_str(path).decode_utf8() else {
+            continue;
+        };
+        let url = url.strip_prefix("./").unwrap_or(&url);
+        // An image destination or even a link inside its alt text is not a
+        // usable PDF link. Leave it pending for a later ordinary link.
+        if images != 0 && remaining.get(url).is_some_and(|a| a.is_pdf()) {
+            continue;
+        }
+        if let Some(asset) = remaining.remove(url) {
+            result.push(asset);
+            if remaining.is_empty() {
+                break;
             }
         }
     }
@@ -387,6 +455,11 @@ pub fn materialize(note: &Path, text: &str, pending: &[Attachment]) -> io::Resul
     let assets = referenced(text, pending);
     if assets.is_empty() {
         return Ok(());
+    }
+    if assets.len() > vault::MAX_ATTACHMENTS
+        || assets.iter().map(|a| a.len()).sum::<usize>() > MAX_BYTES
+    {
+        return Err(io::Error::other("Attachments exceed 32 items or 16 MiB"));
     }
     storage::publish(note, &assets)
 }

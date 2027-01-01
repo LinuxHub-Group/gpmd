@@ -238,7 +238,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 
 - **Read · Split · Source**: a single standalone note opens without a tab bar. The top line marks the current tab. Use the switch on the right to change views; in very narrow panes, click the single view icon to cycle. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Scroll either pane to guide the other. Switching views keeps your reading position without moving an existing selection. Source shows live lines and size; open the heading picker or return to Split or Read to refresh the preview. Unsaved notes show **M** in the sidebar and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note, even while its preview is updating.
 - **Find connections**: click the magnifier beside **+** on the root folder to search file names and paths. Choose **View → Find in Files** to search the saved text of Markdown notes across the folder. The inline menu also offers Tags and Backlinks. An empty Name or Text field keeps the folder tree visible. In **Text**, turn off **Aa** to ignore case. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with **View → Back / Forward** or `Alt+Left` and `Alt+Right`.
-- **Collect material**: paste text into a writable `.md` note. On Windows, `Ctrl+V` converts supported web selections and spreadsheet tables to Markdown. Use `Ctrl+Shift+V` for plain text. Open its folder as a library to paste screenshots or drop local images. Only referenced images go into `assets/` on save. Use the bottom-left table button in Split or Source for copied TSV cells.
+- **Collect material**: paste text into a writable `.md` note. On Windows, `Ctrl+V` converts supported web selections and spreadsheet tables to Markdown. Use `Ctrl+Shift+V` for plain text. Open its folder as a library to paste screenshots or drop local images. Drag a PDF into the source pane to insert a link. Only referenced attachments go into `assets/` on save. Open a saved PDF in the default reader from its file tab. Use the bottom-left table button in Split or Source for copied TSV cells.
 - **Recovery**: **File → Recovery** groups Drafts, History and Trash by path. Expand a note for older copies. History shows pre-save versions, with times in UTC and changes in note size. **Dismiss** hides the earlier-draft reminder for this tab without deleting anything. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
 
 [Keyboard Shortcuts](#keyboard-shortcuts) · [Syntax Highlighting](#syntax-highlighting) · [Tables & Lists](#tables--lists)
@@ -1326,6 +1326,10 @@ impl MdViewApp {
                 cx.open_url(&url);
             }
             LinkTarget::LocalFile { path, anchor } => {
+                if self.pending_pdf(&path) {
+                    self.set_transient_notice("Save the note before opening this PDF", cx);
+                    return;
+                }
                 self.open_path(path, anchor, window, cx);
             }
             LinkTarget::Ignored => {}
@@ -2054,7 +2058,12 @@ impl MdViewApp {
     }
 
     fn handle_drop(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal() || self.workspace.busy {
+        if self.modal()
+            || self.workspace.busy
+            || self.loading
+            || self.show_settings
+            || self.active_help_modal.is_some()
+        {
             return;
         }
         if self.writing()
@@ -2063,9 +2072,10 @@ impl MdViewApp {
                 ["png", "jpg", "jpeg", "gif", "webp"]
                     .iter()
                     .any(|s| ext.eq_ignore_ascii_case(s))
+                    || (ext.eq_ignore_ascii_case("pdf") && self.over_source(window, cx))
             })
         {
-            self.stage_image(None, Some(paths.paths()[0].clone()), window, cx);
+            self.stage_attachment(None, Some(paths.paths()[0].clone()), window, cx);
             return;
         }
         if let Some(chosen) = pick_dropped_markdown_path(paths.paths()) {

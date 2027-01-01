@@ -459,12 +459,16 @@ impl MdViewApp {
             Operation::Restore => (
                 "Restore this version?",
                 "Restore copy",
-                "Creates a new file. The original and this backup stay unchanged.",
+                if record.has_pdf() {
+                    "Creates a new file and restores its staged attachments, including PDF files. The original stays unchanged."
+                } else {
+                    "Creates a new file. The original and this backup stay unchanged."
+                },
             ),
             Operation::Discard => (
                 "Permanently discard this draft?",
                 "Discard draft",
-                "This draft and any images staged in it will be removed. This cannot be undone.",
+                "This draft and its staged attachments will be removed. This cannot be undone.",
             ),
         };
         let theme = self.theme;

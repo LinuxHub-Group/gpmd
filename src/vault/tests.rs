@@ -728,6 +728,157 @@ fn drafts_are_per_tab_and_discard_is_explicit() {
     assert!(!has_draft(&lib.note));
 }
 
+const PDF: &[u8] = b"%PDF-1.7\n%\xff\xfe\x00\n1 0 obj\n<<>>\nendobj\n%%EOF\n";
+const PDF_KEY: &str = "assets/pdf-0123456789abcdef0123456789abcdef.pdf";
+
+#[test]
+fn pdf_envelope_is_bounded_and_rejects_bad_versions_or_truncated_files() {
+    for bytes in [PDF, b"%PDF-1.0\r%%EOF", b"%PDF-2.0\r\nbody\r\n%%EOF\r\n "] {
+        validate_pdf(bytes).unwrap();
+    }
+    for bad in [
+        &b""[..],
+        b"not a PDF",
+        b"prefix%PDF-1.7\n%%EOF",
+        b"%PDF\n%%EOF",
+        b"%PDF-1.x\n%%EOF",
+        b"%PDF-1.70\n%%EOF",
+        b"%PDF-1.8\n%%EOF",
+        b"%PDF-2.1\n%%EOF",
+        b"%PDF-3.0\n%%EOF",
+        b"%PDF-1.7%%EOF",
+        b"%PDF-1.7\ntruncated",
+        b"%PDF-1.7\nnot-an-end%%EOF",
+        b"%PDF-1.7\n%%EOF\nextra",
+    ] {
+        assert!(validate_pdf(bad).is_err(), "{bad:?}");
+    }
+    let mut padded = PDF.to_vec();
+    padded.extend([b' '; 1024]);
+    assert!(validate_pdf(&padded).is_err());
+}
+
+#[test]
+fn pdf_backup_checks_paths_payloads_and_shared_limits_before_creating_storage() {
+    let lib = Library::new(b"original");
+    let base = lib.snapshot();
+    let put = |files: &[(&str, &[u8])]| backup_draft(&lib.note, &base, "draft", files);
+    for key in [
+        "file.pdf",
+        "assets/../file.pdf",
+        "assets/dir/file.pdf",
+        "assets/a\\b.pdf",
+        "assets/AUX.pdf",
+        "assets/.hidden.pdf",
+        "assets/file.pdf.exe",
+    ] {
+        assert!(put(&[(key, PDF)]).is_err(), "{key}");
+    }
+    assert!(put(&[("assets/file.PDF", b"%PDF-1.7\ntruncated")]).is_err());
+    assert!(put(&[("assets/file.pdf", PDF), ("assets/FILE.PDF", PDF)]).is_err());
+    let names: Vec<_> = (0..MAX_ATTACHMENTS)
+        .map(|n| format!("assets/{n}.png"))
+        .collect();
+    let mut mixed: Vec<_> = names
+        .iter()
+        .map(|name| (name.as_str(), &b"img"[..]))
+        .collect();
+    mixed.push((PDF_KEY, PDF));
+    assert!(put(&mixed).is_err());
+    let large = vec![0; MAX_ATTACHMENT_BYTES - PDF.len() + 1];
+    assert!(put(&[("assets/a.png", &large), (PDF_KEY, PDF)]).is_err());
+    assert!(!lib.config.exists());
+    assert_eq!(fs::read_dir(&lib.root).unwrap().count(), 1);
+    mixed.remove(0);
+    put(&mixed).unwrap();
+    assert!(recovery(&lib.root).unwrap()[0].has_pdf());
+}
+
+#[test]
+fn mixed_pdf_draft_restores_as_a_copy_and_removed_links_drop_the_payload() {
+    let lib = Library::new(b"original");
+    let base = lib.snapshot();
+    let text = format!("![Image](assets/one.png)\n[数据手册]({PDF_KEY})");
+    let files = [("assets/one.png", &b"image"[..]), (PDF_KEY, PDF)];
+    backup_draft(&lib.note, &base, &text, &files).unwrap();
+    assert!(!lib.root.join("assets").exists());
+    let record = recovery(&lib.root).unwrap().pop().unwrap();
+    assert_eq!(record.kind, Kind::Draft);
+    assert!(record.has_pdf());
+    assert_eq!(record.note_bytes(), text.len());
+    let copy = restore(&lib.root, &record).unwrap();
+    assert_ne!(copy, lib.note);
+    assert_eq!(fs::read_to_string(&copy).unwrap(), text);
+    assert_eq!(fs::read(&lib.note).unwrap(), b"original");
+    assert_eq!(fs::read(lib.root.join(PDF_KEY)).unwrap(), PDF);
+    assert_ne!(restore(&lib.root, &record).unwrap(), copy);
+    let image = lib.root.join("assets/one.png");
+    assert_eq!(fs::read(&image).unwrap(), b"image");
+    fs::remove_file(&image).unwrap();
+    fs::write(lib.root.join(PDF_KEY), b"foreign").unwrap();
+    assert!(restore(&lib.root, &record).is_err());
+    assert!(!image.exists());
+    assert_eq!(fs::read(lib.root.join(PDF_KEY)).unwrap(), b"foreign");
+    assert!(has_draft(&lib.note));
+    backup_draft(&lib.note, &base, "plain text: assets/file.pdf", &[]).unwrap();
+    assert!(restore(&lib.root, &record).is_err());
+    let updated = recovery(&lib.root).unwrap().pop().unwrap();
+    assert!(!updated.has_pdf());
+    discard_recovered_draft(&updated).unwrap();
+    assert!(!has_draft(&lib.note));
+}
+
+#[test]
+fn a_header_only_listing_cannot_hide_a_pdf_at_restore_time() {
+    let lib = Library::new(b"original");
+    backup_draft(&lib.note, &lib.snapshot(), "draft", &[(PDF_KEY, PDF)]).unwrap();
+    let path = lib.record_file();
+    let original = fs::read(&path).unwrap();
+    // Leave the digest, size and timestamp unchanged but present an image
+    // extension to the metadata-only listing used for restore authorization.
+    let mut masked = original.clone();
+    let ext = masked.windows(4).rposition(|w| w == b".pdf").unwrap();
+    masked[ext..ext + 4].copy_from_slice(b".png");
+    fs::write(&path, masked).unwrap();
+    let listed = recovery(&lib.root).unwrap().pop().unwrap();
+    assert!(!listed.has_pdf());
+    fs::write(&path, original).unwrap();
+    File::options()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_modified(listed.modified)
+        .unwrap();
+    assert!(restore(&lib.root, &listed).is_err());
+    assert!(!lib.root.join("assets").exists());
+    assert!(recovery(&lib.root).unwrap()[0].has_pdf());
+}
+
+#[test]
+fn invalid_pdf_with_recomputed_checksum_lists_but_never_creates_assets() {
+    let lib = Library::new(b"original");
+    let base = lib.snapshot();
+    let files = [("assets/a.png", &b"image"[..]), ("assets/book.PDF", PDF)];
+    backup_draft(&lib.note, &base, "[Book](assets/book.PDF)", &files).unwrap();
+    let path = lib.record_file();
+    let mut bytes = fs::read(&path).unwrap();
+    let start = bytes.len() - PDF.len();
+    bytes[start] = b'!';
+    let digest = Sha256::digest(&bytes[65..]);
+    for (pair, byte) in bytes[..64].as_chunks_mut::<2>().0.iter_mut().zip(digest.iter()) {
+        pair.copy_from_slice(format!("{byte:02x}").as_bytes());
+    }
+    fs::write(&path, &bytes).unwrap();
+    // Relist after tampering so the identity and checksum checks both pass.
+    let record = recovery(&lib.root).unwrap().pop().unwrap();
+    assert!(record.has_pdf());
+    let err = restore(&lib.root, &record).unwrap_err();
+    assert!(err.to_string().contains("PDF"), "{err}");
+    assert_eq!(fs::read_dir(&lib.root).unwrap().count(), 1);
+    assert_eq!(fs::read(&lib.note).unwrap(), b"original");
+    assert_eq!(fs::read(&path).unwrap(), bytes);
+}
+
 #[test]
 fn staged_images_restore_without_clobbering_or_writing_on_backup() {
     let lib = Library::new(b"\xef\xbb\xbf# hi\r\n");

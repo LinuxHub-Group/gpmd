@@ -30,6 +30,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::NamedTempFile;
 
+/// Images and PDFs share one attachment budget per draft.
+pub const MAX_ATTACHMENTS: usize = 32;
+pub const MAX_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NOTE: usize = 32 * 1024 * 1024;
 const BOM: &[u8] = b"\xef\xbb\xbf";
 const CONFLICT: &str = "Note changed on disk. Keep your draft and reload or save a copy.";
@@ -87,6 +90,27 @@ pub fn read(path: &Path) -> Result<Snapshot> {
 /// Returns the original bytes or `FileTooLarge` above `min(limit, 32 MiB)`.
 pub fn read_preview_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
     read_guarded(path, ReadMode::Preview(limit), |_, bytes, _, _| bytes)
+}
+
+/// Check the envelope only. Never interpret or render the PDF body. Require a
+/// standard header line and a final EOF line within the last KiB, including
+/// for recovery payloads whose checksum is valid.
+pub fn validate_pdf(bytes: &[u8]) -> Result<()> {
+    let header = bytes.strip_prefix(b"%PDF-").is_some_and(|version| {
+        matches!(
+            version,
+            [b'1', b'.', b'0'..=b'7', b'\r' | b'\n', ..] | [b'2', b'.', b'0', b'\r' | b'\n', ..]
+        )
+    });
+    let tail = &bytes[bytes.len().saturating_sub(1024)..];
+    let eof = tail
+        .trim_ascii_end()
+        .strip_suffix(b"%%EOF")
+        .is_some_and(|body| matches!(body.last(), Some(b'\r' | b'\n')));
+    require(
+        bytes.len() <= MAX_ATTACHMENT_BYTES && header && eof,
+        "Expected a PDF with a valid header and end marker, at most 16 MiB",
+    )
 }
 
 enum ReadMode {

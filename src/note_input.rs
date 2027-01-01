@@ -149,12 +149,19 @@ impl NoteInput {
         self.selection_changed(Caret::new(self.doc.sel.head), cx);
     }
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.try_insert(text, cx);
+    }
+    pub fn try_insert(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         if self.style.read_only {
-            return;
+            return false;
         }
         let text = clean(text, self.style.multiline);
         let changed = self.doc.insert(self.doc.target(None), &text, false);
         self.edited(changed, cx);
+        changed
+    }
+    pub fn contains(&self, pt: Point<Pixels>) -> bool {
+        self.view.contains(pt)
     }
     pub fn go_to_line(&mut self, one_based: usize, cx: &mut Context<Self>) {
         let line = one_based

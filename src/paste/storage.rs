@@ -1,4 +1,4 @@
-//! Publish complete images exclusively. Retrying a partially successful save
+//! Publish complete attachments exclusively. Retrying a partially successful save
 //! reuses only regular files with exactly the bytes in the draft.
 
 use super::{check_size, Attachment, MAX_BYTES};
@@ -13,13 +13,13 @@ fn check_entry(meta: &Metadata) -> io::Result<()> {
         use std::os::windows::fs::MetadataExt;
         if meta.file_attributes() & 0x400 != 0 {
             return Err(io::Error::other(
-                "Image paths cannot contain reparse points",
+                "Attachment paths cannot contain reparse points",
             ));
         }
     }
     if meta.is_symlink() {
         return Err(io::Error::other(
-            "Image paths cannot contain symbolic links",
+            "Attachment paths cannot contain symbolic links",
         ));
     }
     Ok(())
@@ -29,7 +29,9 @@ pub(super) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
     let entry = fs::symlink_metadata(path)?;
     check_entry(&entry)?;
     if !entry.is_file() || entry.len() > MAX_BYTES as u64 {
-        return Err(io::Error::other("Expected an image file of at most 16 MiB"));
+        return Err(io::Error::other(
+            "Expected a regular file of at most 16 MiB",
+        ));
     }
     let mut options = OpenOptions::new();
     options.read(true);
@@ -47,7 +49,7 @@ pub(super) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
     let meta = file.metadata()?;
     check_entry(&meta)?;
     if !meta.is_file() || meta.len() > MAX_BYTES as u64 {
-        return Err(io::Error::other("Image file changed while opening"));
+        return Err(io::Error::other("Attachment changed while opening"));
     }
     let mut bytes = Vec::with_capacity(meta.len() as usize);
     file.take((MAX_BYTES + 1) as u64).read_to_end(&mut bytes)?;
@@ -149,7 +151,7 @@ fn check_stage(tmp: &NamedTempFile) -> io::Result<()> {
         use std::os::unix::fs::MetadataExt;
         let handle = tmp.as_file().metadata()?;
         if entry.nlink() != 1 || (entry.dev(), entry.ino()) != (handle.dev(), handle.ino()) {
-            return Err(io::Error::other("Staged image changed on disk"));
+            return Err(io::Error::other("Staged attachment changed on disk"));
         }
     }
     Ok(())
@@ -191,7 +193,7 @@ pub(super) fn publish(note: &Path, assets: &[&Attachment]) -> io::Result<()> {
         let filename = asset
             .url()
             .strip_prefix("assets/")
-            .expect("generated image URL");
+            .expect("generated attachment URL");
         let dest = dir.join(filename);
         match fs::symlink_metadata(&dest) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -214,7 +216,7 @@ pub(super) fn publish(note: &Path, assets: &[&Attachment]) -> io::Result<()> {
         if read_file(&dest)? != asset.bytes() {
             return Err(io::Error::new(
                 io::ErrorKind::AlreadyExists,
-                "A different image already exists at the attachment destination",
+                "A different file already exists at the attachment destination",
             ));
         }
     }

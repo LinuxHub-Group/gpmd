@@ -60,7 +60,7 @@ impl MdViewApp {
         self.present(Dialog::Shelf, window, cx);
     }
 
-    pub(super) fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick_attachment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.tab().and_then(|t| t.input.clone()) else {
             return;
         };
@@ -68,13 +68,13 @@ impl MdViewApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Attach PNG, JPEG, GIF or WebP".into()),
+            prompt: Some("Attach an image or PDF".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = dialog.await {
                 let _ = this.update_in(cx, |view, window, cx| {
                     if view.tab().and_then(|t| t.input.as_ref()) == Some(&target) {
-                        view.stage_image(None, paths.into_iter().next(), window, cx);
+                        view.stage_attachment(None, paths.into_iter().next(), window, cx);
                     }
                 });
             }
@@ -253,6 +253,7 @@ impl MdViewApp {
             Intent::Copy => {
                 let Some(tab) = self.tab() else { return };
                 let write = Write::now(tab, cx);
+                let library = self.library_root().map(Path::to_owned);
                 self.work(
                     "Saving a copy…",
                     window,
@@ -263,6 +264,12 @@ impl MdViewApp {
                                 "The copy already exists. Choose another name.",
                             ));
                         }
+                        if write.path != path || path.parent() != Some(dir.as_path()) {
+                            return Err(io::Error::other(
+                                "The active note changed. Save a copy again.",
+                            ));
+                        }
+                        write.check_publication(library.as_deref())?;
                         paste::materialize(&path, &write.text, &write.pending)?;
                         vault::create_note(&root, &dir, &title, &write.text)
                     },
@@ -508,6 +515,16 @@ impl MdViewApp {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_dialog(window, cx);
+        if record.has_pdf()
+            && !self
+                .library_root()
+                .is_some_and(|dir| dir == root && record.path.starts_with(dir))
+        {
+            self.error_banner =
+                Some("Open this note's folder as a library to restore PDF attachments.".into());
+            cx.notify();
+            return;
+        }
         self.work(
             "Restoring a copy…",
             window,

@@ -129,7 +129,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     keys: vec![format!("{mod_key}+Shift+V")],
                 },
                 ShortcutRow {
-                    label: "Paste table: use the bottom-left table button in Split or Source.",
+                    label: "Paste table: use the bottom-left button. Attach images or PDFs beside it.",
                     keys: Vec::new(),
                 },
             ],

@@ -85,8 +85,23 @@ impl Write {
         vault::discard_draft(&self.path, &self.base)
     }
 
-    fn save(&self) -> io::Result<(Snapshot, bool)> {
+    pub(super) fn check_publication(&self, root: Option<&Path>) -> io::Result<()> {
         self.current()?;
+        if !root.is_some_and(|dir| self.path.starts_with(dir))
+            && self.pending.iter().any(Attachment::is_pdf)
+            && paste::referenced(&self.text, &self.pending)
+                .iter()
+                .any(|a| a.is_pdf())
+        {
+            return Err(io::Error::other(
+                "Open this note's folder as a library before saving PDF attachments.",
+            ));
+        }
+        Ok(())
+    }
+
+    fn save(&self, root: Option<&Path>) -> io::Result<(Snapshot, bool)> {
+        self.check_publication(root)?;
         let saved = vault::save_with(&self.path, &self.base, &self.text, || {
             self.current()?;
             paste::materialize(&self.path, &self.text, &self.pending)
@@ -108,9 +123,31 @@ fn stale_draft_jobs_cannot_write_discard_or_authorize_close() {
     tab.gate.revision.fetch_add(1, Ordering::AcqRel);
     assert!(delayed.backup().is_err());
     assert!(delayed.discard().is_err());
-    assert!(delayed.save().is_err());
+    assert!(delayed.save(None).is_err());
     assert_eq!(tab.gate.revision.load(Ordering::Acquire), 1);
     assert_eq!(std::fs::read_to_string(path).unwrap(), "before");
+}
+
+#[test]
+fn staged_pdfs_follow_references_and_active_library_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let path = root.join("demo.md");
+    std::fs::write(&path, "before").unwrap();
+    let pdf = root.join("test.pdf");
+    std::fs::write(&pdf, b"%PDF-1.7\n%Example\n%%EOF\n").unwrap();
+    let mut tab = Tab::new(path.clone(), read_snapshot(&path).unwrap());
+    let attachment = paste::from_pdf_file(&pdf).unwrap();
+    let markdown = attachment.markdown();
+    tab.pending.push(attachment);
+    let linked = Write::new(&tab, markdown.into());
+    assert!(linked.check_publication(Some(&root)).is_ok());
+    assert!(linked.check_publication(None).is_err());
+    assert!(linked.save(Some(&root.join("other"))).is_err());
+    assert!(!root.join("assets").exists());
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "before");
+    let unlinked = Write::new(&tab, "regular edit".into());
+    assert!(unlinked.check_publication(None).is_ok());
 }
 
 #[derive(Clone, Copy)]
@@ -321,13 +358,14 @@ impl MdViewApp {
             return;
         }
         let write = Write::now(tab, cx);
+        let library = self.library_root().map(Path::to_owned);
         let gate = write.gate.clone();
         self.work(
             "Saving note…",
             window,
             cx,
             move || {
-                let result = write.save();
+                let result = write.save(library.as_deref());
                 let conflict = result.is_err()
                     && !read_snapshot(&write.path).is_ok_and(|snap| snap.same_version(&write.base));
                 let published = paste::referenced(&write.text, &write.pending)
@@ -361,12 +399,13 @@ impl MdViewApp {
                             }
                             return;
                         }
-                        // Published images now resolve from disk; keep only those
-                        // omitted from this save so Undo can resurrect their links.
-                        for url in published {
-                            Rc::make_mut(&mut tab.images).remove(&url);
+                        // The image preview cache does not own attachments. Keep
+                        // omitted ones (including PDFs) so Undo can restore links.
+                        for url in &published {
+                            Rc::make_mut(&mut tab.images).remove(url);
                         }
-                        tab.pending.retain(|a| tab.images.contains_key(a.url()));
+                        tab.pending
+                            .retain(|a| !published.iter().any(|url| url == a.url()));
                         this.error_banner = None;
                         this.update_window_title(window);
                         this.set_transient_notice(
@@ -388,7 +427,24 @@ impl MdViewApp {
         );
     }
 
-    pub(in crate::app) fn stage_image(
+    pub(in crate::app) fn pending_pdf(&self, path: &Path) -> bool {
+        self.tab().is_some_and(|tab| {
+            tab.path.parent().is_some_and(|dir| {
+                tab.pending
+                    .iter()
+                    .any(|a| a.is_pdf() && dir.join(a.url()) == path)
+            })
+        })
+    }
+
+    pub(in crate::app) fn over_source(&self, window: &Window, cx: &App) -> bool {
+        self.tab()
+            .filter(|t| t.mode != View::Preview)
+            .and_then(|t| t.input.as_ref())
+            .is_some_and(|input| input.read(cx).contains(window.mouse_position()))
+    }
+
+    pub(in crate::app) fn stage_attachment(
         &mut self,
         image: Option<gpui::Image>,
         file: Option<PathBuf>,
@@ -396,39 +452,59 @@ impl MdViewApp {
         cx: &mut Context<Self>,
     ) {
         let Some(tab) = self.tab() else { return };
-        if tab.mode == View::Preview || tab.read_only().is_some() {
+        if tab.mode == View::Preview
+            || tab.read_only().is_some()
+            || self.modal()
+            || self.show_settings
+            || self.active_help_modal.is_some()
+        {
             return;
         }
         let Some(input) = tab.input.clone() else {
             return;
         };
+        let gate = tab.gate.clone();
+        let path = tab.path.clone();
+        let revision = input.read(cx).content_revision();
         if !self
             .library_root()
             .is_some_and(|root| tab.path.starts_with(root))
         {
             self.error_banner =
-                Some("Open this note's folder as a library to attach images.".into());
+                Some("Open this note's folder as a library to attach files.".into());
             cx.notify();
             return;
         }
         let bytes: usize = tab.pending.iter().map(Attachment::len).sum();
-        if tab.pending.len() >= 32 {
-            self.error_banner = Some("A tab can stage up to 32 images.".into());
+        if tab.pending.len() >= vault::MAX_ATTACHMENTS {
+            self.error_banner = Some("A tab can stage up to 32 attachments.".into());
             cx.notify();
             return;
         }
         self.work(
-            "Preparing image…",
+            "Preparing attachment…",
             window,
             cx,
             move || {
                 let attachment = match (image, file) {
                     (Some(image), _) => paste::from_image(image)?,
+                    (_, Some(path))
+                        if path
+                            .extension()
+                            .is_some_and(|ext| ext.eq_ignore_ascii_case("pdf")) =>
+                    {
+                        paste::from_pdf_file(&path)?
+                    }
                     (_, Some(path)) => paste::from_file(&path)?,
-                    _ => return Err(io::Error::other("No image supplied")),
+                    _ => return Err(io::Error::other("No attachment supplied")),
                 };
-                if bytes + attachment.len() > 16 * 1024 * 1024 {
-                    return Err(io::Error::other("A tab can stage up to 16 MiB of images."));
+                if bytes + attachment.len() > vault::MAX_ATTACHMENT_BYTES {
+                    return Err(io::Error::other(
+                        "A tab can stage up to 16 MiB of attachments.",
+                    ));
+                }
+                if attachment.is_pdf() {
+                    return Ok((attachment, None));
                 }
                 let ext = attachment.url().rsplit('.').next().unwrap_or("");
                 let format = match ext {
@@ -439,17 +515,35 @@ impl MdViewApp {
                 };
                 let preview =
                     Arc::new(gpui::Image::from_bytes(format, attachment.bytes().to_vec()));
-                Ok((attachment, preview))
+                Ok((attachment, Some(preview)))
             },
             move |this, (attachment, preview), window, cx| {
-                let Some(tab) = this.tab_mut() else { return };
-                let markdown = attachment.markdown();
-                if !tab.images.contains_key(attachment.url()) {
-                    Rc::make_mut(&mut tab.images).insert(attachment.url().to_owned(), preview);
-                    tab.pending.push(attachment);
+                if !this
+                    .library_root()
+                    .is_some_and(|root| path.starts_with(root))
+                {
+                    return;
                 }
-                this.style_source(cx);
-                input.update(cx, |input, cx| input.insert(&markdown, cx));
+                let Some(tab) = this.tab_mut().filter(|tab| {
+                    tab.path == path
+                        && tab.mode != View::Preview
+                        && tab.read_only().is_none()
+                        && Arc::ptr_eq(&tab.gate, &gate)
+                        && tab.input.as_ref() == Some(&input)
+                        && input.read(cx).content_revision() == revision
+                }) else {
+                    return;
+                };
+                let markdown = attachment.markdown();
+                // A rejected insertion (read-only or 4 MiB limit) must not
+                // retain a hidden file or consume the tab's attachment budget.
+                if !input.update(cx, |input, cx| input.try_insert(&markdown, cx)) {
+                    return;
+                }
+                if let Some(preview) = preview {
+                    Rc::make_mut(&mut tab.images).insert(attachment.url().to_owned(), preview);
+                }
+                tab.pending.push(attachment);
                 input.focus_handle(cx).focus(window, cx);
             },
         );

@@ -503,8 +503,11 @@ impl Viewport {
             self.x = (self.width - self.area.size.width).max(px(0.)) * fraction;
         }
     }
+    pub fn contains(&self, pt: Point<Pixels>) -> bool {
+        self.bounds.contains(&pt)
+    }
     pub fn native_hit(&self, pt: Point<Pixels>, doc: &Buffer) -> Option<usize> {
-        if !self.bounds.contains(&pt) {
+        if !self.contains(pt) {
             return None;
         }
         self.hit(pt, doc).map(|caret| doc.utf16(caret.byte))

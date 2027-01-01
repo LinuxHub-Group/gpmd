@@ -373,8 +373,13 @@ impl MdViewApp {
             .gap(px(3.))
             .when(tab.read_only().is_none(), |el| {
                 el.child(
-                    button(self.theme, "source-image", Icon::Image, "Attach an image")
-                        .on_click(cx.listener(|this, _, window, cx| this.pick_image(window, cx))),
+                    button(
+                        self.theme,
+                        "source-image",
+                        Icon::Image,
+                        "Attach an image or PDF",
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_attachment(window, cx))),
                 )
                 .child(
                     button(
