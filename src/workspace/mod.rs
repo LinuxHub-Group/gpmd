@@ -13,7 +13,7 @@ mod switcher;
 use shelf::Shelf;
 
 use super::*;
-use crate::note_input::{InputEvent, NoteInput, MAX_EDITOR_BYTES};
+use crate::note_input::{InputEvent, NoteInput, ReadingTop, MAX_EDITOR_BYTES};
 use crate::paste::{self, Attachment};
 use gpui::{Entity, ScrollHandle};
 use mdview::catalog::Mode as LibraryMode;
@@ -40,7 +40,7 @@ enum View {
 pub(super) struct Visit {
     path: PathBuf,
     offset: ListOffset,
-    line: usize,
+    top: ReadingTop,
 }
 
 pub(super) enum Navigation {
@@ -106,7 +106,7 @@ struct Tab {
     // Deferred notes and all non-Markdown tabs hold only metadata. Only a
     // loaded Markdown note has a snapshot and can enter the editing pipeline.
     base: Option<Snapshot>,
-    resume_line: Option<usize>,
+    resume_top: Option<ReadingTop>,
     input: Option<Entity<NoteInput>>,
     subscriptions: Vec<gpui::Subscription>,
     mode: View,
@@ -137,7 +137,7 @@ impl Tab {
         Self {
             path,
             base: None,
-            resume_line: None,
+            resume_top: None,
             input: None,
             subscriptions: Vec::new(),
             mode: View::Preview,
@@ -421,12 +421,14 @@ impl MdViewApp {
     pub(super) fn remember_position(&mut self, cx: &App) -> Option<Visit> {
         let offset = self.list_state.logical_scroll_top();
         let path = self.current_path.as_ref()?;
+        let top = self.reading_top(cx);
         let tab = self.workspace.tabs.iter_mut().find(|t| &t.path == path)?;
         tab.scroll = offset;
+        tab.resume_top = Some(top);
         Some(Visit {
             path: tab.path.clone(),
             offset,
-            line: tab.line(cx),
+            top,
         })
     }
 
@@ -589,7 +591,8 @@ impl MdViewApp {
         if tab.retained_bytes() > MAX_EDITOR_BYTES {
             tab.mode = View::Preview;
         }
-        let source_line = tab.resume_line.take();
+        let needs_initial_caret = tab.input.is_none();
+        let mut resume = tab.resume_top.take();
         let mut offset = tab.scroll;
         let mode = tab.mode;
         let anchor = if let Navigation::Open(anchor) = &navigation {
@@ -617,12 +620,12 @@ impl MdViewApp {
         let mut line = 0;
         if let Navigation::History { visit, .. } = &navigation {
             offset = visit.offset;
-            line = visit.line;
+            resume = Some(visit.top);
         } else if let Navigation::Line(target) = &navigation {
             line = *target;
         }
         let mut target_mode = mode;
-        if line > 0 && !matches!(navigation, Navigation::History { .. }) {
+        if line > 0 {
             offset = ListOffset {
                 item_ix: block_for_line(&self.workspace.lines, line),
                 offset_in_item: px(0.),
@@ -643,9 +646,22 @@ impl MdViewApp {
             self.list_state.scroll_to(offset);
         }
         self.set_view(target_mode, window, cx);
+        // History and tab switches are viewport changes, not edit commands.
+        // Only an explicit line or heading jump should move the selection.
         if line == 0 && anchor.is_none() {
-            if let Some(saved) = source_line {
-                self.show_source_line(saved, cx);
+            if let Some(top) = resume {
+                // A newly created editor has no selection to preserve. Start
+                // typing in the restored viewport, not on line one off screen.
+                if needs_initial_caret && target_mode != View::Preview {
+                    self.show_source_line(
+                        match top {
+                            ReadingTop::Line(line, _) => line,
+                            ReadingTop::End => usize::MAX,
+                        },
+                        cx,
+                    );
+                }
+                self.restore_reading(top, cx);
             }
         }
         if line > 0 {
@@ -739,6 +755,7 @@ impl MdViewApp {
             }
             return;
         }
+        let top = self.reading_top(cx);
         let tab = self.tab_mut().unwrap();
         let mode = tab.mode;
         let line = tab.line(cx);
@@ -760,6 +777,7 @@ impl MdViewApp {
         tab.conflict = false;
         self.workspace.preview_task = None;
         self.apply_loaded_document(parsed, Some(path), None, window, cx);
+        self.restore_reading(top, cx);
         if mode != self.view_mode() {
             self.focus_handle.focus(window, cx);
         }
@@ -947,7 +965,7 @@ mod tests {
         Visit {
             path: name.into(),
             offset: ListOffset::default(),
-            line: 1,
+            top: ReadingTop::Line(1, 0.),
         }
     }
     #[test]

@@ -172,6 +172,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     label: "Extend a preview selection across paragraphs, code and tables",
                     keys: vec!["Shift+Click".to_string()],
                 },
+                ShortcutRow {
+                    label: "Back and Forward return to the reading position, not the caret.",
+                    keys: Vec::new(),
+                },
                 action(KeyAction::SearchLibrary),
                 ShortcutRow {
                     label: "Find in Files searches saved notes on demand, without an index.",
