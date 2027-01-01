@@ -1,23 +1,26 @@
-//! A single native subscription per library. The receiver lives with the Files
-//! tab; closing it also releases the OS watcher on the background executor.
+//! A single native subscription per library. Closing the folder releases
+//! its watcher on the background executor.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
 use gpui::BackgroundExecutor;
-use notify::event::{MetadataKind, ModifyKind};
+use notify::event::{CreateKind, MetadataKind, ModifyKind, RemoveKind};
 use notify::{Config, Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 
-use super::tree::{hidden, is_markdown};
+use super::tree::{hidden, is_markdown, Directory};
 
 #[derive(Debug, PartialEq)]
 enum Change {
     Contents,
-    Listing(PathBuf),
-    HiddenListing(PathBuf),
+    Listing {
+        path: PathBuf,
+        hidden: bool,
+        maybe_directory: bool,
+    },
     All,
     Failed,
 }
@@ -29,8 +32,7 @@ fn classify(
     show_all: bool,
     mut emit: impl FnMut(Change),
 ) {
-    if event.need_rescan() || event.paths.is_empty() && !matches!(event.kind, EventKind::Access(_))
-    {
+    if event.need_rescan() {
         emit(Change::All);
         return;
     }
@@ -41,6 +43,10 @@ fn classify(
     ) {
         return;
     }
+    if event.paths.is_empty() {
+        emit(Change::All);
+        return;
+    }
     for path in &event.paths {
         let Ok(relative) = path
             .strip_prefix(root)
@@ -49,25 +55,30 @@ fn classify(
             emit(Change::All);
             continue;
         };
-        if relative.iter().any(|name| hidden(Path::new(name))) {
-            // Show All affects the tree only. Hidden files never participate
-            // in content queries, even when their names are visible.
-            if show_all && !matches!(event.kind, EventKind::Modify(ModifyKind::Data(_))) {
-                if let Some(parent) = relative.parent() {
-                    emit(Change::HiddenListing(root.join(parent)));
-                }
-            }
+        if relative.as_os_str().is_empty() {
+            emit(Change::All);
+            continue;
+        }
+        // Show All affects listings and filename search, not note content. Classify
+        // both ends of a rename independently, including moves across filters.
+        let hidden = relative.iter().any(|name| hidden(Path::new(name)));
+        if hidden && !show_all {
             continue;
         }
         if matches!(event.kind, EventKind::Modify(ModifyKind::Data(_))) {
-            if is_markdown(relative) {
+            if !hidden && is_markdown(relative) {
                 emit(Change::Contents);
             }
-        } else if let Some(parent) = relative.parent() {
-            emit(Change::Listing(root.join(parent)));
-        } else {
-            emit(Change::All);
+            continue;
         }
+        emit(Change::Listing {
+            path: root.join(relative),
+            hidden,
+            maybe_directory: !matches!(
+                event.kind,
+                EventKind::Create(CreateKind::File) | EventKind::Remove(RemoveKind::File)
+            ),
+        });
     }
 }
 
@@ -79,9 +90,40 @@ pub(super) struct Changes {
     pub search: bool,
 }
 
+impl Changes {
+    fn record(&mut self, change: Change) {
+        match change {
+            Change::Listing {
+                path,
+                hidden,
+                maybe_directory,
+            } => {
+                self.search |= !hidden;
+                if let Some(parent) = path.parent() {
+                    self.directories.insert(parent.to_owned());
+                }
+                // Some backends report only the changed directory itself.
+                // FolderBrowser filters these candidates against open listings.
+                if maybe_directory {
+                    self.directories.insert(path);
+                }
+            }
+            Change::Contents => self.search = true,
+            Change::All => self.all = true,
+            Change::Failed => {
+                self.all = true;
+                self.failed = true;
+            }
+        }
+    }
+}
+
+const LOST: u8 = 1;
+const FAILED: u8 = 2;
+
 pub(super) struct LibraryWatch {
     changes: async_channel::Receiver<Change>,
-    overflow: Arc<AtomicBool>,
+    overflow: Arc<AtomicU8>,
 }
 
 fn install(
@@ -89,6 +131,8 @@ fn install(
     show_all: Arc<AtomicBool>,
     emit: impl Fn(Change) + Send + 'static,
 ) -> notify::Result<RecommendedWatcher> {
+    // follow_symlinks(false) alone does not reject a symlink *root*.
+    let _directory = Directory::open(root).map_err(notify::Error::io)?;
     let canonical = std::fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
     let watched = root.to_owned();
     let handler = move |event: notify::Result<Event>| match event {
@@ -110,7 +154,7 @@ fn install(
 impl LibraryWatch {
     pub fn new(root: PathBuf, show_all: Arc<AtomicBool>, executor: &BackgroundExecutor) -> Self {
         let (tx, changes) = async_channel::bounded(64);
-        let overflow = Arc::new(AtomicBool::new(false));
+        let overflow = Arc::new(AtomicU8::new(0));
         let lost = overflow.clone();
         executor
             .spawn(async move {
@@ -119,8 +163,17 @@ impl LibraryWatch {
                 }
                 let writer = tx.clone();
                 let watcher = install(&root, show_all, move |change| {
-                    if writer.try_send(change).is_err() {
-                        lost.store(true, Ordering::Relaxed);
+                    if let Err(async_channel::TrySendError::Full(change)) = writer.try_send(change)
+                    {
+                        let flag = if change == Change::Failed {
+                            FAILED
+                        } else {
+                            LOST
+                        };
+                        lost.fetch_or(flag, Ordering::Relaxed);
+                        // The receiver may have drained the queue between try_send
+                        // and fetch_or. Ensure it wakes even if this was the last event.
+                        let _ = writer.try_send(Change::All);
                     }
                 });
                 match watcher {
@@ -147,20 +200,11 @@ impl LibraryWatch {
         for change in
             std::iter::once(first).chain((0..queued).filter_map(|_| self.changes.try_recv().ok()))
         {
-            batch.search |= !matches!(change, Change::HiddenListing(_));
-            match change {
-                Change::Listing(path) | Change::HiddenListing(path) => {
-                    batch.directories.insert(path);
-                }
-                Change::Contents => {}
-                Change::All => batch.all = true,
-                Change::Failed => {
-                    batch.all = true;
-                    batch.failed = true;
-                }
-            }
+            batch.record(change);
         }
-        batch.all |= self.overflow.swap(false, Ordering::Relaxed);
+        let overflow = self.overflow.swap(0, Ordering::Relaxed);
+        batch.all |= overflow != 0;
+        batch.failed |= overflow & FAILED != 0;
         Some(batch)
     }
 }
@@ -174,8 +218,8 @@ mod tests {
     #[test]
     fn native_watch_delivers_nested_rename_not_hidden_churn() {
         use std::fs;
-        let root =
-            std::env::temp_dir().join(format!("mdview-library-watch-{}", std::process::id()));
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
         let nested = root.join("book/章节");
         fs::create_dir_all(nested.join(".hidden")).unwrap();
         let (tx, rx) = std::sync::mpsc::sync_channel(8);
@@ -188,10 +232,34 @@ mod tests {
         fs::rename(tmp, nested.join("new.md")).unwrap();
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(3)).unwrap(),
-            Change::Listing(nested)
+            Change::Listing {
+                path: nested.join("new.md"),
+                hidden: false,
+                maybe_directory: true,
+            }
         );
         drop(watcher);
-        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_watch_honors_show_all_toggle_inside_hidden_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let folder = root.join(".hidden/sub");
+        std::fs::create_dir_all(&folder).unwrap();
+        let show_all = Arc::new(AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let _watcher = install(&root, show_all.clone(), move |change| {
+            let _ = tx.try_send(change);
+        })
+        .unwrap();
+        show_all.store(true, Ordering::Relaxed);
+        std::fs::write(folder.join(".env"), "test").unwrap();
+        let mut batch = Changes::default();
+        batch.record(rx.recv_timeout(Duration::from_secs(3)).unwrap());
+        assert_eq!(batch.directories, HashSet::from([folder]));
+        assert!(!batch.search && !batch.all);
     }
 
     #[test]
@@ -217,18 +285,53 @@ mod tests {
         );
         assert_eq!(
             changes,
-            [Change::Listing(root.join("dir")), Change::Contents]
+            [
+                Change::Listing {
+                    path: root.join("dir/测试.md"),
+                    hidden: false,
+                    maybe_directory: true,
+                },
+                Change::Contents,
+            ]
         );
-        classify(
-            &Event::new(EventKind::Any).add_path(root.join(".sub/assets.png")),
-            root,
-            canonical,
-            true,
-            |change| changes.push(change),
+    }
+
+    #[test]
+    fn hidden_changes_refresh_open_listings_without_searching() {
+        let root = Path::new("/tmp/notes");
+        let canonical = Path::new("/private/tmp/notes");
+        let mut changes = Changes::default();
+        let mut send = |event: Event| {
+            classify(&event, root, canonical, true, |c| changes.record(c));
+        };
+        send(Event::new(EventKind::Any).add_path(canonical.join(".sub/assets")));
+        send(Event::new(EventKind::Create(CreateKind::File)).add_path(root.join(".sub/x/a.png")));
+        send(Event::new(EventKind::Remove(RemoveKind::File)).add_path(root.join(".sub/y/.env")));
+        send(
+            Event::new(EventKind::Modify(ModifyKind::Data(DataChange::Content)))
+                .add_path(root.join(".sub/ignored/readme.md")),
         );
+        assert!(!changes.search && !changes.all);
         assert_eq!(
-            changes.last(),
-            Some(&Change::HiddenListing(root.join(".sub")))
+            changes.directories,
+            HashSet::from([
+                root.join(".sub"),
+                root.join(".sub/assets"),
+                root.join(".sub/x"),
+                root.join(".sub/y"),
+            ])
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_watch_roots_and_ancestors() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::create_dir_all(root.join("real/sub")).unwrap();
+        std::os::unix::fs::symlink(root.join("real"), root.join("alias")).unwrap();
+        for path in [root.join("alias/"), root.join("alias/sub")] {
+            assert!(install(&path, Arc::new(AtomicBool::new(true)), |_| {}).is_err());
+        }
     }
 }

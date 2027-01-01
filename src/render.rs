@@ -16,7 +16,7 @@ use std::sync::Arc;
 use gpui::{
     div, img, prelude::*, px, relative, rgb, rgba, AnyElement, App, ClipboardItem, FontStyle,
     FontWeight, HighlightStyle, Hsla, ObjectFit, ScrollHandle, SharedString, StrikethroughStyle,
-    StyledText, UnderlineStyle, WeakEntity,
+    StyledText, UnderlineStyle, Window,
 };
 use mdview::highlight::{highlight_str, Language, TokenKind};
 use mdview::markdown::{
@@ -24,11 +24,11 @@ use mdview::markdown::{
 };
 use mdview::theme::{Rgb, Theme, ThemeMode};
 
-use crate::app::{MdViewApp, SearchHighlights};
 use crate::diagram::{RichKind, RichRenderCache, RichRenderEntry, RichRenderKey};
 use crate::icons::{icon_svg, Icon};
 use crate::inline_math::InlineMathFlow;
 use crate::scrollbar::{HorizontalScrollbar, ScrollbarPalette};
+use crate::search_highlights::SearchHighlights;
 use crate::selectable_text::{SelectableText, SelectionChangeHandler, TextSelection};
 
 /// Maximum number of highlighted code chunks retained in memory per open document.
@@ -434,6 +434,20 @@ impl ImagePathCache {
     }
 }
 
+/// Effects owned by the host of a document canvas. Links borrow the click's window;
+/// raster requests own their source so they can be deferred until after layout.
+pub enum RenderAction<'a> {
+    OpenLink(&'a str, &'a mut Window),
+    ToggleCodeWrap(usize),
+    CodeCopied(usize),
+    ToggleRichSource(usize),
+    RichCopied(usize),
+    RequestRichRender(usize, RichRenderKey, Arc<str>),
+    RequestInlineMath(usize, RichRenderKey, Arc<str>, f32),
+}
+
+pub type RenderActionHandler = Rc<dyn Fn(RenderAction<'_>, &mut App)>;
+
 /// Shared rendering parameters cloned cheaply into GPUI's virtualized `list()` closure.
 #[derive(Clone)]
 pub struct RenderContext {
@@ -460,7 +474,26 @@ pub struct RenderContext {
     pub rich_source_overrides: Rc<RefCell<HashSet<usize>>>,
     pub image_path_cache: Rc<RefCell<ImagePathCache>>,
     pub pending_images: Rc<HashMap<String, Arc<gpui::Image>>>,
-    pub app: WeakEntity<MdViewApp>,
+    pub on_action: RenderActionHandler,
+}
+
+impl RenderContext {
+    /// Reserve a missed raster before deferring host work. Never clone source text on a hit
+    /// or invoke the host while the shared cache is borrowed.
+    pub(crate) fn rich_entry(
+        &self,
+        key: RichRenderKey,
+        cx: &mut App,
+        request: impl FnOnce(RichRenderKey) -> RenderAction<'static>,
+    ) -> RichRenderEntry {
+        self.rich_render_cache
+            .borrow_mut()
+            .get_or_request(key, |key| {
+                let on_action = Rc::clone(&self.on_action);
+                let action = request(key);
+                cx.defer(move |cx| on_action(action, cx));
+            })
+    }
 }
 
 /// Renders a single virtualized Markdown block inside the centered GitHub README column.
@@ -594,15 +627,12 @@ pub fn render_spans(
     .on_selection_change_shared(Rc::clone(&ctx.on_selection_change));
 
     if !cached.link_ranges.is_empty() {
-        let app_for_link = ctx.app.clone();
+        let on_action = Rc::clone(&ctx.on_action);
         let link_urls = cached.link_urls;
         selectable =
             selectable.on_link_click(cached.link_ranges.to_vec(), move |range_ix, window, cx| {
                 if let Some(url) = link_urls.get(range_ix) {
-                    let target = url.to_string();
-                    let _ = app_for_link.update(cx, |view, cx| {
-                        view.handle_link(&target, window, cx);
-                    });
+                    on_action(RenderAction::OpenLink(url, window), cx);
                 }
             });
     }
@@ -887,20 +917,16 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
             );
         }
 
-        let app_for_wrap = ctx.app.clone();
+        let on_action = Rc::clone(&ctx.on_action);
         let wrap_btn = floating_icon_btn(
             format!("wrap-code-{block_ix}"),
             Icon::WrapText,
             effective_wrap,
             chrome,
-            move |_, _, cx| {
-                let _ = app_for_wrap.update(cx, |view, cx| {
-                    view.toggle_block_code_wrap(group_id, cx);
-                });
-            },
+            move |_, _, cx| on_action(RenderAction::ToggleCodeWrap(group_id), cx),
         );
 
-        let app_for_copy = ctx.app.clone();
+        let on_action = Rc::clone(&ctx.on_action);
         let copy_btn = floating_icon_btn(
             format!("copy-code-{block_ix}"),
             if is_copied { Icon::Check } else { Icon::Copy },
@@ -908,9 +934,7 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
             chrome,
             move |_, _, cx| {
                 cx.write_to_clipboard(ClipboardItem::new_string(code_for_copy.to_string()));
-                let _ = app_for_copy.update(cx, |view, cx| {
-                    view.mark_code_copied(group_id, cx);
-                });
+                on_action(RenderAction::CodeCopied(group_id), cx);
             },
         );
 
@@ -1452,25 +1476,9 @@ fn render_rich_card(
         render_rich_source_body(block_ix, source, None, ctx)
     } else {
         let key = RichRenderKey::new(kind, source, ctx.theme.mode, ctx.font_size);
-        let entry = {
-            let mut cache = ctx.rich_render_cache.borrow_mut();
-            match cache.get(&key) {
-                Some(existing) => existing,
-                None => {
-                    if cache.mark_pending(key.clone()) {
-                        let app = ctx.app.clone();
-                        let src = Arc::clone(source);
-                        let key_for_task = key.clone();
-                        gpui_cx.defer(move |cx| {
-                            let _ = app.update(cx, |view, cx| {
-                                view.request_rich_render(block_ix, key_for_task, src, cx);
-                            });
-                        });
-                    }
-                    RichRenderEntry::Pending
-                }
-            }
-        };
+        let entry = ctx.rich_entry(key, gpui_cx, |key| {
+            RenderAction::RequestRichRender(block_ix, key, Arc::clone(source))
+        });
 
         match entry {
             RichRenderEntry::Pending => div()
@@ -1564,7 +1572,7 @@ fn render_rich_card(
     let group_name = SharedString::from(format!("rich-grp-{block_ix}"));
 
     let source_for_copy: SharedString = Arc::clone(source).into();
-    let app_for_copy = ctx.app.clone();
+    let on_action = Rc::clone(&ctx.on_action);
     let copy_btn = floating_icon_btn(
         format!("copy-rich-{block_ix}"),
         if is_copied { Icon::Check } else { Icon::Copy },
@@ -1572,9 +1580,7 @@ fn render_rich_card(
         chrome,
         move |_, _, cx| {
             cx.write_to_clipboard(ClipboardItem::new_string(source_for_copy.to_string()));
-            let _ = app_for_copy.update(cx, |view, cx| {
-                view.mark_rich_copied(block_ix, cx);
-            });
+            on_action(RenderAction::RichCopied(block_ix), cx);
         },
     );
 
@@ -1587,18 +1593,14 @@ fn render_rich_card(
         .gap(px(4.));
 
     if rendering_enabled {
-        let app_for_toggle = ctx.app.clone();
+        let on_action = Rc::clone(&ctx.on_action);
         let toggle_icon = if show_preview { Icon::Code } else { Icon::Eye };
         let toggle_btn = floating_icon_btn(
             format!("toggle-rich-{block_ix}"),
             toggle_icon,
             force_source,
             chrome,
-            move |_, _, cx| {
-                let _ = app_for_toggle.update(cx, |view, cx| {
-                    view.toggle_rich_source_view(block_ix, cx);
-                });
-            },
+            move |_, _, cx| on_action(RenderAction::ToggleRichSource(block_ix), cx),
         );
         toolbar = toolbar.child(toggle_btn);
     }

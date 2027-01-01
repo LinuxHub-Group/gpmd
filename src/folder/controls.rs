@@ -51,7 +51,7 @@ pub(in crate::app) fn tip(
     move |_, cx| cx.new(|_| Tip(theme, text.clone())).into()
 }
 
-/// Shared treatment for the Files / Outline and Read / Split / Source switches.
+/// Read / Split / Source switch.
 pub(in crate::app) fn segment(
     theme: Theme,
     id: &'static str,
@@ -66,21 +66,23 @@ pub(in crate::app) fn segment(
         .id(id)
         .role(gpui::Role::Button)
         .aria_label(label)
-        .h(px(30.))
-        .rounded(px(6.))
+        .aria_toggled(if active {
+            gpui::Toggled::True
+        } else {
+            gpui::Toggled::False
+        })
+        .h(px(25.))
+        .rounded(px(5.))
         .border_1()
         .border_color(transparent_black())
         .flex()
         .items_center()
         .justify_center()
-        .gap(px(6.))
-        .text_size(px(12.5))
+        .gap(px(5.))
+        .text_size(px(12.))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
-        .when(active, |el| {
-            el.bg(hsla_from_rgb(c.window_bg))
-                .border_color(hsla_from_rgb(c.border_subtle))
-                .font_weight(FontWeight::SEMIBOLD)
-        })
+        .when(active, |el| el.bg(hsla_from_rgb(c.window_bg)))
         .child(icon_svg(icon, 14., fg))
         .when(!compact, |el| el.child(label))
 }
@@ -127,6 +129,70 @@ pub(super) fn library_row(theme: Theme, selected: bool) -> Div {
         })
         .when(!selected, |el| {
             el.hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+        })
+}
+
+pub(in crate::app) const SAVE_MARK_SIZE: f32 = 22.;
+
+/// A single fixed hit target. Hover changes only the glyph, not the layout.
+pub(in crate::app) fn save_mark(
+    theme: Theme,
+    app: &WeakEntity<MdViewApp>,
+    path: PathBuf,
+) -> Stateful<Div> {
+    let accent = hsla_from_rgb(theme.chrome.accent);
+    let app = app.clone();
+    let hint = format!("Save {}", file_name(&path));
+    div()
+        .id("modified-note")
+        .group("save-mark")
+        .role(gpui::Role::Button)
+        .aria_label(hint.clone())
+        .tooltip(tip(theme, hint))
+        .cursor_pointer()
+        .focusable()
+        .tab_stop(true)
+        .focus_visible(move |s| s.bg(hsla_from_rgb(theme.chrome.active_bg)))
+        .size(px(SAVE_MARK_SIZE))
+        .flex_none()
+        .relative()
+        .rounded(px(4.))
+        .hover(move |s| s.bg(accent.opacity(0.11)))
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(accent)
+                .group_hover("save-mark", |s| s.opacity(0.))
+                .child("M"),
+        )
+        .child(
+            div()
+                .absolute()
+                .inset_0()
+                .flex()
+                .items_center()
+                .justify_center()
+                .opacity(0.)
+                .group_hover("save-mark", |s| s.opacity(1.))
+                .child(icon_svg(Icon::Save, 14., accent)),
+        )
+        // This button disappears on success. Don't strand keyboard focus on it
+        // or take it away from an editor when saving a background tab.
+        .on_mouse_down(MouseButton::Left, |_, window, _| window.prevent_default())
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            let _ = app.update(cx, |view, cx| {
+                if !matches!(event, gpui::ClickEvent::Mouse(_)) {
+                    view.focus_handle.focus(window, cx);
+                }
+                view.save_path(&path, window, cx);
+            });
         })
 }
 
@@ -177,8 +243,11 @@ enum Command {
     MarkdownLink,
     Relative,
     Absolute,
+    CollapseAll,
     Refresh,
+    Open,
     Close,
+    Search(Mode),
 }
 
 impl Command {
@@ -191,8 +260,11 @@ impl Command {
             Self::MarkdownLink => "Copy Markdown Link",
             Self::Relative => "Copy Relative Path",
             Self::Absolute => "Copy Absolute Path",
+            Self::CollapseAll => "Collapse All Folders",
             Self::Refresh => "Refresh Library",
+            Self::Open => "Open Another Folder…",
             Self::Close => "Close Folder",
+            Self::Search(mode) => panel::mode_label(mode),
         }
     }
 }
@@ -258,6 +330,7 @@ pub(super) struct RowMenu {
     directory: bool,
     position: Point<Pixels>,
     focus: FocusHandle,
+    search_input: Option<FocusHandle>,
     commands: Vec<Command>,
     selected: Option<usize>,
 }
@@ -293,7 +366,11 @@ impl MdViewApp {
         }
         commands.extend([Command::Relative, Command::Absolute]);
         if path == folder.root {
-            commands.extend([Command::Refresh, Command::Close]);
+            commands.push(Command::Refresh);
+            if !folder.branches.is_empty() && !folder.show_search_results() {
+                commands.push(Command::CollapseAll);
+            }
+            commands.extend([Command::Open, Command::Close]);
         }
         let focus = cx.focus_handle();
         focus.focus(window, cx);
@@ -302,8 +379,38 @@ impl MdViewApp {
             directory,
             position,
             focus,
+            search_input: None,
             commands,
             selected: None,
+        });
+        cx.notify();
+    }
+
+    pub(super) fn show_search_modes(
+        &mut self,
+        position: Point<Pixels>,
+        input: FocusHandle,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.dismiss_menus();
+        let Some(folder) = &mut self.folder else {
+            return;
+        };
+        let Some(panel) = &folder.panel else {
+            return;
+        };
+        let modes = [Mode::Files, Mode::Text, Mode::Tags, Mode::Backlinks];
+        let focus = cx.focus_handle();
+        focus.focus(window, cx);
+        folder.menu = Some(RowMenu {
+            path: folder.root.clone(),
+            directory: true,
+            position,
+            focus,
+            search_input: Some(input),
+            commands: modes.into_iter().map(Command::Search).collect(),
+            selected: modes.iter().position(|&mode| mode == panel.mode),
         });
         cx.notify();
     }
@@ -315,7 +422,10 @@ impl MdViewApp {
     ) -> Option<RowMenu> {
         let menu = self.folder.as_mut()?.menu.take()?;
         if menu.focus.is_focused(window) {
-            self.focus_handle.focus(window, cx);
+            menu.search_input
+                .as_ref()
+                .unwrap_or(&self.focus_handle)
+                .focus(window, cx);
         }
         cx.notify();
         Some(menu)
@@ -370,32 +480,30 @@ impl MdViewApp {
                 ));
                 self.set_transient_notice("Path copied", cx);
             }
+            Command::CollapseAll => self.collapse_all_tree_dirs(cx),
             Command::Refresh => self.refresh_library(cx),
+            Command::Open => self.prompt_open_folder(cx),
+            Command::Search(mode) => self.change_library_mode(mode, window, cx),
             Command::Close => {
                 self.folder = None;
-                self.show_sidebar = false;
+                self.show_sidebar = self.workspace.open_notes().next().is_some();
                 cx.notify();
             }
         }
     }
 
-    fn library_menu_key(
-        &mut self,
-        event: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    fn library_menu_key(&mut self, key: &str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(menu) = self.folder.as_mut().and_then(|f| f.menu.as_mut()) else {
             return;
         };
         let count = menu.commands.len();
-        match event.keystroke.key.as_str() {
-            "escape" => {
+        match key {
+            "escape" | "tab" => {
                 self.dismiss_library_menu(window, cx);
             }
             "down" => menu.selected = Some(menu.selected.map_or(0, |i| (i + 1) % count)),
             "up" => menu.selected = Some((menu.selected.unwrap_or(0) + count - 1) % count),
-            "enter" => {
+            "enter" | "return" => {
                 let command = menu.commands[menu.selected.unwrap_or(0)];
                 self.library_command(command, window, cx);
             }
@@ -407,22 +515,40 @@ impl MdViewApp {
 
     fn render_library_menu(&self, menu: &RowMenu, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
+        let modes = menu.search_input.is_some();
+        let title = if modes {
+            "Search by".to_owned()
+        } else {
+            file_name(&menu.path)
+        };
         let mut items = div()
             .id("library-row-menu")
             .role(gpui::Role::Menu)
-            .aria_label(file_name(&menu.path))
+            .aria_label(title.clone())
             .track_focus(&menu.focus)
             .occlude()
             .flex()
             .flex_col()
-            .w(px(206.))
+            .w(px(if modes { 128. } else { 206. }))
             .p(px(4.))
             .rounded(px(7.))
             .border_1()
             .shadow_md()
             .border_color(hsla_from_rgb(chrome.border))
             .bg(hsla_from_rgb(chrome.menu_bg))
-            .on_key_down(cx.listener(Self::library_menu_key))
+            // The reader binds these keys to actions before raw key events.
+            .on_action(cx.listener(|this, _: &ScrollLineDown, window, cx| {
+                this.library_menu_key("down", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &ScrollLineUp, window, cx| {
+                this.library_menu_key("up", window, cx)
+            }))
+            .on_action(cx.listener(|this, _: &CloseDrawer, window, cx| {
+                this.library_menu_key("escape", window, cx)
+            }))
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                this.library_menu_key(&event.keystroke.key, window, cx)
+            }))
             .on_mouse_down_out(cx.listener(|this, _, window, cx| {
                 this.dismiss_library_menu(window, cx);
             }))
@@ -438,7 +564,7 @@ impl MdViewApp {
                     .text_color(hsla_from_rgb(chrome.text_muted))
                     .text_size(px(11.5))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(label(file_name(&menu.path))),
+                    .child(label(title)),
             );
         for (index, &command) in menu.commands.iter().enumerate() {
             if matches!(command, Command::Relative | Command::Refresh) {
@@ -490,65 +616,101 @@ impl MdViewApp {
         let chrome = theme.chrome;
         let app = cx.weak_entity();
         let parent = folder.root.clone();
-        let can_collapse = !folder.branches.is_empty() && folder.panel.is_none();
-        let caption = folder.panel.as_ref().and_then(SearchPanel::caption);
-        let show_name = caption.is_none() || self.config.sidebar_width >= 205.;
+        let filtering = folder.show_search_results();
+        let name = file_name(&folder.root);
+        let searching = folder.panel.is_some();
+        // The overflow menu also offers Collapse All and Refresh. Leave room
+        // for the folder name before adding these extra buttons to the row.
+        let wide = self.config.sidebar_width >= 270.;
+        let caption = folder.panel.as_ref().and_then(|panel| panel.caption(!wide));
+        let can_collapse = !filtering && !folder.collapsed && !folder.branches.is_empty();
         let row = div()
             .id("library-root")
             .w_full()
-            .h(px(34.))
+            .h(px(30.))
             .flex_none()
             .flex()
             .items_center()
             .gap(px(2.))
-            .px(px(6.))
+            .px(px(5.))
             .on_mouse_down(MouseButton::Right, right_click(&app, &folder.root, true))
+            // Only the disclosure and label toggle the tree. Actions have their own hit targets.
             .child(
                 div()
-                    .id("folder-switch")
-                    .role(gpui::Role::Button)
-                    .aria_label("Open another folder")
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(move |s| s.bg(hsla_from_rgb(chrome.active_bg)))
-                    .h(px(24.))
+                    .id("library-root-toggle")
+                    .flex_1()
+                    .min_w_0()
+                    .h(px(26.))
                     .flex()
                     .items_center()
-                    .gap(px(6.))
-                    .px(px(4.))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
-                    .tooltip(tip(
-                        theme,
-                        format!("Open another folder…\n{}", folder.root.display()),
-                    ))
-                    .on_click(cx.listener(|this, _, _, cx| this.prompt_open_folder(cx)))
-                    .child(icon_svg(
-                        Icon::FolderOpen,
-                        14.,
-                        hsla_from_rgb(chrome.text_muted),
-                    ))
-                    .when(show_name, |el| {
-                        el.flex_1().min_w_0().child(
-                            label(file_name(&folder.root).to_uppercase())
-                                .text_size(px(10.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(hsla_from_rgb(chrome.text_muted)),
-                        )
-                    }),
+                    .gap(px(3.))
+                    .px(px(3.))
+                    .rounded(px(5.))
+                    .text_size(px(13.))
+                    .text_color(hsla_from_rgb(chrome.text))
+                    .tooltip(tip(theme, folder.root.display().to_string()))
+                    .when(!filtering, |el| {
+                        let action = if folder.collapsed {
+                            "Expand"
+                        } else {
+                            "Collapse"
+                        };
+                        el.role(gpui::Role::Button)
+                            .aria_label(format!("{action} {name}"))
+                            .focusable()
+                            .tab_stop(true)
+                            .focus_visible(move |s| s.bg(hsla_from_rgb(chrome.active_bg)))
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(folder) = &mut this.folder {
+                                    folder.collapsed = !folder.collapsed;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(icon_svg(
+                                if folder.collapsed {
+                                    Icon::ChevronRight
+                                } else {
+                                    Icon::ChevronDown
+                                },
+                                11.,
+                                hsla_from_rgb(chrome.text_muted),
+                            ))
+                    })
+                    .child(icon_svg(Icon::Folder, 14., hsla_from_rgb(chrome.accent)))
+                    .child(label(name).ml(px(2.))),
             )
-            .when_some(caption, |el, caption| {
+            .when_some(caption, |el, (count, detail)| {
                 el.child(
-                    clipped(caption.clone())
+                    clipped(count)
                         .id("library-match-count")
-                        .when(show_name, |el| el.max_w(px(80.)))
-                        .when(!show_name, |el| el.flex_1())
+                        .max_w(px(if wide { 80. } else { 38. }))
                         .text_size(px(11.))
                         .text_color(hsla_from_rgb(chrome.text_muted))
-                        .tooltip(tip(theme, caption)),
+                        .tooltip(tip(theme, detail)),
                 )
             })
+            .child(
+                button(
+                    theme,
+                    "search-files",
+                    Icon::Search,
+                    if searching {
+                        "Close search"
+                    } else {
+                        "Find by file name or path"
+                    },
+                )
+                .when(searching, |el| el.bg(hsla_from_rgb(chrome.active_bg)))
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    if searching {
+                        this.close_library_search(window, cx);
+                    } else {
+                        this.start_library_search(Mode::Files, window, cx);
+                    }
+                })),
+            )
             .child(
                 button(theme, "library-new", Icon::Plus, "New note").on_click(cx.listener(
                     move |this, _, window, cx| {
@@ -556,7 +718,7 @@ impl MdViewApp {
                     },
                 )),
             )
-            .when(can_collapse, |el| {
+            .when(wide && can_collapse, |el| {
                 el.child(
                     button(
                         theme,
@@ -567,7 +729,7 @@ impl MdViewApp {
                     .on_click(cx.listener(|this, _, _, cx| this.collapse_all_tree_dirs(cx))),
                 )
             })
-            .when(folder.watch_failed, |el| {
+            .when(wide && folder.watch_failed, |el| {
                 el.child(
                     button(theme, "library-refresh", Icon::RotateCcw, "Refresh library")
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_library(cx))),
@@ -579,16 +741,17 @@ impl MdViewApp {
             .flex_none()
             .flex()
             .flex_col()
-            .border_b_1()
-            .border_color(hsla_from_rgb(chrome.border_subtle))
-            .child(
-                div()
-                    .w_full()
-                    .px(px(8.))
-                    .pt(px(8.))
-                    .child(self.render_library_search(folder.panel.as_ref(), cx)),
-            )
+            .pt(px(5.))
             .child(row)
+            .when_some(folder.panel.as_ref(), |el, panel| {
+                el.child(
+                    div()
+                        .w_full()
+                        .px(px(6.))
+                        .py(px(4.))
+                        .child(self.render_library_search(panel, cx)),
+                )
+            })
             .when(folder.watch_failed, |el| {
                 el.child(
                     div()

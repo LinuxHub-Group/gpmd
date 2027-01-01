@@ -137,13 +137,7 @@ fn ensure_dir(path: &Path) -> Result<Dir> {
     match Dir::open(path) {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             let parent = ensure_dir(dir_of(path)?)?;
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            if let Err(e) = builder.create(parent.child(path)?) {
+            if let Err(e) = super::fsutil::create_private_dir(&parent.child(path)?) {
                 if e.kind() != io::ErrorKind::AlreadyExists {
                     return Err(e);
                 }
@@ -172,7 +166,10 @@ pub(super) struct Store {
 
 impl Store {
     pub(super) fn open() -> Result<Self> {
-        let dir = ensure_dir(&store_path()?)?;
+        let path = store_path()?;
+        let dir = ensure_dir(&path).map_err(|e| {
+            super::fsutil::storage_error(&format!("Cannot open recovery at {}", path.display()), e)
+        })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -187,7 +184,8 @@ impl Store {
             Err(err) if err.kind() == io::ErrorKind::AlreadyExists => open_file(&path, true)?.0,
             Err(err) => return Err(err),
         };
-        lock.lock()?;
+        lock.lock()
+            .map_err(|e| super::fsutil::storage_error("Cannot lock recovery storage", e))?;
         dir.check()?;
         Ok(Self { dir, _lock: lock })
     }
@@ -361,6 +359,7 @@ impl Store {
 
     pub(super) fn archive(&self, path: &Path, kind: Kind, data: &[u8]) -> Result<()> {
         self.put(path, kind, &unique(), data, &[])
+            .map_err(|e| super::fsutil::storage_error("Cannot archive the original note", e))
     }
 
     fn put(

@@ -4,13 +4,12 @@ mod buffer;
 mod viewport;
 pub(crate) use buffer::MAX_EDITOR_BYTES;
 
-use buffer::{byte_at, clean, Buffer, Selection};
+use buffer::{clean, Buffer, Selection};
 use gpui::{
-    canvas, div, point, prelude::*, px, App, Bounds, ClipboardEntry, ClipboardItem, Context,
-    CursorStyle, DispatchPhase, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle,
-    Focusable, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
-    Point, ScrollEvent, SharedString, TextInputAction, TextInputConfiguration, UTF16Selection,
-    Window,
+    canvas, div, point, prelude::*, px, App, Bounds, ClipboardItem, Context, CursorStyle,
+    DispatchPhase, ElementInputHandler, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+    ScrollEvent, SharedString, TextInputAction, TextInputConfiguration, UTF16Selection, Window,
 };
 use mdview::theme::Theme;
 use std::ops::Range;
@@ -191,20 +190,11 @@ impl NoteInput {
         if self.style.read_only {
             return;
         }
-        let text = if self.style.multiline {
-            crate::paste::clipboard_text(&item, plain).or_else(|| item.text())
-        } else {
-            item.text()
-        };
-        if let Some(text) = text.filter(|text| !text.is_empty()) {
-            self.insert(&text, cx);
-        } else if self.style.multiline && !plain {
-            for entry in item.into_entries() {
-                if let ClipboardEntry::Image(image) = entry {
-                    cx.emit(InputEvent::PasteImage(image));
-                    break;
-                }
-            }
+        use crate::paste::{clipboard, Paste};
+        match clipboard(item, plain || !self.style.multiline) {
+            Some(Paste::Text(text)) => self.insert(&text, cx),
+            Some(Paste::Image(image)) => cx.emit(InputEvent::PasteImage(image)),
+            None => (),
         }
     }
     fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -218,11 +208,20 @@ impl NoteInput {
         if (mods.alt && (!mac || primary || mods.control)) || (!mac && mods.platform) {
             return;
         }
-        // While composing, leave navigation, Enter, Escape and deletion to the IME.
+        let plain = !(mods.alt || mods.control || mods.platform);
         if self.doc.marked.is_some() && !primary {
+            // Native IMEs normally consume these keys first. Don't let a
+            // residual Escape bubble to the dialog or Enter submit it.
+            if plain {
+                if let Some(changed) = self.doc.composition_key(key) {
+                    self.release_tab = false;
+                    self.edited(changed, cx);
+                    self.notify_platform(window);
+                    cx.stop_propagation();
+                }
+            }
             return;
         }
-        let plain = !(mods.alt || mods.control || mods.platform);
         let selection = self.doc.sel.range();
         let head = self.doc.sel.head;
         let writable = !self.style.read_only;
@@ -478,12 +477,8 @@ impl EntityInputHandler for NoteInput {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let range = self.doc.bytes(range);
-        self.doc.sel = Selection {
-            anchor: range.start,
-            head: range.end,
-        };
-        self.selection_changed(Caret::new(range.end), cx);
+        self.doc.select_utf16(range);
+        self.selection_changed(Caret::new(self.doc.sel.head), cx);
         self.notify_platform(window);
     }
     fn marked_text_range(&self, _: &mut Window, _: &mut Context<Self>) -> Option<Range<usize>> {
@@ -508,9 +503,16 @@ impl EntityInputHandler for NoteInput {
         if self.style.read_only {
             return;
         }
-        if !self.style.multiline && matches!(text, "\r" | "\n" | "\r\n") {
-            cx.emit(InputEvent::Submit);
-            return;
+        if matches!(text, "\r" | "\n" | "\r\n") {
+            if let Some(changed) = self.doc.composition_key("enter") {
+                self.edited(changed, cx);
+                self.notify_platform(window);
+                return;
+            }
+            if !self.style.multiline {
+                cx.emit(InputEvent::Submit);
+                return;
+            }
         }
         let text = clean(text, self.style.multiline);
         let changed = self.doc.insert(self.doc.target(range), &text, true);
@@ -528,16 +530,9 @@ impl EntityInputHandler for NoteInput {
         if self.style.read_only {
             return;
         }
-        let range = self.doc.target(range);
-        let text = clean(text, self.style.multiline);
-        let after = selection.map_or_else(
-            || Selection::caret(range.start + text.len()),
-            |sel| Selection {
-                anchor: range.start + byte_at(&text, sel.start),
-                head: range.start + byte_at(&text, sel.end),
-            },
-        );
-        let changed = self.doc.replace(range, &text, after, true, false);
+        let changed = self
+            .doc
+            .preedit(range, text, selection, self.style.multiline);
         self.edited(changed, cx);
         self.notify_platform(window);
     }
@@ -546,11 +541,11 @@ impl EntityInputHandler for NoteInput {
         range: Range<usize>,
         bounds: Bounds<Pixels>,
         window: &mut Window,
-        cx: &mut Context<Self>,
+        _: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
-        self.selection_bounds_for_range(range, bounds, window, cx)
-            .into_iter()
-            .next()
+        self.view
+            .ensure_layout(Some(bounds), &self.doc, &self.style, window.text_system());
+        self.view.native_bounds(range, &self.doc)
     }
     fn selection_bounds_for_range(
         &mut self,
@@ -559,18 +554,18 @@ impl EntityInputHandler for NoteInput {
         window: &mut Window,
         _: &mut Context<Self>,
     ) -> Vec<Bounds<Pixels>> {
-        if self.view.reveal {
-            self.view
-                .layout(bounds, &self.doc, &self.style, window.text_system());
-        }
-        self.view.rectangles(self.doc.bytes(range))
+        self.view
+            .ensure_layout(Some(bounds), &self.doc, &self.style, window.text_system());
+        self.view.native_selection(range, &self.doc)
     }
     fn character_index_for_point(
         &mut self,
         point: Point<Pixels>,
-        _: &mut Window,
+        window: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<usize> {
+        self.view
+            .ensure_layout(None, &self.doc, &self.style, window.text_system());
         self.view.native_hit(point, &self.doc)
     }
 }

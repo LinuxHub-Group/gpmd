@@ -4,7 +4,7 @@
 //! Architecture & performance guarantees:
 //! - **Zero startup cost**: System fonts for Mermaid `<text>` rendering are loaded lazily once
 //!   inside a [`OnceLock`] on the background worker thread when the first Mermaid diagram is
-//!   actually rendered — NEVER during `MdViewApp::new`.
+//!   actually rendered — never at application startup.
 //! - **0% idle CPU/GPU**: Rendering is triggered strictly on demand for visible viewport blocks,
 //!   deduplicated via `Pending` cache entries, executed off-thread on `cx.background_executor()`,
 //!   and cached in a strictly bounded LRU (`RICH_CACHE_MAX_ENTRIES` / `RICH_CACHE_MAX_BYTES`).
@@ -160,6 +160,21 @@ impl RichRenderCache {
         let cloned = self.entries.get(key)?.clone();
         self.touch_lru(key);
         Some(cloned)
+    }
+
+    /// Return the cached state or schedule a single request on the first miss.
+    pub fn get_or_request(
+        &mut self,
+        key: RichRenderKey,
+        schedule: impl FnOnce(RichRenderKey),
+    ) -> RichRenderEntry {
+        if let Some(entry) = self.get(&key) {
+            return entry;
+        }
+        if self.mark_pending(key.clone()) {
+            schedule(key);
+        }
+        RichRenderEntry::Pending
     }
 
     /// Marks `key` as [`RichRenderEntry::Pending`] if absent, returning `true` when the caller
@@ -747,6 +762,26 @@ mod tests {
         assert!(render_math_to_raster(r"\frac{1}{", Theme::dark(), 15.0, 2.0).is_err());
         assert!(render_inline_math_to_raster("", Theme::dark(), 15.0, 2.0).is_err());
         assert!(render_mermaid_to_raster("", Theme::dark(), 2.0).is_err());
+    }
+
+    #[test]
+    fn rich_requests_only_schedule_on_miss_and_retry_after_pending_clear() {
+        let mut cache = RichRenderCache::new();
+        let key = RichRenderKey::new(RichKind::InlineMath, "x", ThemeMode::Dark, 17.5);
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            let entry = cache.get_or_request(key.clone(), |k| requests.push(k));
+            assert!(matches!(entry, RichRenderEntry::Pending));
+        }
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0], key);
+        cache.clear_pending();
+        cache.get_or_request(key.clone(), |k| requests.push(k));
+        assert_eq!(requests.len(), 2);
+
+        cache.insert_error(key.clone(), "invalid math".into());
+        let entry = cache.get_or_request(key, |_| panic!("cached errors must not retry"));
+        assert!(matches!(entry, RichRenderEntry::Error(_)));
     }
 
     #[test]

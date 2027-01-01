@@ -2,14 +2,32 @@
 //! scope. Closing the panel restores the tree without reconstructing it.
 
 use gpui::{AnyWindowHandle, Entity, Subscription};
-use mdview::catalog::{self, Results};
+use mdview::catalog::{self, Results, TextCase};
 
 use super::controls::{button, clipped, file_name, label, more, right_click, tip};
 use super::*;
 use crate::note_input::{InputEvent, NoteInput};
 
+pub(super) fn mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Files => "Name",
+        Mode::Text => "Text",
+        Mode::Tags => "Tags",
+        Mode::Backlinks => "Backlinks",
+    }
+}
+
+impl FolderBrowser {
+    pub(super) fn show_search_results(&self) -> bool {
+        self.panel.as_ref().is_some_and(SearchPanel::show_results)
+    }
+}
+
 pub(super) struct SearchPanel {
     pub mode: Mode,
+    has_query: bool,
+    show_all: Arc<AtomicBool>,
+    text_case: TextCase,
     input: Entity<NoteInput>,
     _subscription: Subscription,
     scroll: UniformListScrollHandle,
@@ -21,6 +39,11 @@ pub(super) struct SearchPanel {
 }
 
 impl SearchPanel {
+    // Tags and backlinks can be browsed without entering a filter.
+    fn show_results(&self) -> bool {
+        self.has_query || matches!(self.mode, Mode::Tags | Mode::Backlinks)
+    }
+
     pub fn run(&mut self, root: &Path, active: Option<&Path>, cx: &mut Context<MdViewApp>) {
         self.job = None;
         self.results = None;
@@ -38,23 +61,19 @@ impl SearchPanel {
         }
         self.dirty = false;
         let mode = self.mode;
+        let text_case = self.text_case;
+        let show_all = self.show_all.load(Ordering::Relaxed);
         let query = self.input.read(cx).text().to_owned();
-        let prompt = match mode {
-            Mode::Files if query.is_empty() => Some("Type part of a filename or path."),
-            Mode::Text if query.is_empty() => {
-                Some("Find exact, case-sensitive text in saved notes.")
-            }
-            Mode::Backlinks
-                if !active
-                    .is_some_and(|path| path.starts_with(root) && tree::is_markdown(path)) =>
-            {
-                Some("Open a note in this folder to see its backlinks.")
-            }
-            _ => None,
-        };
+        self.has_query = !query.is_empty();
         cx.notify();
-        if let Some(prompt) = prompt {
-            self.message = prompt.into();
+        if !self.show_results() {
+            self.message.clear();
+            return;
+        }
+        if mode == Mode::Backlinks
+            && !active.is_some_and(|path| path.starts_with(root) && tree::is_markdown(path))
+        {
+            self.message = "Open a note in this folder to see its backlinks.".into();
             return;
         }
         let root = root.to_owned();
@@ -67,9 +86,19 @@ impl SearchPanel {
             let executor = cx.background_executor();
             executor.timer(Duration::from_millis(135)).await;
             let results = executor
-                .spawn(
-                    async move { catalog::search(&root, mode, &query, current.as_deref(), &work) },
-                )
+                .spawn(async move {
+                    if mode == Mode::Files {
+                        return catalog::search_names(&root, &query, show_all, &work);
+                    }
+                    catalog::search_with_text_case(
+                        &root,
+                        mode,
+                        &query,
+                        current.as_deref(),
+                        text_case,
+                        &work,
+                    )
+                })
                 .await;
             let pending = this.update(cx, |view, cx| {
                 let folder = view.folder.as_mut()?;
@@ -84,7 +113,15 @@ impl SearchPanel {
                 panel.job = None;
                 match results {
                     Ok(results) => {
-                        panel.message = "No matching notes.".into();
+                        panel.message = match mode {
+                            Mode::Files => "No matching filenames or paths.",
+                            Mode::Text => "No matching text in saved notes.",
+                            Mode::Tags if !panel.has_query => "No tags found.",
+                            Mode::Tags => "No matching tags.",
+                            Mode::Backlinks if !panel.has_query => "No backlinks found.",
+                            Mode::Backlinks => "No matching backlinks.",
+                        }
+                        .into();
                         panel.results = Some(Arc::new(results));
                     }
                     Err(error) => {
@@ -120,72 +157,113 @@ impl SearchPanel {
         Some((hit.path.clone(), hit.line))
     }
 
-    fn render_modes(&self, app: &MdViewApp, cx: &mut Context<MdViewApp>) -> AnyElement {
-        let theme = app.theme;
+    fn case_button(&self, theme: Theme, cx: &mut Context<MdViewApp>) -> impl IntoElement {
         let chrome = theme.chrome;
-        let narrow = app.config.sidebar_width < 205.;
-        let mut modes = div().w_full().flex().items_center().justify_between();
-        for (mode, name, hint) in [
-            (Mode::Files, "Name", "Filter by filename or path"),
-            (Mode::Text, "Text", "Full-text search in saved notes"),
-            (Mode::Tags, "Tags", "Browse and filter tags"),
-            (
-                Mode::Backlinks,
-                if narrow { "Links" } else { "Backlinks" },
-                "Notes linking to the active note",
-            ),
-        ] {
-            modes = modes.child(
-                div()
-                    .id(name)
-                    .role(gpui::Role::Button)
-                    .aria_label(hint)
-                    .focusable()
-                    .tab_stop(true)
-                    .focus_visible(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
-                    .flex()
-                    .h(px(24.))
-                    .min_w_0()
-                    .items_center()
-                    .justify_center()
-                    .px(px(if narrow { 2. } else { 5. }))
-                    .rounded(px(4.))
-                    .cursor_pointer()
-                    .text_size(px(if narrow { 10.5 } else { 11.5 }))
-                    .font_weight(FontWeight::MEDIUM)
-                    .whitespace_nowrap()
-                    .overflow_hidden()
-                    .text_color(hsla_from_rgb(chrome.text_muted))
-                    .when(mode == self.mode, |el| {
-                        el.bg(hsla_from_rgb(chrome.accent).opacity(0.11))
-                            .text_color(hsla_from_rgb(chrome.accent))
-                    })
-                    .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
-                    .tooltip(tip(theme, hint))
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.start_library_search(mode, window, cx)
-                    }))
-                    .child(name),
-            );
-        }
-        modes.into_any_element()
+        let sensitive = self.text_case == TextCase::Sensitive;
+        let hint = if sensitive {
+            "Match case: on. Click to ignore case."
+        } else {
+            "Match case: off. Click to match case."
+        };
+        div()
+            .id("library-match-case")
+            .role(gpui::Role::Button)
+            .aria_label("Match case")
+            .aria_toggled(sensitive.into())
+            .focusable()
+            .tab_stop(true)
+            .flex_none()
+            .w(px(24.))
+            .h(px(22.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(4.))
+            .border_1()
+            .border_color(transparent_black())
+            .focus_visible(move |s| s.border_color(hsla_from_rgb(chrome.accent)))
+            .cursor_pointer()
+            .text_size(px(12.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(hsla_from_rgb(chrome.text_muted))
+            .when(sensitive, |el| {
+                el.bg(hsla_from_rgb(chrome.accent).opacity(0.11))
+                    .text_color(hsla_from_rgb(chrome.accent))
+            })
+            .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+            .tooltip(tip(theme, hint))
+            .on_click(cx.listener(|this, _, _, cx| {
+                let Some(folder) = &mut this.folder else {
+                    return;
+                };
+                let Some(panel) = folder.panel.as_mut().filter(|p| p.mode == Mode::Text) else {
+                    return;
+                };
+                panel.text_case = match panel.text_case {
+                    TextCase::Sensitive => TextCase::Insensitive,
+                    TextCase::Insensitive => TextCase::Sensitive,
+                };
+                panel.run(&folder.root, folder.active.as_deref(), cx);
+            }))
+            .child("Aa")
     }
 
-    pub(super) fn caption(&self) -> Option<String> {
-        self.results.as_ref().map(|results| {
-            let count = results.hits.len();
-            let mut text = if results.truncated {
-                format!("{count}+ matches")
-            } else if count == 1 {
-                "1 match".into()
-            } else {
-                format!("{count} matches")
-            };
-            if results.skipped > 0 {
-                text.push_str(&format!(" · {} skipped", results.skipped));
-            }
-            text
-        })
+    fn mode_button(&self, theme: Theme, cx: &mut Context<MdViewApp>) -> impl IntoElement {
+        let chrome = theme.chrome;
+        let input = self.input.focus_handle(cx);
+        let name = mode_label(self.mode);
+        div()
+            .id("library-search-mode")
+            .role(gpui::Role::Button)
+            .aria_label(format!("Search by {name}"))
+            .focusable()
+            .tab_stop(true)
+            .focus_visible(move |s| s.bg(hsla_from_rgb(chrome.active_bg)))
+            .flex_none()
+            .max_w(gpui::relative(0.54))
+            .flex()
+            .items_center()
+            .h(px(22.))
+            .px(px(3.))
+            .gap(px(2.))
+            .rounded(px(4.))
+            .cursor_pointer()
+            .text_size(px(11.5))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(hsla_from_rgb(chrome.text))
+            .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+            .on_click(
+                cx.listener(move |this, event: &gpui::ClickEvent, window, cx| {
+                    this.show_search_modes(event.position(), input.clone(), window, cx);
+                }),
+            )
+            .child(clipped(name.into()))
+            .child(icon_svg(
+                Icon::ChevronDown,
+                11.,
+                hsla_from_rgb(chrome.text_muted),
+            ))
+    }
+
+    pub(super) fn caption(&self, compact: bool) -> Option<(String, String)> {
+        let results = self.results.as_ref().filter(|r| !r.hits.is_empty())?;
+        let count = results.hits.len();
+        let number = if results.truncated {
+            format!("{count}+")
+        } else {
+            count.to_string()
+        };
+        let matches = if count == 1 {
+            "1 match".into()
+        } else {
+            format!("{number} matches")
+        };
+        let mut detail = matches.clone();
+        if results.skipped > 0 {
+            detail.push_str(&format!(" · {} skipped", results.skipped));
+        }
+        let label = if compact { number } else { matches };
+        Some((label, detail))
     }
 
     pub fn render_results(
@@ -201,7 +279,10 @@ impl SearchPanel {
                 .p(px(12.))
                 .text_size(px(12.))
                 .text_color(hsla_from_rgb(chrome.text_muted))
-                .child(self.message.clone());
+                .child(self.message.clone())
+                .when_some(self.results.as_ref().filter(|r| r.skipped > 0), |el, r| {
+                    el.child(div().child(format!("{} skipped", r.skipped)))
+                });
             return (message.into_any_element(), None);
         };
         let app = cx.weak_entity();
@@ -299,7 +380,7 @@ impl SearchPanel {
 impl MdViewApp {
     pub(super) fn render_library_search(
         &self,
-        panel: Option<&SearchPanel>,
+        panel: &SearchPanel,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = self.theme;
@@ -310,95 +391,73 @@ impl MdViewApp {
             .h(px(30.))
             .flex()
             .items_center()
-            .pl(px(8.))
-            .gap(px(6.))
             .rounded(px(6.))
             .border_1()
             .border_color(hsla_from_rgb(chrome.border))
-            .bg(hsla_from_rgb(chrome.window_bg))
-            .child(icon_svg(
-                Icon::Search,
-                14.,
-                hsla_from_rgb(chrome.text_muted),
-            ));
-        let Some(panel) = panel else {
-            let shortcut = self.config.keybindings.display(KeyAction::SearchLibrary);
-            return field
-                .role(gpui::Role::Button)
-                .aria_label("Search library")
-                .focusable()
-                .tab_stop(true)
-                .focus_visible(move |s| s.border_color(hsla_from_rgb(chrome.accent)))
-                .cursor(CursorStyle::IBeam)
-                .hover(move |s| s.border_color(hsla_from_rgb(chrome.accent)))
-                .tooltip(tip(theme, format!("Search library ({shortcut})")))
-                .on_click(cx.listener(|this, _, window, cx| this.search_library(window, cx)))
-                .pr(px(8.))
-                .text_size(px(12.5))
-                .text_color(hsla_from_rgb(chrome.text_muted))
-                .child(label("Search library".into()))
-                .when(self.config.sidebar_width >= 220., |el| {
-                    el.child(
-                        clipped(shortcut)
-                            .max_w(gpui::relative(0.4))
-                            .text_size(px(10.5)),
-                    )
-                })
-                .into_any_element();
-        };
+            .bg(hsla_from_rgb(chrome.window_bg));
 
         let font = self.settings.effective_body_font(&self.config);
         panel.input.update(cx, |input, _| {
             input.set_style(theme, font, 13., false, false)
         });
-        let focus = panel.input.focus_handle(cx);
-        div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
+        field
+            .px(px(3.))
+            .gap(px(2.))
+            .border_color(hsla_from_rgb(chrome.accent))
+            .on_action(cx.listener(|this, _: &CloseDrawer, window, cx| {
+                this.close_library_search(window, cx)
+            }))
             .child(
-                field
-                    .pr(px(3.))
-                    .cursor(CursorStyle::IBeam)
-                    .border_color(hsla_from_rgb(chrome.accent))
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        focus.focus(window, cx)
-                    })
-                    .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .h_full()
-                            .overflow_hidden()
-                            .child(panel.input.clone()),
-                    )
-                    .child(
-                        button(
-                            theme,
-                            "close-library-search",
-                            Icon::WindowClose,
-                            "Return to tree (Esc)",
-                        )
-                        .on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.close_library_search(window, cx)
-                            }),
-                        ),
-                    ),
+                div()
+                    .min_w_0()
+                    .flex_1()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(panel.input.clone()),
             )
-            .child(panel.render_modes(self, cx))
+            .child(panel.mode_button(theme, cx))
+            .when(panel.mode == Mode::Text, |el| {
+                el.child(panel.case_button(theme, cx))
+            })
+            .child(
+                button(
+                    theme,
+                    "close-library-search",
+                    Icon::WindowClose,
+                    "Close search (Esc)",
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.close_library_search(window, cx))),
+            )
             .into_any_element()
     }
 
     pub fn library_input_focused(&self, window: &Window, cx: &App) -> bool {
         self.show_sidebar
-            && self.active_sidebar_tab() == SidebarTab::Files
             && self
                 .folder
                 .as_ref()
                 .and_then(|f| f.panel.as_ref())
                 .is_some_and(|panel| panel.input.focus_handle(cx).is_focused(window))
+    }
+
+    // Switching the filter in place should not discard a query already typed.
+    pub(super) fn change_library_mode(
+        &mut self,
+        mode: Mode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(folder) = &mut self.folder else {
+            return;
+        };
+        let Some(panel) = &mut folder.panel else {
+            return;
+        };
+        panel.input.focus_handle(cx).focus(window, cx);
+        if panel.mode != mode {
+            panel.mode = mode;
+            panel.run(&folder.root, folder.active.as_deref(), cx);
+        }
     }
 
     pub fn start_library_search(
@@ -408,14 +467,18 @@ impl MdViewApp {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_menus();
+        self.search.editing = false;
         self.show_sidebar = true;
-        self.sidebar_tab = SidebarTab::Files;
         let Some(folder) = &mut self.folder else {
             self.pick_library(Some((mode, window.window_handle())), cx);
             return;
         };
         folder.menu = None;
-        if let Some(panel) = folder.panel.as_ref().filter(|panel| panel.mode == mode) {
+        if let Some(panel) = &mut folder.panel {
+            if panel.mode != mode {
+                panel.mode = mode;
+                panel.run(&folder.root, folder.active.as_deref(), cx);
+            }
             panel.input.focus_handle(cx).focus(window, cx);
             panel.input.update(cx, |input, cx| input.select_all(cx));
             cx.notify();
@@ -447,6 +510,13 @@ impl MdViewApp {
         input.focus_handle(cx).focus(window, cx);
         let mut panel = SearchPanel {
             mode,
+            has_query: false,
+            show_all: folder.show_all.clone(),
+            text_case: folder
+                .panel
+                .as_ref()
+                .map(|p| p.text_case)
+                .unwrap_or_default(),
             input,
             _subscription: subscription,
             scroll: UniformListScrollHandle::new(),
@@ -460,8 +530,9 @@ impl MdViewApp {
         folder.panel = Some(panel);
     }
 
-    fn close_library_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn close_library_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(folder) = &mut self.folder {
+            folder.menu = None;
             folder.panel = None;
         }
         self.focus_handle.focus(window, cx);

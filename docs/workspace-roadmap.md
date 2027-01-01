@@ -42,42 +42,36 @@ We want to explore the local-first Markdown knowledge workspace **without compro
 
 ### P0 — Cross-Platform Correctness & CI (Must Fix Before Dogfooding)
 
-- [ ] **Expand CI matrix to Windows & macOS** (`.github/workflows/ci.yml`)
-  - Add `windows-latest` and `macos-latest` jobs running `cargo clippy --all-targets -- -D warnings` and `cargo test` on `exp/workspace` so platform-specific FFI and filesystem code is continuously verified.
-- [ ] **Audit and fix Windows file-locking / atomic replacement in `src/vault.rs` & `src/vault/fsutil.rs`**
-  - `LockedNote::open` (`src/vault.rs:286`) keeps the target file open with `read+write` and an exclusive `file.try_lock()` while `LockedNote::exchange` (`src/vault.rs:396`) calls Windows `ReplaceFileW` (`src/vault/fsutil.rs:622`), and `rename_note` (`src/vault.rs:498`) / `move_to_trash` (`src/vault.rs:390`) call `MoveFileExW` (`src/vault/fsutil.rs:601`).
-  - On Windows, `ReplaceFileW` / `MoveFileExW` can fail with `ERROR_SHARING_VIOLATION` / `ERROR_UNABLE_TO_REMOVE_REPLACED` when the target still has an open write handle or lock. Verify with native Windows tests (`cargo test`) covering save, rename, trash, and external-conflict flows.
-  - Also verify `Dir::open` (`src/vault/fsutil.rs:146`) opening every ancestor directory with `share_mode(3)` (denying `FILE_SHARE_DELETE`) on Windows under normal user permissions, synced folders (OneDrive / Dropbox), and antivirus scanners.
-- [ ] **Fix Linux `aarch64`/`arm` open(2) flag constants & deduplicate helpers**
-  - `src/vault/fsutil.rs` correctly handles Linux `arm`/`aarch64`/`powerpc` `O_DIRECTORY` and `O_NOFOLLOW` differences (`LEGACY_FLAGS`), but `src/paste/storage.rs` (`:41`, `:84`) and `src/workspace/shelf.rs` (`:178`, `:206`) hardcode x86_64 octal constants (`0o400000`, `0o200000`), which have different meanings on Linux ARM64.
-  - Extract a single shared platform-safe open-flag helper or reuse `src/vault/fsutil.rs` constants across `vault`, `paste`, and `shelf`.
+- [x] **Expand CI matrix to Windows & macOS** (`.github/workflows/ci.yml`)
+  - Pushes and PRs targeting `exp/workspace` run locked tests and strict Clippy independently on Linux x86-64/ARM64, Windows and macOS. This checks native code paths, not interactive desktop or cloud sync behavior.
+- [x] **Windows file locking and atomic replacement on local storage**
+  - After checking write access, `open_note` acquires a read/delete guard and revalidates identity. It denies writers without blocking `ReplaceFileW` or `MoveFileExW`. Ancestor handles request traverse access and deny delete sharing. Windows CI exercises save, rename, Trash, conflicting writers, deny-delete handles, ancestor moves and failed replacement cleanup.
+- [ ] **Windows field verification**: repeat these operations under normal user permissions with sync clients and antivirus scanners. See [workspace field checks](platform-notes.md#workspace-field-checks).
+- [x] **Architecture-specific Unix open flags**: `src/file_flags.rs` uses target `libc` constants for vault, catalog, attachments and shelf. Linux ARM64 and x86-64 CI exercise symlink and directory rejection. Darwin note opens use `O_NOFOLLOW_ANY` without `O_NOFOLLOW`.
 
 ### P1 — Native UX, IME, Storage Ergonomics & Polish
 
+- [x] **Input safeguards**: UTF-16 composition, pre-paint caret geometry, grapheme handling and explicit Windows UI/monospace CJK fallbacks. Linux headless tests cover wrapped and scrolled candidate bounds.
 - [ ] **Native CJK IME verification on Windows & macOS** (`src/note_input.rs`, `src/note_input/viewport.rs`)
   - Test real Chinese/Japanese/Korean IME candidate window positioning (`bounds_for_range`), composition underline styling, `Esc` cancel vs `Enter` commit, and Backspace during active composition.
   - Verify CJK font fallback in `NoteInput` on Windows (avoid relying on `".SystemUIFont"` alone where DirectWrite falls back poorly; see `docs/platform-notes.md`).
+- [x] **Clipboard routing and staging**: test empty text, mixed entries, supported image formats and size limits. Linux X11 smoke checks covered PNG paste and file drop, preview before save and byte-identical publication.
 - [ ] **Native clipboard image paste across all three OSes** (`src/paste.rs`, `src/note_input.rs`)
   - Verify screenshot paste (Snipping Tool / Win+Shift+S on Windows, Cmd+Ctrl+Shift+4 on macOS, wl-copy/xclip on Linux) and drag-and-drop image staging/publication.
-- [ ] **Pragmatic storage & sync-folder resilience** (`src/vault/`)
+- [x] **Storage safeguards**: report actionable storage errors, clean up verified untouched staging files and preserve ambiguous outcomes for recovery. No destructive fallback.
+- [ ] **Sync-folder field verification** (`src/vault/`)
   - Evaluate whether the strict syscall-level replacement policy in `src/vault/fsutil.rs` causes false-positive save rejections on common user environments (OneDrive, iCloud Drive, Dropbox, WSL/SMB/FUSE mounts, Windows symlinks/junctions).
   - Ensure any fallback or refusal reports a clear, actionable message without leaving orphaned `mdview-recover-*` directories on routine saves.
-- [ ] **Keep single-file reading distraction-free** (`src/workspace/chrome.rs`, `src/app.rs`)
-  - Audit the standalone single-file launch path (`mdview README.md`) so it feels nearly as light as v0.5.0 (e.g., evaluate whether a single-tab bar can stay subtle/compact, keep external-editor handoff discoverable, and ensure all new UI strictly uses monochrome SVG icons per `AGENT.md`).
-- [ ] **Cross-note search ergonomics** (`src/catalog.rs`, `src/folder/`)
-  - Consider optional case-insensitive toggle for full-text library search (currently strictly case-sensitive literal) while keeping zero-index speed and strict memory/result bounds.
+- [x] **Standalone reading**: omit the 41 px document bar for one clean standalone preview with no navigation history. Keep the filename, Split and external editor in the title bar. Safety notices remain independent.
+- [x] **Cross-note search**: Text mode defaults to Match case. Turning off **Aa** uses streaming Unicode lowercase matching with a bounded pattern, original source lines, cancellation and no persistent index.
 
 ### P2 — Architecture Preparation for Phase 2 (Cargo Workspace)
 
 Keep incremental changes on `exp/workspace` friendly to a future Cargo Workspace split:
 
-- [ ] **Avoid growing `MdViewApp` coupling** (`src/app.rs`, `src/workspace/`)
-  - Prefer passing explicit state/handles into `workspace`, `folder`, and `render` helpers instead of adding more direct private-field dependencies on `MdViewApp`.
-- [ ] **Prepare clean crate boundaries**
-  - Keep `src/catalog.rs` and `src/vault/` strictly free of GPUI dependencies (already in `src/lib.rs`).
-  - Gradually decouple `src/render.rs`, `src/diagram.rs`, `src/inline_math.rs`, `src/selectable_text.rs`, and `src/scrollbar.rs` from app-specific structs so they can move cleanly into `crates/gpmd-ui`.
-- [ ] **Isolate storage/config namespace before shipping a second binary**
-  - Parameterize the app config/data directory name (currently hardcoded to `mdview` for `config.toml`, `shelf-v1.json`, and `recovery-v1/`) so the future full-featured edition will not collide with `mdview` settings or recovery files.
+- [x] **Reduce window coupling**: `Workspace` derives compact reader state. Renderers emit typed `RenderAction`s; the host owns navigation, UI effects and task dispatch.
+- [x] **Prepare crate boundaries**: catalog and vault remain GPUI-free. Shared search highlighting uses a reveal callback. The renderer, diagrams, inline math, selectable text and scrollbars do not name `MdViewApp`.
+- [x] **Isolate storage**: the binary selects a process-wide `StorageProfile` before opening windows or starting workers. Settings, shelf and recovery default to `mdview-workspace`; `--legacy-profile` explicitly reads and writes `mdview`. No automatic migration or second binary.
 
 ---
 

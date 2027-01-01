@@ -274,7 +274,7 @@ impl MdViewApp {
             }
             Intent::Rename => {
                 let Some(tab) = self.tab() else { return };
-                let base = tab.base.clone();
+                let base = tab.base().clone();
                 let old = path.clone();
                 self.work(
                     "Renaming…",
@@ -286,7 +286,7 @@ impl MdViewApp {
                         this.workspace.history.forget(&old);
                         if let Some(tab) = this.tab_mut() {
                             tab.path = new.clone();
-                            tab.base = tab.base.renamed(&new);
+                            tab.base = Some(tab.base().renamed(&new));
                         }
                         this.current_path = Some(new.clone());
                         this.rename_shelf(&old, Some(&new), cx);
@@ -308,7 +308,7 @@ impl MdViewApp {
             return;
         };
         let Some(tab) = self.tab() else { return };
-        let base = tab.base.clone();
+        let base = tab.base().clone();
         let old = path.clone();
         self.work(
             "Moving note to Trash…",
@@ -543,20 +543,36 @@ impl MdViewApp {
         );
     }
 
-    pub(in crate::app) fn guard_window_close(&self, window: &mut Window, cx: &Context<Self>) {
+    pub(in crate::app) fn guard_window_close(&mut self, window: &mut Window, cx: &Context<Self>) {
         let weak = cx.weak_entity();
-        cx.on_app_quit(|this, cx| {
-            // OS-level quits don't necessarily issue a per-window close request.
-            let writes: Vec<_> = this
+        self.track_window_bounds(window, cx);
+        let handle = window.window_handle();
+        cx.on_app_quit(move |this, cx| {
+            let session = (cx.windows().len() == 1 || cx.active_window() == Some(handle))
+                .then(|| this.capture_session(cx))
+                .flatten();
+            // OS quits are time-limited; run metadata publication separately so
+            // one slow draft cannot prevent it. Normal closes await both first.
+            let metadata = session.map(|s| cx.background_executor().spawn(async move { s.save() }));
+            let mut writes: Vec<_> = this
                 .workspace
                 .tabs
                 .iter()
                 .filter(|t| t.dirty)
                 .map(|t| Write::now(t, cx))
                 .collect();
+            writes.sort_by_key(|w| Some(&w.path) != this.current_path.as_ref());
             cx.background_executor().spawn(async move {
                 for write in writes {
-                    let _ = write.backup();
+                    if let Err(err) = write.backup() {
+                        eprintln!(
+                            "Could not back up {} at shutdown: {err}",
+                            write.path.display()
+                        );
+                    }
+                }
+                if let Some(metadata) = metadata {
+                    metadata.await;
                 }
             })
         })
@@ -577,7 +593,7 @@ impl MdViewApp {
             self.present(Dialog::Exit(quit), window, cx);
             return false;
         }
-        true
+        !self.save_session_before_exit(quit, window, cx)
     }
 
     pub(in crate::app) fn request_exit(
@@ -620,7 +636,9 @@ impl MdViewApp {
                     .filter(|t| t.dirty)
                     .all(|t| writes.iter().any(|write| write.matches_tab(t, cx)))
                 {
-                    finish_exit(quit, window, cx);
+                    if !this.save_session_before_exit(quit, window, cx) {
+                        finish_exit(quit, window, cx);
+                    }
                 } else {
                     this.error_banner = Some("Some notes changed. Close cancelled.".into());
                 }
@@ -629,7 +647,7 @@ impl MdViewApp {
     }
 }
 
-fn finish_exit(quit: bool, window: &mut Window, cx: &mut Context<MdViewApp>) {
+pub(super) fn finish_exit(quit: bool, window: &mut Window, cx: &mut Context<MdViewApp>) {
     // Never quit a different window with its own unsaved notes.
     if quit && cx.windows().len() == 1 {
         cx.quit();

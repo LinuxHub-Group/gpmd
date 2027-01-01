@@ -25,6 +25,15 @@ pub enum Mode {
     Backlinks,
 }
 
+/// Applies only to literal, line-oriented `Mode::Text` searches.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextCase {
+    #[default]
+    Sensitive,
+    /// Compare Unicode lowercase scalars, as in the in-document finder.
+    Insensitive,
+}
+
 #[derive(Clone, Debug)]
 pub struct Hit {
     pub path: PathBuf,
@@ -72,18 +81,25 @@ fn is_note(path: &Path) -> bool {
     })
 }
 
-fn excluded(entry: &fs::DirEntry, kind: fs::FileType) -> bool {
+fn excluded(entry: &fs::DirEntry, kind: fs::FileType, all_names: bool) -> bool {
     let name = entry.file_name();
-    if name.as_encoded_bytes().starts_with(b".") || (!kind.is_dir() && !kind.is_file()) {
+    if ((!all_names || kind.is_dir()) && name.as_encoded_bytes().starts_with(b"."))
+        || (!kind.is_dir() && !kind.is_file())
+    {
         return true;
     }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
-        // HIDDEN and REPARSE_POINT (includes directory junctions).
+        // Always skip reparse points. Only filename searches may include hidden files.
+        let mask = if all_names && kind.is_file() {
+            0x400
+        } else {
+            0x2 | 0x400
+        };
         if !entry
             .metadata()
-            .is_ok_and(|m| m.file_attributes() & (0x2 | 0x400) == 0)
+            .is_ok_and(|m| m.file_attributes() & mask == 0)
         {
             return true;
         }
@@ -99,6 +115,38 @@ fn excluded(entry: &fs::DirEntry, kind: fs::FileType) -> bool {
         .any(|dir| name.eq_ignore_ascii_case(dir))
 }
 
+/// Search visible library paths without ever reading file contents. Show All
+/// includes non-note and dot files, but never descends into hidden directories.
+pub fn search_names(
+    root: &Path,
+    query: &str,
+    show_all: bool,
+    cancel: &AtomicBool,
+) -> io::Result<Results> {
+    check(cancel)?;
+    if query.is_empty() {
+        return Ok(Results::default());
+    }
+    let absolute = std::path::absolute(root)?;
+    let filter = query.replace('\\', "/").to_lowercase();
+    scan(
+        absolute.components().as_path(),
+        cancel,
+        show_all,
+        |path, relative, results| {
+            if relative
+                .to_string_lossy()
+                .replace('\\', "/")
+                .to_lowercase()
+                .contains(&filter)
+            {
+                results.push(path, 0, String::new());
+            }
+            Ok(())
+        },
+    )
+}
+
 /// Case-sensitive, literal source lines in `Text`; case-insensitive filters
 /// otherwise. Empty Files/Text searches and Backlinks without a current note
 /// return no hits. Cancellation returns `ErrorKind::Interrupted`, never stale hits.
@@ -109,8 +157,25 @@ pub fn search(
     current: Option<&Path>,
     cancel: &AtomicBool,
 ) -> io::Result<Results> {
+    search_with_text_case(root, mode, query, current, TextCase::Sensitive, cancel)
+}
+
+/// Like [`search`], with a choice of case matching for [`Mode::Text`].
+/// Other modes retain their usual filters regardless of `text_case`.
+/// Insensitive queries are limited to 4 KiB, like in-document Find.
+pub fn search_with_text_case(
+    root: &Path,
+    mode: Mode,
+    query: &str,
+    current: Option<&Path>,
+    text_case: TextCase,
+    cancel: &AtomicBool,
+) -> io::Result<Results> {
     check(cancel)?;
-    if matches!(mode, Mode::Files | Mode::Text) && query.is_empty() {
+    if mode == Mode::Files {
+        return search_names(root, query, false, cancel);
+    }
+    if mode == Mode::Text && query.is_empty() {
         return Ok(Results::default());
     }
     // Remove a trailing separator before symlink_metadata: on Unix `link/`
@@ -132,8 +197,13 @@ pub fn search(
         Mode::Tags => query.trim().trim_start_matches('#').to_lowercase(),
         _ => query.replace('\\', "/").to_lowercase(),
     };
+    let mut folded = if mode == Mode::Text && text_case == TextCase::Insensitive {
+        Some(FoldedPattern::new(query, cancel)?)
+    } else {
+        None
+    };
     let mut bytes = Vec::new();
-    scan(&absolute, cancel, |path, relative, results| {
+    scan(&absolute, cancel, false, |path, relative, results| {
         let matches_path = || {
             filter.is_empty()
                 || relative
@@ -145,10 +215,7 @@ pub fn search(
         if mode == Mode::Backlinks && current.as_deref().is_some_and(|p| same_path(relative, p)) {
             return Ok(());
         }
-        let text = if mode == Mode::Files {
-            // Filename filtering mustn't read file contents, even for oversized notes.
-            ""
-        } else if let Ok(text) = read_note(path, &mut bytes, cancel) {
+        let text = if let Ok(text) = read_note(path, &mut bytes, cancel) {
             text
         } else {
             check(cancel)?;
@@ -156,15 +223,15 @@ pub fn search(
             return Ok(());
         };
         match mode {
-            Mode::Files => {
-                if matches_path() {
-                    results.push(path, 0, String::new());
-                }
-            }
+            Mode::Files => unreachable!("filename scans never read content"),
             Mode::Text => {
                 for (index, line) in text.lines().enumerate() {
                     check(cancel)?;
-                    if let Some(start) = line.find(query) {
+                    let start = match &mut folded {
+                        Some(pattern) => pattern.find(line, cancel)?,
+                        None => line.find(query),
+                    };
+                    if let Some(start) = start {
                         results.push(path, index + 1, snippet(line, start));
                         if results.truncated {
                             break;
@@ -191,9 +258,79 @@ pub fn search(
     })
 }
 
+// Stream lowercase scalars through KMP without copying even a single long
+// line. The ring maps matches back to original UTF-8 boundaries: mappings
+// can shrink (K -> k) or expand (İ -> i + combining dot).
+struct FoldedPattern {
+    needle: Vec<char>,
+    prefix: Vec<u32>,
+    starts: Vec<u32>,
+}
+
+impl FoldedPattern {
+    fn new(query: &str, cancel: &AtomicBool) -> io::Result<Self> {
+        // At most 48 KiB across the three tables, even on a large paste.
+        if query.len() > 4096 || query.is_empty() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "Use 1–4096 bytes for case-insensitive search, or enable Match case.",
+            ));
+        }
+        let mut needle = Vec::new();
+        let mut prefix = Vec::<u32>::new();
+        let mut matched = 0;
+        for (i, ch) in query.chars().flat_map(char::to_lowercase).enumerate() {
+            if i.is_multiple_of(4096) {
+                check(cancel)?;
+            }
+            while matched > 0 && needle[matched] != ch {
+                matched = prefix[matched - 1] as usize;
+            }
+            if i > 0 && needle[matched] == ch {
+                matched += 1;
+            }
+            needle.push(ch);
+            prefix.push(matched as u32);
+        }
+        Ok(Self {
+            starts: vec![0; needle.len()],
+            needle,
+            prefix,
+        })
+    }
+
+    fn find(&mut self, line: &str, cancel: &AtomicBool) -> io::Result<Option<usize>> {
+        let mut matched = 0;
+        let mut cursor = 0;
+        for (offset, c) in line.char_indices() {
+            if offset % 4096 < 4 {
+                check(cancel)?;
+            }
+            for ch in c.to_lowercase() {
+                self.starts[cursor] = offset as u32;
+                cursor += 1;
+                if cursor == self.needle.len() {
+                    cursor = 0;
+                }
+                while matched > 0 && self.needle[matched] != ch {
+                    matched = self.prefix[matched - 1] as usize;
+                }
+                if self.needle[matched] == ch {
+                    matched += 1;
+                    if matched == self.needle.len() {
+                        return Ok(Some(self.starts[cursor] as usize));
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
 fn scan(
     root: &Path,
     cancel: &AtomicBool,
+    all_names: bool,
     mut visit: impl FnMut(&Path, &Path, &mut Results) -> io::Result<()>,
 ) -> io::Result<Results> {
     let mut results = Results::default();
@@ -221,7 +358,7 @@ fn scan(
             results.skipped += 1;
             continue;
         };
-        if excluded(&entry, kind) {
+        if excluded(&entry, kind, all_names) {
             results.skipped += 1;
             continue;
         }
@@ -237,7 +374,7 @@ fn scan(
             }
             continue;
         }
-        if !is_note(&path) {
+        if !all_names && !is_note(&path) {
             continue;
         }
         let relative = path.strip_prefix(root).expect("read_dir child of root");
@@ -258,28 +395,10 @@ fn open_note(path: &Path) -> io::Result<File> {
     options.read(true);
     // The entry may change between read_dir and open. On desktop targets
     // also reject a replacement link at open time and never block on a FIFO.
-    #[cfg(all(
-        target_os = "linux",
-        any(
-            target_arch = "x86_64",
-            target_arch = "x86",
-            target_arch = "aarch64",
-            target_arch = "arm"
-        )
-    ))]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        let nofollow = if cfg!(any(target_arch = "arm", target_arch = "aarch64")) {
-            0x8000
-        } else {
-            0x20000
-        };
-        options.custom_flags(nofollow | 0x800); // O_NOFOLLOW | O_NONBLOCK
-    }
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x100 | 4); // O_NOFOLLOW | O_NONBLOCK
+        options.custom_flags(crate::file_flags::REGULAR);
     }
     #[cfg(windows)]
     {
@@ -640,6 +759,18 @@ mod tests {
             search(&self.0, mode, query, None, &AtomicBool::new(false)).unwrap()
         }
 
+        fn insensitive(&self, query: &str) -> Results {
+            search_with_text_case(
+                &self.0,
+                Mode::Text,
+                query,
+                None,
+                TextCase::Insensitive,
+                &AtomicBool::new(false),
+            )
+            .unwrap()
+        }
+
         fn links(&self, path: &Path, filter: &str) -> Vec<Hit> {
             search(
                 &self.0,
@@ -657,6 +788,21 @@ mod tests {
         fn drop(&mut self) {
             fs::remove_dir_all(&self.0).unwrap();
         }
+    }
+
+    #[test]
+    fn show_all_search_lists_binary_and_dot_files_without_searching_their_contents() {
+        let v = Vault::new();
+        let pdf = v.put("手册/Driver.PDF", [0xff, 0x00]);
+        let dot = v.put(".local", "do not search this");
+        v.put(".cache/more.local", "hidden subtree");
+        let cancel = AtomicBool::new(false);
+        let find = |s| search_names(&v.0, s, true, &cancel).unwrap().hits;
+        assert_eq!(find("driver.pdf")[0].path, pdf);
+        assert_eq!(find(".local").len(), 1);
+        assert_eq!(find(".local")[0].path, dot);
+        assert!(v.find(Mode::Files, "driver.pdf").hits.is_empty());
+        assert!(v.find(Mode::Text, "do not search").hits.is_empty());
     }
 
     #[test]
@@ -707,6 +853,67 @@ mod tests {
         fs::write(path, "已解决").unwrap();
         assert!(v.find(Mode::Text, "过流").hits.is_empty());
         assert_eq!(v.find(Mode::Text, "已解决").hits.len(), 1);
+    }
+
+    #[test]
+    fn ignoring_case_is_opt_in_literal_and_preserves_source_lines() {
+        let v = Vault::new();
+        v.put(
+            "試験.md",
+            "\u{feff}# Überblick\r\n\r\n電機：ÉTAT[1]，電機：ÉTAT[1]\r電機：état[1]\n電機：état1",
+        );
+        let query = "電機：état[1]";
+        let exact = v.find(Mode::Text, query);
+        assert_eq!(exact.hits.len(), 1);
+        assert_eq!(exact.hits[0].line, 4);
+        let hits = v.insensitive(query).hits;
+        assert_eq!(hits.len(), 2);
+        assert_eq!(hits[0].line, 3);
+        assert_eq!(hits[0].snippet, "電機：ÉTAT[1]，電機：ÉTAT[1]");
+        assert_eq!(hits[1].line, 4);
+        assert!(v.insensitive("").hits.is_empty());
+        assert!(v.insensitive("[1]電機").hits.is_empty());
+    }
+
+    #[test]
+    fn folded_pattern_bounds_large_pastes() {
+        let cancel = AtomicBool::new(false);
+        assert!(FoldedPattern::new(&"a".repeat(4096), &cancel).is_ok());
+        assert!(FoldedPattern::new(&"a".repeat(4097), &cancel).is_err());
+    }
+
+    #[test]
+    fn text_case_does_not_change_other_modes() {
+        let v = Vault::new();
+        let target = v.put("target.md", "");
+        let source = v.put("Motor.md", "#Motor\n\n[Motor](target.md)");
+        for mode in [Mode::Files, Mode::Tags, Mode::Backlinks] {
+            for case in [TextCase::Sensitive, TextCase::Insensitive] {
+                let result = search_with_text_case(
+                    &v.0,
+                    mode,
+                    "MOTOR",
+                    Some(&target),
+                    case,
+                    &AtomicBool::new(false),
+                )
+                .unwrap();
+                assert_eq!(result.hits.len(), 1);
+                assert_eq!(result.hits[0].path, source);
+            }
+        }
+    }
+
+    #[test]
+    fn lowercase_expansion_and_overlap_keep_snippets_on_original_boundaries() {
+        let v = Vault::new();
+        v.put(
+            "readings.md",
+            format!("{}温度：Kİ例\nAaAaB", "İK".repeat(100)),
+        );
+        let hits = v.insensitive("温度：ki\u{307}例").hits;
+        assert_eq!(hits[0].snippet, format!("…{}温度：Kİ例", "İK".repeat(16)));
+        assert_eq!(v.insensitive("aaab").hits[0].line, 2);
     }
 
     #[test]
@@ -821,6 +1028,9 @@ mod tests {
         assert_eq!(result.hits.len(), 1);
         assert_eq!(result.skipped, 10);
         assert!(!result.truncated);
+        let insensitive = v.insensitive("NEEDLE");
+        assert_eq!(insensitive.hits.len(), 1);
+        assert_eq!(insensitive.skipped, result.skipped);
         assert_eq!(v.find(Mode::Files, "big").hits[0].path, big);
     }
 
@@ -852,6 +1062,10 @@ mod tests {
         assert_eq!(result.skipped, 0);
         assert_eq!(result.hits[0].line, 2);
         assert_eq!(result.hits[0].snippet, "驱动器：TIM1_CCR4");
+        let insensitive = v.insensitive("tim1_ccr4");
+        assert_eq!(insensitive.skipped, 0);
+        assert_eq!(insensitive.hits[0].line, 2);
+        assert_eq!(insensitive.hits[0].snippet, result.hits[0].snippet);
     }
 
     #[test]
@@ -868,6 +1082,10 @@ mod tests {
         assert_eq!(r.hits.len(), MAX_HITS);
         assert!(r.truncated);
         assert_eq!(r.hits.last().unwrap().line, MAX_HITS);
+        let insensitive = v.insensitive("NEEDLE");
+        assert!(insensitive.truncated);
+        assert_eq!(insensitive.hits.len(), MAX_HITS);
+        assert_eq!(insensitive.hits.last().unwrap().line, MAX_HITS);
     }
 
     #[test]
@@ -876,7 +1094,7 @@ mod tests {
         v.put("A.md", "needle");
         v.put("B.md", "needle");
         let cancel = AtomicBool::new(false);
-        let err = scan(&v.0, &cancel, |path, _, results| {
+        let err = scan(&v.0, &cancel, false, |path, _, results| {
             assert!(results.hits.is_empty());
             results.push(path, 1, "needle".into());
             cancel.store(true, Ordering::Relaxed);
@@ -884,6 +1102,11 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        let mut pattern = FoldedPattern::new("NEEDLE", &AtomicBool::new(false)).unwrap();
+        assert_eq!(
+            pattern.find("needle", &cancel).unwrap_err().kind(),
+            io::ErrorKind::Interrupted
+        );
         let missing = v.0.join("missing");
         assert_eq!(
             search(&missing, Mode::Tags, "", None, &cancel)

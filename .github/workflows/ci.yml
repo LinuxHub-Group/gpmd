@@ -2,19 +2,26 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    branches: [main, exp/workspace]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "build.rs"
+      - "assets/**"
       - "src/**"
       - ".github/workflows/ci.yml"
   pull_request:
-    branches: [main]
+    branches: [main, exp/workspace]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
+      - "build.rs"
+      - "assets/**"
       - "src/**"
       - ".github/workflows/ci.yml"
+
+permissions:
+  contents: read
 
 concurrency:
   group: ci-${{ github.ref }}
@@ -22,16 +29,30 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: 0
+  CARGO_PROFILE_TEST_DEBUG: 0
 
 jobs:
   check:
-    name: Check & Test (Linux)
-    runs-on: ubuntu-24.04
+    name: Check & Test (${{ matrix.platform }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { platform: Linux, os: ubuntu-24.04 }
+          - { platform: Linux ARM64, os: ubuntu-24.04-arm }
+          - { platform: Windows, os: windows-latest }
+          # Keep native Intel coverage independent of the ARM64 runner queue.
+          - { platform: macOS ARM64, os: macos-latest }
+          - { platform: macOS Intel, os: macos-15-intel }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Install Linux dependencies
+        if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y \
@@ -52,10 +73,10 @@ jobs:
       - name: Cache Cargo artifacts
         uses: Swatinem/rust-cache@v2
         with:
-          key: ci-linux
-
-      - name: Clippy
-        run: cargo clippy --all-targets -- -D warnings
+          key: ci-${{ matrix.os }}
 
       - name: Unit tests
-        run: cargo test
+        run: cargo test --locked
+
+      - name: Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings

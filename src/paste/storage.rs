@@ -33,14 +33,10 @@ pub(super) fn read_file(path: &Path) -> io::Result<Vec<u8>> {
     }
     let mut options = OpenOptions::new();
     options.read(true);
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        // O_NOFOLLOW | O_NONBLOCK, including if a file is replaced by a FIFO.
-        #[cfg(target_os = "linux")]
-        options.custom_flags(0o400000 | 0o4000);
-        #[cfg(target_os = "macos")]
-        options.custom_flags(0x0100 | 0x0004);
+        options.custom_flags(mdview::file_flags::REGULAR);
     }
     #[cfg(windows)]
     {
@@ -81,7 +77,7 @@ impl Directory {
         use std::os::unix::fs::OpenOptionsExt;
         OpenOptions::new()
             .read(true)
-            .custom_flags(0o10000000 | 0o200000 | 0o400000) // O_PATH | O_DIRECTORY | O_NOFOLLOW
+            .custom_flags(mdview::file_flags::DIRECTORY)
             .open(self.path().join(name))
             .map(Self)
     }
@@ -118,7 +114,8 @@ impl Directory {
                 use std::os::windows::fs::OpenOptionsExt;
                 // Deny rename/delete sharing, and inspect the reparse point itself.
                 let file = OpenOptions::new()
-                    .access_mode(0x80)
+                    // Attribute-only opens do not enforce delete sharing.
+                    .access_mode(0x80 | 0x20) // READ_ATTRIBUTES | TRAVERSE
                     .share_mode(3)
                     .custom_flags(0x02200000)
                     .open(parent)?;

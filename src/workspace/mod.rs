@@ -2,9 +2,10 @@
 //! readers, writers and the preview parser only receive owned, immutable snapshots.
 mod actions;
 mod chrome;
-pub(super) use chrome::BAR_HEIGHT;
 mod dialogs;
 mod drafts;
+mod session;
+pub(crate) use session::Session;
 mod shelf;
 use shelf::Shelf;
 
@@ -23,7 +24,8 @@ const MAX_TABS: usize = 20;
 const MAX_HISTORY: usize = 128;
 const MAX_TAB_SOURCE_BYTES: usize = 64 * 1024 * 1024;
 
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 enum View {
     #[default]
     Preview,
@@ -98,7 +100,9 @@ struct DraftGate {
 
 struct Tab {
     path: PathBuf,
-    base: Snapshot,
+    // Restored background tabs hold only metadata until first activation.
+    base: Option<Snapshot>,
+    resume_line: Option<usize>,
     input: Option<Entity<NoteInput>>,
     subscriptions: Vec<gpui::Subscription>,
     mode: View,
@@ -107,6 +111,8 @@ struct Tab {
     dirty: bool,
     conflict: bool,
     recovered: bool,
+    // Tab-local only: navigation can rediscover a draft, but reopening should remind again.
+    draft_notice_dismissed: bool,
     pending: Vec<Attachment>,
     images: Rc<HashMap<String, Arc<gpui::Image>>>,
     gate: Arc<DraftGate>,
@@ -117,8 +123,16 @@ struct Tab {
 impl Tab {
     fn new(path: PathBuf, base: Snapshot) -> Self {
         Self {
+            base: Some(base),
+            ..Self::deferred(path)
+        }
+    }
+
+    fn deferred(path: PathBuf) -> Self {
+        Self {
             path,
-            base,
+            base: None,
+            resume_line: None,
             input: None,
             subscriptions: Vec::new(),
             mode: View::Preview,
@@ -127,6 +141,7 @@ impl Tab {
             dirty: false,
             conflict: false,
             recovered: false,
+            draft_notice_dismissed: false,
             pending: Vec::new(),
             images: Rc::default(),
             gate: Arc::default(),
@@ -135,11 +150,28 @@ impl Tab {
         }
     }
 
+    fn base(&self) -> &Snapshot {
+        self.base
+            .as_ref()
+            .expect("active or modified tab has a disk snapshot")
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.base.as_ref().map_or(0, |base| base.text.len())
+    }
+
+    fn show_draft_notice(&self) -> bool {
+        self.recovered
+            && !self.draft_notice_dismissed
+            && !self.conflict
+            && self.backup_error.is_none()
+    }
+
     fn read_only(&self) -> Option<&str> {
-        if self.base.text.len() > MAX_EDITOR_BYTES {
+        if self.retained_bytes() > MAX_EDITOR_BYTES {
             return Some("Preview only: note exceeds 4 MiB");
         }
-        self.base.read_only.as_deref()
+        self.base().read_only.as_deref()
     }
 
     fn line(&self, cx: &App) -> usize {
@@ -150,9 +182,11 @@ impl Tab {
 #[derive(Default)]
 pub(super) struct Workspace {
     tabs: Vec<Tab>,
+    session: session::State,
     shelf: Shelf,
     pub(super) hit_line: Option<usize>,
     tab_scroll: ScrollHandle,
+    last_bar_width: std::cell::Cell<f32>,
     history: History,
     pub(super) lines: Vec<usize>,
     pub(super) busy: bool,
@@ -163,8 +197,58 @@ pub(super) struct Workspace {
     preview_task: Option<Task<()>>,
 }
 
+/// The title bar can replace the document bar only if it would not hide a
+/// navigation target, an editing command, or a pending file decision.
+pub(super) struct ReaderTitle<'a> {
+    pub name: &'a std::ffi::OsStr,
+    pub can_split: bool,
+}
+
+impl Workspace {
+    pub(super) fn open_notes(&self) -> impl Iterator<Item = (&Path, bool)> {
+        self.tabs.iter().map(|tab| (tab.path.as_path(), tab.dirty))
+    }
+
+    pub(super) fn can_travel(&self, back: bool) -> bool {
+        if back {
+            !self.history.back.is_empty()
+        } else {
+            !self.history.forward.is_empty()
+        }
+    }
+
+    pub(super) fn reader_title(&self, path: Option<&Path>) -> Option<ReaderTitle<'_>> {
+        let [tab] = self.tabs.as_slice() else {
+            return None;
+        };
+        if tab.path != path?
+            || tab.mode != View::Preview
+            || tab.dirty
+            || tab.conflict
+            || tab.show_draft_notice()
+            || tab.backup_error.is_some()
+            || !self.history.back.is_empty()
+            || !self.history.forward.is_empty()
+        {
+            return None;
+        }
+        Some(ReaderTitle {
+            name: tab.path.file_name()?,
+            can_split: tab.retained_bytes() <= MAX_EDITOR_BYTES,
+        })
+    }
+}
+
 pub(super) fn note_path(path: PathBuf) -> PathBuf {
     let path = std::path::absolute(&path).unwrap_or(path);
+    // Preserve a verbatim drive/UNC prefix as one unit. Pushing RootDir
+    // separately can change its meaning on Windows. Reject remaining parent
+    // components at the storage boundary, rather than folding a verbatim path.
+    #[cfg(windows)]
+    if matches!(path.components().next(), Some(std::path::Component::Prefix(p)) if p.kind().is_verbatim())
+    {
+        return path;
+    }
     let mut out = PathBuf::new();
     for part in path.components() {
         if part == std::path::Component::ParentDir {
@@ -235,12 +319,18 @@ fn block_for_line(lines: &[usize], target: usize) -> usize {
 impl MdViewApp {
     fn tab(&self) -> Option<&Tab> {
         let path = self.current_path.as_deref()?;
-        self.workspace.tabs.iter().find(|tab| tab.path == path)
+        self.workspace
+            .tabs
+            .iter()
+            .find(|tab| tab.path == path && tab.base.is_some())
     }
 
     fn tab_mut(&mut self) -> Option<&mut Tab> {
         let path = self.current_path.as_deref()?;
-        self.workspace.tabs.iter_mut().find(|tab| tab.path == path)
+        self.workspace
+            .tabs
+            .iter_mut()
+            .find(|tab| tab.path == path && tab.base.is_some())
     }
 
     fn view_mode(&self) -> View {
@@ -266,7 +356,7 @@ impl MdViewApp {
             .iter()
             .find(|tab| tab.path == path && tab.dirty)?;
         Some(Draft {
-            base: tab.base.clone(),
+            base: tab.base().clone(),
             text: tab.input.as_ref()?.read(cx).text().to_owned(),
         })
     }
@@ -330,7 +420,7 @@ impl MdViewApp {
             .tabs
             .iter()
             .filter(|t| t.path != path)
-            .map(|t| t.base.text.len())
+            .map(Tab::retained_bytes)
             .sum::<usize>();
         let is_new = !self.workspace.tabs.iter().any(|tab| tab.path == path);
         while (is_new && self.workspace.tabs.len() >= MAX_TABS)
@@ -340,7 +430,7 @@ impl MdViewApp {
             if let Some(i) = self.workspace.tabs.iter().position(|t| {
                 !t.dirty && t.path != path && Some(&t.path) != self.current_path.as_ref()
             }) {
-                retained_bytes -= self.workspace.tabs.remove(i).base.text.len();
+                retained_bytes -= self.workspace.tabs.remove(i).retained_bytes();
             } else if !is_new {
                 // A draft must always remain reachable, even after a large
                 // active note was replaced on disk.
@@ -368,12 +458,12 @@ impl MdViewApp {
         let index = if let Some(index) = self.workspace.tabs.iter().position(|tab| tab.path == path)
         {
             let tab = &mut self.workspace.tabs[index];
-            if !tab.dirty && !tab.base.same_version(&base) {
+            if !tab.dirty && !tab.base.as_ref().is_some_and(|old| old.same_version(&base)) {
                 tab.input = None;
                 tab.subscriptions.clear();
                 tab.pending.clear();
                 tab.images = Rc::default();
-                tab.base = base;
+                tab.base = Some(base);
             }
             index
         } else {
@@ -386,9 +476,10 @@ impl MdViewApp {
         if matches!(navigation, Navigation::Created) {
             tab.mode = View::Split;
         }
-        if tab.base.text.len() > MAX_EDITOR_BYTES {
+        if tab.retained_bytes() > MAX_EDITOR_BYTES {
             tab.mode = View::Preview;
         }
+        let source_line = tab.resume_line.take();
         let mut offset = tab.scroll;
         let mode = tab.mode;
         let anchor = if let Navigation::Open(anchor) = &navigation {
@@ -430,7 +521,7 @@ impl MdViewApp {
             if mode == View::Preview
                 && self
                     .tab()
-                    .is_some_and(|t| t.base.text.len() <= MAX_EDITOR_BYTES)
+                    .is_some_and(|t| t.retained_bytes() <= MAX_EDITOR_BYTES)
             {
                 target_mode = View::Split;
             }
@@ -442,6 +533,11 @@ impl MdViewApp {
             self.list_state.scroll_to(offset);
         }
         self.set_view(target_mode, window, cx);
+        if line == 0 && anchor.is_none() {
+            if let Some(saved) = source_line {
+                self.show_source_line(saved, cx);
+            }
+        }
         if line > 0 {
             self.show_source_line(line, cx);
         }
@@ -516,7 +612,7 @@ impl MdViewApp {
     ) {
         self.workspace.recheck_task = None;
         let Some(tab) = self.tab_mut() else { return };
-        if tab.base.same_version(&snapshot) {
+        if tab.base().same_version(&snapshot) {
             tab.conflict = false;
             if self
                 .error_banner
@@ -537,17 +633,17 @@ impl MdViewApp {
         let mode = tab.mode;
         let line = tab.line(cx);
         let path = tab.path.clone();
-        tab.base = snapshot;
+        tab.base = Some(snapshot);
         tab.pending.clear();
         tab.images = Rc::default();
-        if tab.base.text.len() > MAX_EDITOR_BYTES {
+        if tab.retained_bytes() > MAX_EDITOR_BYTES {
             tab.mode = View::Preview;
             tab.input = None;
             tab.subscriptions.clear();
         }
         if let Some(input) = &tab.input {
             input.update(cx, |input, cx| {
-                input.set_text(tab.base.text.to_string(), cx);
+                input.set_text(tab.base().text.to_string(), cx);
                 input.go_to_line(line, cx);
             });
         }
@@ -580,7 +676,7 @@ impl MdViewApp {
                 offset_in_item: px(0.),
             });
         }
-        if mode != View::Preview && tab.base.text.len() > MAX_EDITOR_BYTES {
+        if mode != View::Preview && tab.retained_bytes() > MAX_EDITOR_BYTES {
             self.set_transient_notice("Large note · preview only", cx);
             return;
         }
@@ -591,7 +687,7 @@ impl MdViewApp {
                 .get(self.list_state.logical_scroll_top().item_ix)
                 .copied()
                 .unwrap_or(1);
-            let text = tab.base.text.to_string();
+            let text = tab.base().text.to_string();
             let input = cx.new(|cx| NoteInput::new(text, true, cx));
             let changed = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
                 if !this.tab().is_some_and(|t| t.input.as_ref() == Some(input)) {
@@ -650,10 +746,8 @@ impl MdViewApp {
     }
 
     pub(super) fn find_in_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.home_visible() {
-            if self.folder.is_some() {
-                self.search_library(window, cx);
-            }
+        // Match View → Find in Document: never broaden a document search to the folder.
+        if self.home_visible() || self.unsupported_file.is_some() {
             return;
         }
         if self.view_mode() == View::Source {
@@ -667,6 +761,62 @@ impl MdViewApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn preserve_verbatim_note_paths() {
+        for path in [r"\\?\C:\库\note.md", r"\\?\UNC\server\share\note.md"] {
+            assert_eq!(note_path(PathBuf::from(path)), Path::new(path));
+        }
+    }
+
+    #[test]
+    fn dismissing_a_draft_notice_only_affects_the_open_tab() {
+        let path = Path::new("note.md");
+        let open = || {
+            let mut tab = Tab::new(path.into(), Snapshot::from_bytes(path, b"hi".to_vec()));
+            tab.recovered = true;
+            tab
+        };
+        let mut workspace = Workspace::default();
+        workspace.tabs.push(open());
+        assert!(workspace.reader_title(Some(path)).is_none());
+        workspace.tabs[0].draft_notice_dismissed = true;
+        assert!(workspace.tabs[0].recovered);
+        assert!(workspace.reader_title(Some(path)).is_some());
+        workspace.tabs[0].conflict = true;
+        assert!(workspace.reader_title(Some(path)).is_none());
+        let mut reopened = open();
+        assert!(reopened.show_draft_notice());
+        reopened.backup_error = Some("Disk full".into());
+        assert!(!reopened.show_draft_notice());
+    }
+
+    #[test]
+    fn compact_reader_never_hides_pending_work_or_navigation() {
+        let path = Path::new("测试.md");
+        let tab = || Tab::new(path.into(), Snapshot::from_bytes(path, b"hi".to_vec()));
+        let mut workspace = Workspace::default();
+        workspace.tabs.push(tab());
+        assert!(workspace.reader_title(None).is_none());
+        assert!(workspace.reader_title(Some(path)).unwrap().can_split);
+        for mode in [View::Split, View::Source] {
+            workspace.tabs[0].mode = mode;
+            assert!(workspace.reader_title(Some(path)).is_none());
+        }
+        workspace.tabs[0].mode = View::Preview;
+        workspace.tabs[0].dirty = true;
+        assert!(workspace.reader_title(Some(path)).is_none());
+        workspace.tabs[0].dirty = false;
+        workspace.tabs[0].conflict = true;
+        assert!(workspace.reader_title(Some(path)).is_none());
+        workspace.tabs[0].conflict = false;
+        workspace.history.back.push(visit("old.md"));
+        assert!(workspace.reader_title(Some(path)).is_none());
+        workspace.history.back.clear();
+        workspace.tabs.push(tab());
+        assert!(workspace.reader_title(Some(path)).is_none());
+    }
+
     fn visit(name: &str) -> Visit {
         Visit {
             path: name.into(),

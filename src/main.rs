@@ -11,6 +11,7 @@ mod note_input;
 mod paste;
 mod render;
 mod scrollbar;
+mod search_highlights;
 mod selectable_text;
 mod settings;
 mod watch;
@@ -24,8 +25,9 @@ use gpui::{
     WindowDecorations, WindowOptions,
 };
 use gpui_platform::application;
+use mdview::config::{AppConfig, StorageProfile};
 
-use crate::app::MdViewApp;
+use crate::app::{MdViewApp, Session};
 use crate::icons::Icons;
 
 /// Coordinates macOS `application:openURLs:` events across cold launch (before `run` fires)
@@ -35,15 +37,26 @@ enum OpenUrlState {
     Launched(AsyncApp),
 }
 
+fn launch_options(
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> (StorageProfile, Option<std::ffi::OsString>) {
+    match args.next() {
+        Some(flag) if flag == "--legacy-profile" => (StorageProfile::Reader, args.next()),
+        other => (StorageProfile::Workspace, other),
+    }
+}
+
 fn parse_cli_arg() -> Option<PathBuf> {
-    let arg = std::env::args_os().nth(1)?;
+    let (profile, arg) = launch_options(std::env::args_os().skip(1));
+    profile.select().expect("select storage before startup");
+    let arg = arg?;
     if let Some(s) = arg.to_str() {
         match s {
             "-h" | "--help" => {
                 println!(
                     "mdview {} — Local Markdown knowledge base\n\n\
-                     USAGE:\n    mdview [FILE.md | FOLDER]\n\n\
-                     OPTIONS:\n    -h, --help       Show this help message\n    -V, --version    Show version",
+                     USAGE:\n    mdview [--legacy-profile] [FILE.md | FOLDER]\n\n\
+                     OPTIONS:\n    --legacy-profile  Use the original mdview settings, shelf and drafts instead of mdview-workspace\n    -h, --help        Show this help message\n    -V, --version     Show version",
                     env!("CARGO_PKG_VERSION")
                 );
                 std::process::exit(0);
@@ -111,9 +124,43 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
 }
 
 fn open_viewer_window(initial_path: Option<PathBuf>, cx: &mut App) {
-    let bounds = Bounds::centered(None, size(px(1060.), px(760.)), cx);
+    if initial_path.is_some() {
+        create_window(initial_path, AppConfig::load(), None, cx);
+        return;
+    }
+    // Read only bounded local metadata before choosing the window bounds.
+    // A late Finder open takes precedence over the implicit startup window.
+    cx.spawn(async move |cx| {
+        let (config, session) = cx
+            .background_executor()
+            .spawn(async {
+                let config = AppConfig::load();
+                let session = config.restore_session.then(Session::load).flatten();
+                (config, session)
+            })
+            .await;
+        cx.update(|cx| {
+            if cx.windows().is_empty() {
+                create_window(None, config, session, cx);
+                cx.activate(true);
+            }
+        });
+    })
+    .detach();
+}
+
+fn create_window(
+    initial_path: Option<PathBuf>,
+    config: AppConfig,
+    session: Option<Session>,
+    cx: &mut App,
+) {
+    let placement = session.as_ref().and_then(|s| s.window_bounds(cx));
     let options = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        display_id: placement.map(|(_, display)| display),
+        window_bounds: Some(placement.map(|(bounds, _)| bounds).unwrap_or_else(|| {
+            WindowBounds::Windowed(Bounds::centered(None, size(px(1060.), px(760.)), cx))
+        })),
         titlebar: Some(TitlebarOptions {
             title: Some("mdview".into()),
             appears_transparent: true,
@@ -133,7 +180,7 @@ fn open_viewer_window(initial_path: Option<PathBuf>, cx: &mut App) {
     };
 
     cx.open_window(options, move |window, cx| {
-        cx.new(|cx| MdViewApp::new(initial_path, window, cx))
+        cx.new(|cx| MdViewApp::new(initial_path, config, session, window, cx))
     })
     .detach_and_log_err(cx);
 }
@@ -241,8 +288,22 @@ fn main() {
 
 #[cfg(test)]
 mod tests {
-    use super::file_url_to_path;
+    use super::{file_url_to_path, launch_options, StorageProfile};
     use std::path::PathBuf;
+
+    #[test]
+    fn workspace_profile_is_default_and_legacy_is_explicit() {
+        let parse = |args: &[&str]| launch_options(args.iter().map(Into::into));
+        assert_eq!(parse(&[]), (StorageProfile::Workspace, None));
+        assert_eq!(
+            parse(&["笔记.md"]),
+            (StorageProfile::Workspace, Some("笔记.md".into()))
+        );
+        assert_eq!(
+            parse(&["--legacy-profile", "notes"]),
+            (StorageProfile::Reader, Some("notes".into()))
+        );
+    }
 
     #[test]
     fn file_url_to_path_decodes_spaces_and_cjk() {

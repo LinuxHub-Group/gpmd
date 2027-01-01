@@ -2945,6 +2945,7 @@ dependencies = [
  "gpui",
  "gpui_platform",
  "image",
+ "libc",
  "mermaid-rs-renderer",
  "notify",
  "percent-encoding",

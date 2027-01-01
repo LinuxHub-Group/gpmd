@@ -1,15 +1,49 @@
 //! Lightweight, zero-dependency configuration and TOML-style persistence.
 //!
-//! Stores user preferences at `~/.config/mdview/config.toml` (honoring `XDG_CONFIG_HOME`,
-//! macOS `~/Library/Application Support/mdview/config.toml`, and Windows `%APPDATA%\mdview\config.toml`).
+//! All stores (preferences, shelf and recovery) share one immutable profile
+//! per process. A host selects it before creating its first window.
 
 use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 use crate::keybindings::{KeyAction, Keybindings};
 use crate::theme::{ThemeMode, ThemePreference};
+
+/// Closed set of directory names, not arbitrary user-supplied paths.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StorageProfile {
+    /// Original viewer and early experimental builds.
+    Reader,
+    Workspace,
+}
+
+static PROFILE: OnceLock<StorageProfile> = OnceLock::new();
+
+impl StorageProfile {
+    /// Select before spawning workers. Late switches must never redirect a
+    /// pending save, draft discard, or recovery operation to another store.
+    pub fn select(self) -> Result<(), Self> {
+        PROFILE.set(self)
+    }
+
+    pub fn current() -> Self {
+        *PROFILE.get_or_init(|| Self::Reader)
+    }
+
+    pub const fn directory_name(self) -> &'static str {
+        match self {
+            Self::Reader => "mdview",
+            Self::Workspace => "mdview-workspace",
+        }
+    }
+
+    pub fn under(self, root: &Path) -> PathBuf {
+        root.join(self.directory_name())
+    }
+}
 
 /// Default body font size in logical pixels.
 pub const DEFAULT_FONT_SIZE: f32 = 15.0;
@@ -32,11 +66,41 @@ pub const MIN_SIDEBAR_WIDTH: f32 = 160.0;
 /// Maximum supported outline sidebar width in logical pixels.
 pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
 
+/// Requested antialiasing for native text. The renderer may fall back to grayscale.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TextAntialiasing {
+    #[default]
+    Auto,
+    Grayscale,
+    Subpixel,
+}
+
+impl TextAntialiasing {
+    /// Display label for the selected preference, not the GPU's effective mode.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Grayscale => "Grayscale",
+            Self::Subpixel => "Subpixel",
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Grayscale => "grayscale",
+            Self::Subpixel => "subpixel",
+        }
+    }
+}
+
 /// Persistent viewer preferences.
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppConfig {
     /// Fixed light/dark palette or follow the system appearance.
     pub theme_mode: ThemePreference,
+    /// Process-wide text rendering preference; Auto follows the native backend.
+    pub text_antialiasing: TextAntialiasing,
     /// User-chosen prose font family; empty means system sans-serif default.
     pub body_font: String,
     /// User-chosen monospace font family; empty means system monospace default.
@@ -55,6 +119,8 @@ pub struct AppConfig {
     pub render_math: bool,
     /// Whether Mermaid diagrams are rendered when Phase 2 support is active.
     pub render_mermaid: bool,
+    /// Whether to reopen the previous session at startup.
+    pub restore_session: bool,
     /// Whether the Files sidebar shows non-Markdown and hidden (dot-prefixed) entries.
     pub show_all_files: bool,
     /// User-customized keyboard shortcut overrides persisted under `[keybindings]`.
@@ -65,6 +131,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme_mode: ThemePreference::Fixed(ThemeMode::Dark),
+            text_antialiasing: TextAntialiasing::Auto,
             body_font: String::new(),
             mono_font: String::new(),
             font_size: DEFAULT_FONT_SIZE,
@@ -74,7 +141,8 @@ impl Default for AppConfig {
             sidebar_width: DEFAULT_SIDEBAR_WIDTH,
             render_math: true,
             render_mermaid: true,
-            show_all_files: false,
+            restore_session: true,
+            show_all_files: true,
             keybindings: Keybindings::default(),
         }
     }
@@ -150,39 +218,21 @@ impl AppConfig {
         self.font_size = DEFAULT_FONT_SIZE;
     }
 
-    /// Returns the platform-appropriate configuration directory for `mdview`.
+    /// Do not fall back to another edition when this profile is empty.
     pub fn config_dir() -> Option<PathBuf> {
-        if let Ok(xdg) = env::var("XDG_CONFIG_HOME") {
-            let trimmed = xdg.trim();
-            if !trimmed.is_empty() {
-                return Some(PathBuf::from(trimmed).join("mdview"));
-            }
-        }
-
-        #[cfg(target_os = "windows")]
-        {
-            if let Ok(appdata) = env::var("APPDATA") {
-                let trimmed = appdata.trim();
-                if !trimmed.is_empty() {
-                    return Some(PathBuf::from(trimmed).join("mdview"));
-                }
-            }
-            return None;
-        }
-
-        #[cfg(target_os = "macos")]
-        {
-            return env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(|home| PathBuf::from(home).join("Library/Application Support/mdview"));
-        }
-
-        #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-        {
-            env::var_os("HOME")
-                .filter(|h| !h.is_empty())
-                .map(|home| PathBuf::from(home).join(".config/mdview"))
-        }
+        let root = env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .filter(|dir| dir.is_absolute())
+            .or_else(|| {
+                #[cfg(windows)]
+                let dir = PathBuf::from(env::var_os("APPDATA")?);
+                #[cfg(target_os = "macos")]
+                let dir = PathBuf::from(env::var_os("HOME")?).join("Library/Application Support");
+                #[cfg(not(any(windows, target_os = "macos")))]
+                let dir = PathBuf::from(env::var_os("HOME")?).join(".config");
+                dir.is_absolute().then_some(dir)
+            })?;
+        Some(StorageProfile::current().under(&root))
     }
 
     /// Returns the default path to `config.toml`.
@@ -244,6 +294,9 @@ impl AppConfig {
         out.push_str("theme_mode = \"");
         out.push_str(self.theme_mode.as_str());
         out.push_str("\"\n");
+        out.push_str("text_antialiasing = \"");
+        out.push_str(self.text_antialiasing.as_str());
+        out.push_str("\"\n");
         out.push_str("body_font = \"");
         push_escaped(&mut out, &self.body_font);
         out.push_str("\"\n");
@@ -259,7 +312,8 @@ impl AppConfig {
         push_float_key(&mut out, "sidebar_width", sidebar_width);
         push_bool_key(&mut out, "render_math", self.render_math);
         push_bool_key(&mut out, "render_mermaid", self.render_mermaid);
-        push_bool_key(&mut out, "show_all_files", self.show_all_files);
+        push_bool_key(&mut out, "restore_session", self.restore_session);
+        push_bool_key(&mut out, "sidebar_show_all_files", self.show_all_files);
 
         if !self.keybindings.overrides().is_empty() {
             out.push_str("\n[keybindings]\n");
@@ -316,6 +370,13 @@ impl AppConfig {
                             }
                         }
                     }
+                    "text_antialiasing" => {
+                        cfg.text_antialiasing = match parse_toml_string(val).as_deref() {
+                            Some("grayscale") => TextAntialiasing::Grayscale,
+                            Some("subpixel") => TextAntialiasing::Subpixel,
+                            _ => TextAntialiasing::Auto,
+                        };
+                    }
                     "body_font" => {
                         if let Some(s) = parse_toml_string(val) {
                             cfg.body_font = s;
@@ -364,7 +425,14 @@ impl AppConfig {
                             cfg.render_mermaid = parsed;
                         }
                     }
-                    "show_all_files" => {
+                    "restore_session" => {
+                        if let Some(parsed) = parse_toml_bool(val) {
+                            cfg.restore_session = parsed;
+                        }
+                    }
+                    // Older builds wrote show_all_files = false even without a user choice.
+                    // Ignore that key; the next normal save records the new preference.
+                    "sidebar_show_all_files" => {
                         if let Some(parsed) = parse_toml_bool(val) {
                             cfg.show_all_files = parsed;
                         }
@@ -480,6 +548,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn profiles_use_distinct_sibling_stores_without_migration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let reader = StorageProfile::Reader.under(tmp.path());
+        let workspace = StorageProfile::Workspace.under(tmp.path());
+        assert_eq!(reader, tmp.path().join("mdview"));
+        assert_eq!(workspace, tmp.path().join("mdview-workspace"));
+        fs::create_dir(&reader).unwrap();
+        fs::write(reader.join("config.toml"), "reader").unwrap();
+        fs::write(reader.join("shelf-v1.json"), "pinned").unwrap();
+        fs::create_dir(reader.join("recovery-v1")).unwrap();
+        AppConfig::default()
+            .save_to(&workspace.join("config.toml"))
+            .unwrap();
+        assert_eq!(
+            fs::read_to_string(reader.join("config.toml")).unwrap(),
+            "reader"
+        );
+        assert!(!workspace.join("shelf-v1.json").exists());
+        assert!(!workspace.join("recovery-v1").exists());
+    }
+
+    #[test]
     fn toml_roundtrip_preserves_fields() {
         let mut keybindings = Keybindings::default();
         keybindings
@@ -495,6 +585,7 @@ mod tests {
 
         let cfg = AppConfig {
             theme_mode: ThemePreference::Fixed(ThemeMode::Light),
+            text_antialiasing: TextAntialiasing::Grayscale,
             body_font: "Inter \"Display\"".to_string(),
             mono_font: "JetBrains Mono\\NF".to_string(),
             font_size: 17.5,
@@ -504,13 +595,78 @@ mod tests {
             sidebar_width: 280.0,
             render_math: false,
             render_mermaid: false,
+            restore_session: false,
             show_all_files: true,
             keybindings,
         };
         let serialized = cfg.to_toml();
+        assert!(serialized.contains("restore_session = false\n"));
         assert!(serialized.contains("[keybindings]"));
         let parsed = AppConfig::from_toml(&serialized);
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn startup_and_file_preferences_default_to_enabled() {
+        for input in [
+            "",
+            "restore_session = invalid\nsidebar_show_all_files = invalid",
+            "show_all_files = true",
+        ] {
+            let cfg = AppConfig::from_toml(input);
+            assert!(cfg.restore_session);
+            assert!(cfg.show_all_files);
+        }
+    }
+
+    #[test]
+    fn legacy_file_filter_migrates_once_without_resetting_other_preferences() {
+        let legacy = r#"
+            font_size = 17
+            show_all_files = false
+            code_wrap = true
+            [keybindings]
+            edit_file = "alt-e"
+        "#;
+        let mut cfg = AppConfig::from_toml(legacy);
+        assert!(cfg.show_all_files);
+        assert_eq!(cfg.font_size, 17.0);
+        assert!(cfg.code_wrap);
+        assert_eq!(cfg.keybindings.active(KeyAction::EditFile), "alt-e");
+
+        let migrated = cfg.to_toml();
+        assert!(migrated.contains("sidebar_show_all_files = true\n"));
+        assert!(!migrated.contains("\nshow_all_files ="));
+        assert_eq!(AppConfig::from_toml(&migrated), cfg);
+
+        cfg.show_all_files = false;
+        let saved = cfg.to_toml();
+        assert!(saved.contains("sidebar_show_all_files = false\n"));
+        assert_eq!(AppConfig::from_toml(&saved), cfg);
+        let mixed = "sidebar_show_all_files = false\nshow_all_files = true";
+        assert!(!AppConfig::from_toml(mixed).show_all_files);
+    }
+
+    #[test]
+    fn text_antialiasing_round_trips_the_preference_not_the_fallback() {
+        use TextAntialiasing::*;
+        for (name, mode) in [
+            ("auto", Auto),
+            ("grayscale", Grayscale),
+            ("subpixel", Subpixel),
+        ] {
+            let setting = format!("text_antialiasing = \"{name}\"");
+            let cfg = AppConfig::from_toml(&format!("{setting} # requested mode"));
+            assert_eq!(cfg.text_antialiasing, mode);
+            assert!(cfg.to_toml().contains(&setting));
+        }
+        for invalid in [
+            "",
+            "text_antialiasing = true",
+            "text_antialiasing = \"invalid\"",
+        ] {
+            assert_eq!(AppConfig::from_toml(invalid).text_antialiasing, Auto);
+        }
     }
 
     #[test]
@@ -654,6 +810,7 @@ mod tests {
 
         let cfg = AppConfig {
             theme_mode: ThemePreference::System,
+            text_antialiasing: TextAntialiasing::Subpixel,
             body_font: "SF Pro Text".to_string(),
             mono_font: "Fira Code".to_string(),
             font_size: 16.0,
@@ -663,7 +820,8 @@ mod tests {
             sidebar_width: 310.0,
             render_math: true,
             render_mermaid: false,
-            show_all_files: true,
+            restore_session: true,
+            show_all_files: false,
             keybindings,
         };
         cfg.save_to(&path).expect("save_to should succeed");

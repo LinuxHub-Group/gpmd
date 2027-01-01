@@ -36,7 +36,7 @@ enum Change {
     Clear,
 }
 
-fn valid(path: &Path) -> bool {
+pub(super) fn valid(path: &Path) -> bool {
     use std::path::Component;
     path.is_absolute()
         && path.as_os_str().len() <= 4096
@@ -114,7 +114,7 @@ impl Entries {
     }
 }
 
-mod storage {
+pub(super) mod storage {
     use super::*;
 
     fn real(path: &Path) -> io::Result<fs::Metadata> {
@@ -134,21 +134,25 @@ mod storage {
 
     // Walk from the root, including the final component (without a trailing slash).
     // Only create directories for the trusted config path, never for a saved entry.
-    pub(super) fn check_path(path: &Path, folder: bool, create: bool) -> io::Result<()> {
+    pub(in crate::app::workspace) fn check_path(
+        path: &Path,
+        folder: bool,
+        create: bool,
+    ) -> io::Result<()> {
         if !valid(path) {
             return Err(io::Error::other("Expected an absolute local UTF-8 path"));
         }
-        let mut part = PathBuf::new();
-        for component in path.components() {
-            part.push(component);
-            if !part.is_absolute() {
-                continue;
-            }
-            let meta = match real(&part) {
+        // Rebuilding a verbatim Windows path one component at a time can
+        // lose its drive when RootDir is pushed. Borrow the actual ancestors
+        // instead. Strip trailing separators before checking the final link.
+        let path = path.components().as_path();
+        let ancestors: Vec<_> = path.ancestors().filter(|p| p.is_absolute()).collect();
+        for part in ancestors.into_iter().rev() {
+            let meta = match real(part) {
                 Err(e) if create && e.kind() == io::ErrorKind::NotFound => {
-                    match fs::create_dir(&part) {
+                    match fs::create_dir(part) {
                         Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
-                        _ => real(&part)?,
+                        _ => real(part)?,
                     }
                 }
                 other => other?,
@@ -161,7 +165,7 @@ mod storage {
         Ok(())
     }
 
-    fn open_file(path: &Path, lock: bool) -> io::Result<File> {
+    pub(in crate::app::workspace) fn open_file(path: &Path, lock: bool) -> io::Result<File> {
         match real(path) {
             Ok(meta) if meta.is_file() => (),
             Ok(_) => return Err(io::Error::other("Not a regular shelf file")),
@@ -173,11 +177,7 @@ mod storage {
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
-            opts.mode(0o600);
-            #[cfg(target_os = "linux")]
-            opts.custom_flags(0o400000 | 0o4000); // O_NOFOLLOW | O_NONBLOCK
-            #[cfg(target_os = "macos")]
-            opts.custom_flags(0x0100 | 0x0004);
+            opts.mode(0o600).custom_flags(mdview::file_flags::REGULAR);
         }
         #[cfg(windows)]
         {
@@ -194,7 +194,7 @@ mod storage {
     // Resolve config components relative to pinned parents. Keep the final handle
     // alive through publication, even if a directory gets replaced concurrently.
     #[cfg(target_os = "linux")]
-    fn config_handle(dir: &Path) -> io::Result<(File, PathBuf)> {
+    pub(in crate::app::workspace) fn config_handle(dir: &Path) -> io::Result<(File, PathBuf)> {
         use std::os::{fd::AsRawFd, unix::fs::OpenOptionsExt};
         if !valid(dir) {
             return Err(io::Error::other("Invalid config directory"));
@@ -202,8 +202,7 @@ mod storage {
         let location = |file: &File| PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd()));
         let mut handle = File::open("/")?;
         let mut opts = OpenOptions::new();
-        opts.read(true)
-            .custom_flags(0o10000000 | 0o200000 | 0o400000); // O_PATH | O_DIRECTORY | O_NOFOLLOW
+        opts.read(true).custom_flags(mdview::file_flags::DIRECTORY);
         for part in dir.components() {
             let std::path::Component::Normal(name) = part else {
                 continue;
@@ -326,7 +325,11 @@ mod storage {
                 assert!(transact(&dir, Change::Visit(item(0))).is_err());
                 assert_eq!(fs::read(&path).unwrap(), bad);
             }
-            assert!(!valid(&dir.join("../traversal")));
+            // PathBuf::join normalizes `..` away on a verbatim Windows path.
+            let mut traversal = dir.into_os_string();
+            let sep = std::path::MAIN_SEPARATOR;
+            traversal.push(format!("{sep}..{sep}traversal"));
+            assert!(!valid(Path::new(&traversal)));
         }
 
         #[cfg(unix)]

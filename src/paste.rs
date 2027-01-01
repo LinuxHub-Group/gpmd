@@ -18,10 +18,48 @@ const MAX_PIXELS: u64 = 24 * 1024 * 1024;
 const MAX_FRAMES: usize = 512;
 const MAX_DECODED_BYTES: u64 = 128 * 1024 * 1024;
 
-/// GPUI 0.3 exposes no MIME alternatives for text. Its optional string metadata
-/// belongs to the copying application; it isn't HTML or a Markdown flavor.
-pub fn clipboard_text(item: &gpui::ClipboardItem, _plain: bool) -> Option<String> {
-    item.text()
+pub enum Paste {
+    Text(String),
+    Image(gpui::Image),
+}
+
+/// Use only entries GPUI actually delivered. In particular, `item.text()`
+/// also synthesizes text from ExternalPaths; never open those paths on paste.
+/// Plain paste and single-line fields never stage an image.
+pub fn clipboard(item: gpui::ClipboardItem, plain: bool) -> Option<Paste> {
+    if !plain {
+        // Prefer a usable raster over a path, alternate text, SVG or empty
+        // representation. Only inspect magic bytes here; decode on the worker.
+        let mut first_image = None;
+        for (index, entry) in item.entries().iter().enumerate() {
+            let gpui::ClipboardEntry::Image(image) = entry else {
+                continue;
+            };
+            first_image.get_or_insert(index);
+            if check_size(image.bytes.len()).is_ok()
+                && clipboard_format(image.format)
+                    .is_some_and(|format| image::guess_format(&image.bytes).ok() == Some(format))
+            {
+                return Some(Paste::Image(take_image(item, index)));
+            }
+        }
+        // Send image-only failures through the normal worker error path.
+        if let Some(index) = first_image {
+            if let Some(text) = item.text().filter(|text| !text.is_empty()) {
+                return Some(Paste::Text(text));
+            }
+            return Some(Paste::Image(take_image(item, index)));
+        }
+    }
+    // Inserting an empty clipboard string would delete the active selection.
+    item.text().filter(|text| !text.is_empty()).map(Paste::Text)
+}
+
+fn take_image(mut item: gpui::ClipboardItem, index: usize) -> gpui::Image {
+    let gpui::ClipboardEntry::Image(image) = item.entries.swap_remove(index) else {
+        unreachable!("selected an image entry")
+    };
+    image
 }
 
 /// Explicit conversion only. Quoted fields may contain newlines and tabs, so
@@ -119,9 +157,27 @@ pub fn from_file(path: &Path) -> io::Result<Attachment> {
     stage(storage::read_file(path)?, format)
 }
 
+// GPUI 0.3 enables these raster codecs on our existing image dependency.
+// ClipboardEntry::Image contains encoded bytes, not a raw pixel or DIB API.
+fn clipboard_format(format: gpui::ImageFormat) -> Option<ImageFormat> {
+    use gpui::ImageFormat as Native;
+    Some(match format {
+        Native::Png => ImageFormat::Png,
+        Native::Jpeg => ImageFormat::Jpeg,
+        Native::Webp => ImageFormat::WebP,
+        Native::Gif => ImageFormat::Gif,
+        Native::Bmp => ImageFormat::Bmp,
+        Native::Tiff => ImageFormat::Tiff,
+        Native::Ico => ImageFormat::Ico,
+        Native::Pnm => ImageFormat::Pnm,
+        Native::Svg => return None,
+    })
+}
+
 pub fn from_image(image: gpui::Image) -> io::Result<Attachment> {
-    let format = ImageFormat::from_extension(image.format.extension())
-        .ok_or_else(|| io::Error::other("Unsupported clipboard image format"))?;
+    let format = clipboard_format(image.format).ok_or_else(|| {
+        io::Error::other("Unsupported clipboard image; copy a raster image such as PNG")
+    })?;
     stage(image.bytes, format)
 }
 
@@ -168,6 +224,27 @@ fn check_frames<'a>(mut decoder: impl AnimationDecoder<'a> + ImageDecoder) -> io
     Ok(())
 }
 
+// A compressed TIFF may grow substantially as PNG. Stop writing at the
+// staging limit rather than allocating the entire output before checking it.
+struct PngOutput<'a> {
+    bytes: &'a mut Vec<u8>,
+    overflow: bool,
+}
+
+impl io::Write for PngOutput<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if self.bytes.len().saturating_add(buf.len()) > MAX_BYTES {
+            self.overflow = true;
+            return Err(io::Error::other("Converted clipboard image exceeds 16 MiB"));
+        }
+        self.bytes.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
 fn stage(mut bytes: Vec<u8>, format: ImageFormat) -> io::Result<Attachment> {
     check_size(bytes.len())?;
     if image::guess_format(&bytes).ok() != Some(format) {
@@ -194,18 +271,32 @@ fn stage(mut bytes: Vec<u8>, format: ImageFormat) -> io::Result<Attachment> {
         _ => {
             let mut reader = ImageReader::with_format(input, format);
             reader.limits(limits());
-            let decoder = reader.into_decoder().map_err(io::Error::other)?;
+            let mut decoder = reader.into_decoder().map_err(io::Error::other)?;
             pixels(&decoder)?;
-            let decoded = DynamicImage::from_decoder(decoder).map_err(io::Error::other)?;
+            let orientation = decoder.orientation().map_err(io::Error::other)?;
+            let mut decoded = DynamicImage::from_decoder(decoder).map_err(io::Error::other)?;
             match format {
                 ImageFormat::Jpeg => "jpg",
                 ImageFormat::Png => "png",
                 // Other raster clipboard formats (e.g. BMP or TIFF) become PNG.
                 _ => {
+                    // Conversion drops orientation metadata. Bake it into
+                    // the pixels, matching GPUI's static image decoder.
+                    decoded.apply_orientation(orientation);
                     bytes.clear();
+                    let mut output = PngOutput {
+                        bytes: &mut bytes,
+                        overflow: false,
+                    };
+                    let encoder = image::codecs::png::PngEncoder::new(&mut output);
                     decoded
-                        .write_to(&mut Cursor::new(&mut bytes), ImageFormat::Png)
+                        .write_with_encoder(encoder)
                         .map_err(io::Error::other)?;
+                    // png can write its final IEND chunk in Drop, where the
+                    // encoder cannot propagate a size-limit error.
+                    if output.overflow {
+                        return Err(io::Error::other("Converted clipboard image exceeds 16 MiB"));
+                    }
                     check_size(bytes.len())?;
                     "png"
                 }

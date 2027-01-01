@@ -1,6 +1,7 @@
 //! Literal search over the same UTF-8 text and element IDs as the virtualized reader.
 use super::*;
 use crate::render::{selectable_text_id, table_column_count, TABLE_SCROLL_KEY_BASE};
+use crate::search_highlights::{Hit, SearchHighlights, MAX_HITS};
 use gpui::{
     ElementInputHandler, EntityInputHandler, ShapedLine, TextAlign, TextRun, UTF16Selection,
 };
@@ -9,25 +10,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-// Keep a pathological single-character search from allocating more than 4 MiB of hits.
-const MAX_HITS: usize = 250_000;
 const MAX_QUERY_BYTES: usize = 4096;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Hit {
-    id: u64,
-    start: u32,
-    end: u32,
-}
-
-impl Hit {
-    fn block(self) -> usize {
-        (self.id >> 24) as usize
-    }
-    fn range(self) -> Range<usize> {
-        self.start as usize..self.end as usize
-    }
-}
 
 #[derive(Default)]
 struct Sources {
@@ -211,54 +194,18 @@ impl SearchState {
         if self.hits.is_empty() {
             return None;
         }
-        let (normal, active) = match mode {
-            ThemeMode::Light => (0xffda4488, 0xff9133cc),
-            ThemeMode::Dark => (0xffdd443f, 0xff953580),
-        };
-        Some(SearchHighlights {
-            hits: self.hits.clone(),
-            active: self.active,
-            reveal: self.reveal.clone(),
-            app,
-            normal: rgba(normal).into(),
-            selected: rgba(active).into(),
-        })
-    }
-}
-
-/// Immutable per-frame snapshot, independent of syntax and inline style caches.
-#[derive(Clone)]
-pub(crate) struct SearchHighlights {
-    hits: Arc<Vec<Hit>>,
-    active: usize,
-    reveal: Rc<Cell<bool>>,
-    app: WeakEntity<MdViewApp>,
-    normal: Hsla,
-    selected: Hsla,
-}
-impl SearchHighlights {
-    pub(crate) fn ranges(&self, id: u64) -> impl Iterator<Item = (Range<usize>, bool)> + '_ {
-        let first = self.hits.partition_point(|h| h.id < id);
-        self.hits
-            .iter()
-            .enumerate()
-            .take(MAX_HITS)
-            .skip(first)
-            .take_while(move |(_, h)| h.id == id)
-            .map(|(i, h)| (h.range(), i == self.active))
-    }
-    pub(crate) fn paint(
-        &self,
-        rect: Bounds<Pixels>,
-        active: bool,
-        window: &mut Window,
-        cx: &mut App,
-    ) {
-        window.paint_quad(fill(rect, if active { self.selected } else { self.normal }));
-        // Only reveal on an explicit navigation, never pin the user's scroll on repaint.
-        if active && self.reveal.replace(false) {
-            let app = self.app.clone();
-            let reveal = self.reveal.clone();
+        let highlights = SearchHighlights::new(Arc::clone(&self.hits), self.active, mode);
+        if !self.reveal.get() {
+            return Some(highlights);
+        }
+        let reveal = Rc::clone(&self.reveal);
+        Some(highlights.on_reveal(move |rect, cx| {
+            // A wrapped match may paint several quads. Reveal only the first, once per navigation.
+            if !reveal.replace(false) {
+                return;
+            }
+            let app = app.clone();
+            let reveal = Rc::clone(&reveal);
             cx.defer(move |cx| {
                 let _ = app.update(cx, |view, cx| {
                     if Rc::ptr_eq(&view.search.reveal, &reveal) {
@@ -266,7 +213,7 @@ impl SearchHighlights {
                     }
                 });
             });
-        }
+        }))
     }
 }
 
@@ -866,6 +813,11 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(state.count(), MAX_HITS);
+        let highlights = SearchHighlights::new(state.hits, 0, ThemeMode::Light);
+        assert_eq!(
+            highlights.ranges(selectable_text_id(0, 0)).count(),
+            MAX_HITS
+        );
     }
 
     #[test]

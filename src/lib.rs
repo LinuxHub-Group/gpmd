@@ -4,6 +4,8 @@
 pub mod catalog;
 pub mod config;
 pub mod editor;
+#[cfg(unix)]
+pub mod file_flags;
 pub mod highlight;
 pub mod keybindings;
 pub mod markdown;

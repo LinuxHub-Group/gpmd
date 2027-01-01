@@ -133,7 +133,7 @@ impl KeyAction {
             Self::EditFile => "Edit in external editor",
             Self::ReloadFile => "Reload current file",
             Self::Recovery => "Open Recovery",
-            Self::SearchLibrary => "Search library",
+            Self::SearchLibrary => "Find in files",
             Self::Find => "Find in document",
             Self::Back => "Go back",
             Self::Forward => "Go forward",

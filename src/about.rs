@@ -23,7 +23,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Product description shown beneath the app name and version.
 const APP_DESCRIPTION: &str =
-    "A native local Markdown knowledge base for reading and light editing.";
+    "A native local Markdown knowledge base with light editing and optional session restore.";
 
 /// GPUI version displayed in the About metadata card.
 pub const GPUI_VERSION: &str = "0.3.0";
@@ -76,11 +76,18 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::NewFolder),
                 action(KeyAction::OpenFile),
                 action(KeyAction::SaveNote),
+                ShortcutRow {
+                    label: "The top line marks the active tab. Click M on any tab or sidebar note to save it.",
+                    keys: Vec::new(),
+                },
                 action(KeyAction::CloseNote),
-                action(KeyAction::SearchLibrary),
                 action(KeyAction::Back),
                 action(KeyAction::Forward),
                 action(KeyAction::Recovery),
+                ShortcutRow {
+                    label: "Dismiss hides the reminder. The draft stays in Recovery.",
+                    keys: Vec::new(),
+                },
                 action(KeyAction::EditFile),
                 action(KeyAction::ReloadFile),
             ],
@@ -89,6 +96,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             title: "SOURCE EDITOR",
             rows: vec![
                 action(KeyAction::CycleView),
+                ShortcutRow {
+                    label: "Split: preview first, source on the right or below.",
+                    keys: Vec::new(),
+                },
                 ShortcutRow {
                     label: "Undo",
                     keys: vec![format!("{mod_key}+Z")],
@@ -110,7 +121,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     keys: vec![format!("{mod_key}+X")],
                 },
                 ShortcutRow {
-                    label: "Paste text or image",
+                    label: "Paste text or a library image",
                     keys: vec![format!("{mod_key}+V")],
                 },
                 ShortcutRow {
@@ -127,6 +138,15 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             title: "VIEW & NAVIGATION",
             rows: vec![
                 action(KeyAction::ToggleOutline),
+                #[cfg(target_os = "macos")]
+                ShortcutRow {
+                    label: "The sidebar button sits to the right of the macOS window controls.",
+                    keys: Vec::new(),
+                },
+                ShortcutRow {
+                    label: "Jump to a chapter with View → Jump to Heading.",
+                    keys: Vec::new(),
+                },
                 action(KeyAction::ToggleTheme),
                 action(KeyAction::ToggleCodeWrap),
                 with_alias(KeyAction::ZoomIn, zoom_plus, &format!("{mod_key}++")),
@@ -148,6 +168,11 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             title: "FIND & SELECTION",
             rows: vec![
                 action(KeyAction::Find),
+                action(KeyAction::SearchLibrary),
+                ShortcutRow {
+                    label: "Find in Files searches saved Markdown text. The folder magnifier searches names.",
+                    keys: Vec::new(),
+                },
                 ShortcutRow {
                     label: "Next / previous match in Find",
                     keys: vec!["Enter".into(), "Shift+Enter".into()],
@@ -162,6 +187,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             title: "APP",
             rows: vec![
                 action(KeyAction::ToggleSettings),
+                ShortcutRow {
+                    label: "Settings → Shortcuts: scroll or drag the scrollbar, then click a key combination to change it.",
+                    keys: Vec::new(),
+                },
                 ShortcutRow {
                     label: "Close menu, modal, or selection",
                     keys: vec!["Esc".to_string()],
@@ -181,6 +210,7 @@ pub type OpenUrlCallback = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
 /// Renders the centered About `mdview` modal dialog.
 pub fn render_about_modal(
     theme: Theme,
+    antialiasing: mdview::config::TextAntialiasing,
     on_close: ModalCloseCallback,
     on_open_url: OpenUrlCallback,
 ) -> AnyElement {
@@ -271,6 +301,25 @@ pub fn render_about_modal(
                 .bg(hsla_from_rgb(chrome.titlebar_bg))
                 .flex()
                 .flex_col()
+                .child(meta_row(
+                    "Storage profile",
+                    div()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla_from_rgb(chrome.text))
+                        .child(mdview::config::StorageProfile::current().directory_name())
+                        .into_any_element(),
+                ))
+                .when(crate::settings::HAS_TEXT_ANTIALIASING, |el| {
+                    el.child(meta_divider()).child(meta_row(
+                        "Text antialiasing preference",
+                        div()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(hsla_from_rgb(chrome.text))
+                            .child(antialiasing.label())
+                            .into_any_element(),
+                    ))
+                })
+                .child(meta_divider())
                 .child(meta_row(
                     "License",
                     div()
