@@ -576,12 +576,19 @@ impl MdViewApp {
                 .tabs
                 .iter()
                 .filter(|t| t.dirty)
-                .map(|t| Write::now(t, cx))
+                .map(|t| {
+                    let newer = this
+                        .workspace
+                        .saving
+                        .as_ref()
+                        .is_some_and(|save| save.has_newer_edits(t, cx));
+                    (Write::now(t, cx), newer)
+                })
                 .collect();
-            writes.sort_by_key(|w| Some(&w.path) != this.current_path.as_ref());
+            writes.sort_by_key(|(w, _)| Some(&w.path) != this.current_path.as_ref());
             cx.background_executor().spawn(async move {
-                for write in writes {
-                    if let Err(err) = write.backup() {
+                for (write, newer) in writes {
+                    if let Err(err) = write.shutdown_backup(newer) {
                         eprintln!(
                             "Could not back up {} at shutdown: {err}",
                             write.path.display()

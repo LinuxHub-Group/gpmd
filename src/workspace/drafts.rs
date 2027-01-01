@@ -1,5 +1,17 @@
 use super::*;
 
+pub(super) struct ManualSave {
+    gate: Arc<DraftGate>,
+    editor_revision: Option<u64>,
+}
+
+impl ManualSave {
+    pub(super) fn has_newer_edits(&self, tab: &Tab, cx: &App) -> bool {
+        Arc::ptr_eq(&self.gate, &tab.gate)
+            && self.editor_revision != tab.input.as_ref().map(|i| i.read(cx).content_revision())
+    }
+}
+
 /// A complete, immutable input to a worker. The serial gate prevents a late
 /// autosnapshot from resurrecting a draft the user already saved or discarded.
 pub(super) struct Write {
@@ -59,12 +71,26 @@ impl Write {
         if self.text == self.base.text {
             return vault::discard_draft(&self.path, &self.base);
         }
+        self.store_draft(&self.base)?;
+        self.current()
+    }
+
+    pub(super) fn shutdown_backup(&self, newer_than_save: bool) -> io::Result<()> {
+        if !newer_than_save {
+            return self.backup();
+        }
+        // OS quit can race either side of discard(). This immutable snapshot
+        // must not share its slot or freshness gate with the older Save. Even
+        // Undo to the previous base is a real change relative to that Save.
+        self.store_draft(&self.base.independent_draft())
+    }
+
+    fn store_draft(&self, base: &Snapshot) -> io::Result<()> {
         let assets: Vec<_> = paste::referenced(&self.text, &self.pending)
             .into_iter()
             .map(|a| (a.url(), a.bytes()))
             .collect();
-        vault::backup_draft(&self.path, &self.base, &self.text, &assets)?;
-        self.current()
+        vault::backup_draft(&self.path, base, &self.text, &assets)
     }
 
     pub fn discard(&self) -> io::Result<()> {
@@ -194,7 +220,7 @@ impl MdViewApp {
         if self.status_notice.as_deref() == Some("Saved") {
             self.status_notice = None;
         }
-        let saving = self.workspace.saving.clone();
+        let saving = self.workspace.saving.as_ref().map(|save| save.gate.clone());
         let Some(tab) = self.tab_mut() else { return };
         if tab.input.is_none() {
             return;
@@ -380,7 +406,10 @@ impl MdViewApp {
         let library = self.library_root().map(Path::to_owned);
         let gate = write.gate.clone();
         let before = tab.input.as_ref().map(|i| i.read(cx).content_revision());
-        self.workspace.saving = Some(gate.clone());
+        self.workspace.saving = Some(ManualSave {
+            gate: gate.clone(),
+            editor_revision: before,
+        });
         self.work(
             "Saving note…",
             window,
@@ -426,7 +455,8 @@ impl MdViewApp {
                         if newer {
                             this.schedule_draft(cx);
                         }
-                        this.error_banner = None;
+                        // work() cleared pre-existing errors before dispatch.
+                        // Preserve an input rejection raised during this write.
                         this.update_window_title(window);
                         this.set_transient_notice(
                             if newer {

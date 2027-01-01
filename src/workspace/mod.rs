@@ -198,7 +198,7 @@ pub(super) struct Workspace {
     pub(super) busy: bool,
     // Manual Save alone permits typing. Draft jobs for that exact tab must
     // wait for the new base; background edits use their own independent gate.
-    saving: Option<Arc<DraftGate>>,
+    saving: Option<drafts::ManualSave>,
     pub(super) epoch: u64,
     pending_recheck: Option<PathBuf>,
     recheck_task: Option<Task<()>>,

@@ -694,6 +694,33 @@ fn create_rename_and_trash_are_scoped_and_exclusive() {
 }
 
 #[test]
+fn shutdown_draft_survives_either_order_of_manual_save_cleanup() {
+    for first in [true, false] {
+        let lib = Library::new(b"\xef\xbb\xbfbase\r\n");
+        let base = lib.snapshot();
+        let independent = base.independent_draft();
+        assert!(independent.same_version(&base));
+        assert_ne!(independent.slot, base.slot);
+        backup_draft(&lib.note, &base, "saving\n", &[]).unwrap();
+        let shutdown = || backup_draft(&lib.note, &independent, "latest\n", &[]).unwrap();
+        if first {
+            shutdown();
+        }
+        save(&lib.note, &base, "saving\n").unwrap();
+        discard_draft(&lib.note, &base).unwrap();
+        if !first {
+            shutdown();
+        }
+        let records = recovery(&lib.root).unwrap();
+        let mut drafts = records.iter().filter(|r| r.kind == Kind::Draft);
+        let copy = restore(&lib.root, drafts.next().unwrap()).unwrap();
+        assert!(drafts.next().is_none());
+        assert_eq!(fs::read(copy).unwrap(), b"\xef\xbb\xbflatest\r\n");
+        assert_eq!(fs::read(&lib.note).unwrap(), b"\xef\xbb\xbfsaving\r\n");
+    }
+}
+
+#[test]
 fn drafts_are_per_tab_and_discard_is_explicit() {
     let lib = Library::new(b"old");
     let base = lib.snapshot();

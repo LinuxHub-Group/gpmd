@@ -77,7 +77,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::OpenFile),
                 action(KeyAction::SaveNote),
                 ShortcutRow {
-                    label: "Typing during a save stays in the editor. Save again if M remains.",
+                    label: "Save again if M remains. Shutdown backups of newer edits are best effort.",
                     keys: Vec::new(),
                 },
                 ShortcutRow {

@@ -231,13 +231,19 @@ impl Snapshot {
         }
     }
 
+    /// Keep the same guarded file identity and encoding, but reserve a draft
+    /// that cannot be retired by a concurrent Save of the previous revision.
+    pub fn independent_draft(&self) -> Self {
+        Self {
+            slot: recovery::unique(),
+            ..self.clone()
+        }
+    }
+
     /// Rebind after a successful exclusive rename, without I/O. Keep the old
     /// identity and digest so a later external replacement still conflicts.
     pub fn renamed(&self, new_path: &Path) -> Self {
-        let mut updated = Self {
-            slot: recovery::unique(),
-            ..self.clone()
-        };
+        let mut updated = self.independent_draft();
         match absolute(new_path).and_then(|p| {
             markdown(&p)?;
             Ok(p)
