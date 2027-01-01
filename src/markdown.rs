@@ -657,6 +657,51 @@ impl BlockOutput {
     }
 }
 
+// A raw HTML block can swallow several lines up to a blank line. Only opt in
+// when the block itself starts with a disclosure, never inside e.g. a comment.
+enum HtmlBlockMode {
+    Outside,
+    FirstLine,
+    Other,
+    Ignored,
+    Disclosure,
+    HiddenUntil(&'static str),
+}
+
+// Style only a complete, short, text-only inline pair. Buffering the label
+// rather than toggling Markdown style depths makes mismatches fail closed.
+struct InlineHtmlLabel {
+    close: &'static str,
+    text: String,
+}
+
+impl InlineHtmlLabel {
+    const MAX_BYTES: usize = 256;
+
+    fn open(tag: &str) -> Option<Self> {
+        let (_, close) = [
+            ("<kbd>", "</kbd>"),
+            ("<mark>", "</mark>"),
+            ("<summary>", "</summary>"),
+            ("<sup>", "</sup>"),
+            ("<sub>", "</sub>"),
+        ]
+        .into_iter()
+        .find(|(open, _)| tag.eq_ignore_ascii_case(open))?;
+        Some(Self {
+            close,
+            text: String::new(),
+        })
+    }
+}
+
+enum InlineStyle {
+    Plain,
+    Code,
+    Math,
+    Strong,
+}
+
 struct DocBuilder {
     blocks: BlockOutput,
     event_line: usize,
@@ -679,8 +724,10 @@ struct DocBuilder {
     code_lang: Option<String>,
     code_buf: String,
     pending_footnote_prefix: Option<String>,
+    html_block: HtmlBlockMode,
 
     // Inline state
+    html_label: Option<InlineHtmlLabel>,
     current_spans: ParagraphSpans,
     pending_images: Vec<ActiveImage>,
     active_image: Option<ActiveImage>,
@@ -717,6 +764,8 @@ impl DocBuilder {
             code_lang: None,
             code_buf: String::new(),
             pending_footnote_prefix: None,
+            html_block: HtmlBlockMode::Outside,
+            html_label: None,
             current_spans: ParagraphSpans::default(),
             pending_images: Vec::new(),
             active_image: None,
@@ -764,23 +813,52 @@ impl DocBuilder {
     }
 
     fn handle_event(&mut self, event: Event<'_>) {
+        if let Some(mut label) = self.html_label.take() {
+            match &event {
+                Event::Text(text)
+                    if text.len() <= InlineHtmlLabel::MAX_BYTES - label.text.len() =>
+                {
+                    label.text.push_str(text);
+                    self.html_label = Some(label);
+                    return;
+                }
+                Event::InlineHtml(tag) if tag.eq_ignore_ascii_case(label.close) => {
+                    match label.close {
+                        "</kbd>" => self.push_inline_styled(&label.text, InlineStyle::Code),
+                        "</mark>" | "</summary>" => {
+                            self.push_inline_styled(&label.text, InlineStyle::Strong);
+                        }
+                        _ => {
+                            let mapped = map_script_str(&label.text, label.close == "</sup>");
+                            self.push_inline_text(mapped.as_deref().unwrap_or(&label.text));
+                        }
+                    }
+                    return;
+                }
+                _ => self.push_inline_text(&label.text),
+            }
+        }
         match event {
             Event::Start(tag) => self.start_tag(tag),
             Event::End(tag) => self.end_tag(tag),
             Event::Text(text) => {
+                // pulldown can report a raw block's leading indentation separately.
+                if !matches!(self.html_block, HtmlBlockMode::Outside) && text.trim().is_empty() {
+                    return;
+                }
                 if self.in_code_block {
                     self.code_buf.push_str(&text);
                 } else if let Some(img) = self.active_image.as_mut() {
                     img.alt.push_str(&text);
                 } else {
-                    self.push_inline_text(&text, false);
+                    self.push_inline_text(&text);
                 }
             }
             Event::Code(code) => {
                 if let Some(img) = self.active_image.as_mut() {
                     img.alt.push_str(&code);
                 } else {
-                    self.push_inline_text(&code, true);
+                    self.push_inline_styled(&code, InlineStyle::Code);
                 }
             }
             Event::InlineMath(latex) => {
@@ -823,7 +901,7 @@ impl DocBuilder {
                 } else if let Some(img) = self.active_image.as_mut() {
                     img.alt.push(' ');
                 } else {
-                    self.push_inline_text(" ", false);
+                    self.push_inline_text(" ");
                 }
             }
             Event::HardBreak => {
@@ -832,7 +910,7 @@ impl DocBuilder {
                 } else if let Some(img) = self.active_image.as_mut() {
                     img.alt.push(' ');
                 } else {
-                    self.push_inline_text("\n", false);
+                    self.push_inline_text("\n");
                 }
             }
             Event::Rule => {
@@ -846,26 +924,25 @@ impl DocBuilder {
             }
             Event::FootnoteReference(label) => {
                 let marker = format!("[{label}]");
-                self.push_inline_text(&marker, false);
+                self.push_inline_text(&marker);
             }
-            Event::Html(html) | Event::InlineHtml(html) => {
-                self.handle_html(&html);
+            Event::Html(html) => self.handle_html_block_line(&html),
+            Event::InlineHtml(html) => {
+                if self.active_image.is_none() {
+                    self.html_label = InlineHtmlLabel::open(&html);
+                }
+                if self.html_label.is_none() {
+                    self.handle_html(&html);
+                }
             }
         }
     }
 
     fn start_tag(&mut self, tag: Tag<'_>) {
         match tag {
+            Tag::HtmlBlock => self.html_block = HtmlBlockMode::FirstLine,
             Tag::Paragraph => {
-                // Retain the list marker's line only for an item's first block;
-                // a heading or code block may already have appeared in this item.
-                if self
-                    .item_stack
-                    .last()
-                    .is_none_or(|item| item.first_block != self.blocks.values.len())
-                {
-                    self.blocks.start_line = self.event_line;
-                }
+                self.start_paragraph_line();
                 self.in_paragraph = true;
                 self.apply_pending_footnote_prefix();
             }
@@ -964,6 +1041,7 @@ impl DocBuilder {
 
     fn end_tag(&mut self, tag: TagEnd) {
         match tag {
+            TagEnd::HtmlBlock => self.html_block = HtmlBlockMode::Outside,
             TagEnd::Paragraph => {
                 self.in_paragraph = false;
                 self.flush_paragraph_like();
@@ -1176,7 +1254,7 @@ impl DocBuilder {
 
     fn apply_pending_footnote_prefix(&mut self) {
         if let Some(prefix) = self.pending_footnote_prefix.take() {
-            self.push_inline_text(&prefix, false);
+            self.push_inline_text(&prefix);
         }
     }
 
@@ -1201,6 +1279,18 @@ impl DocBuilder {
             } else {
                 self.blocks.push(Block::Paragraph { spans });
             }
+        }
+    }
+
+    fn start_paragraph_line(&mut self) {
+        // Retain the list marker's line only for an item's first block;
+        // a heading or code block may already have appeared in this item.
+        if self
+            .item_stack
+            .last()
+            .is_none_or(|item| item.first_block != self.blocks.values.len())
+        {
+            self.blocks.start_line = self.event_line;
         }
     }
 
@@ -1333,13 +1423,145 @@ impl DocBuilder {
         }
     }
 
+    fn handle_html_block_line(&mut self, raw: &str) {
+        let raw = raw.trim();
+        if raw.is_empty() {
+            // CRLF can produce a separate Html("\n") event.
+            return;
+        }
+        if matches!(self.html_block, HtmlBlockMode::FirstLine) {
+            let name = html_tag(raw).map_or("", |(name, _)| name);
+            self.html_block = if disclosure_tag(name) {
+                self.flush_pending_item_if_needed();
+                HtmlBlockMode::Disclosure
+            } else if raw.starts_with("<!--")
+                || name.eq_ignore_ascii_case("script")
+                || name.eq_ignore_ascii_case("style")
+            {
+                HtmlBlockMode::Ignored
+            } else {
+                HtmlBlockMode::Other
+            };
+        }
+        match self.html_block {
+            HtmlBlockMode::Other => self.handle_html(raw),
+            HtmlBlockMode::Disclosure if !raw.contains(['<', '&']) => {
+                self.emit_disclosure_text(raw, false);
+            }
+            HtmlBlockMode::Disclosure | HtmlBlockMode::HiddenUntil(_) => {
+                self.handle_disclosure_line(raw);
+            }
+            _ => {}
+        }
+    }
+
+    // Keep raw contents inert: don't recursively parse Markdown, create
+    // links from attributes or turn embedded markup into image requests.
+    // Emit each source line separately so long disclosures stay virtual.
+    fn handle_disclosure_line(&mut self, raw: &str) {
+        let mut line = raw;
+        let mut text = String::new();
+        let mut summary = false;
+        while !line.is_empty() {
+            if let HtmlBlockMode::HiddenUntil(end) = self.html_block {
+                let Some(i) = line
+                    .as_bytes()
+                    .windows(end.len())
+                    .position(|s| s.eq_ignore_ascii_case(end.as_bytes()))
+                else {
+                    break;
+                };
+                line = &line[i + end.len()..];
+                self.html_block = HtmlBlockMode::Disclosure;
+                continue;
+            }
+            let Some(i) = line.find(['<', '&']) else {
+                text.push_str(line);
+                break;
+            };
+            text.push_str(&line[..i]);
+            line = &line[i..];
+            if let Some(rest) = line.strip_prefix('&') {
+                // Decode common escapes once, as text, never as new markup.
+                let (escaped, ch) = [
+                    ("amp;", '&'),
+                    ("lt;", '<'),
+                    ("gt;", '>'),
+                    ("quot;", '"'),
+                    ("apos;", '\''),
+                    ("#39;", '\''),
+                ]
+                .into_iter()
+                .find(|(escaped, _)| rest.starts_with(escaped))
+                .unwrap_or(("", '&'));
+                text.push(ch);
+                line = &rest[escaped.len()..];
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix("<!--") {
+                self.html_block = HtmlBlockMode::HiddenUntil("-->");
+                line = rest;
+                continue;
+            }
+            let Some((name, rest)) = html_tag(line) else {
+                text.push('<');
+                line = &line[1..];
+                continue;
+            };
+            if disclosure_tag(name)
+                || ["p", "li", "div"]
+                    .iter()
+                    .any(|tag| name.trim_start_matches('/').eq_ignore_ascii_case(tag))
+            {
+                self.emit_disclosure_text(&text, summary && name.eq_ignore_ascii_case("/summary"));
+                text.clear();
+                summary = name.eq_ignore_ascii_case("summary");
+            } else if name.eq_ignore_ascii_case("script") {
+                self.html_block = HtmlBlockMode::HiddenUntil("</script>");
+            } else if name.eq_ignore_ascii_case("style") {
+                self.html_block = HtmlBlockMode::HiddenUntil("</style>");
+            } else if name.eq_ignore_ascii_case("br") {
+                text.push('\n');
+            } else if name.eq_ignore_ascii_case("img") || name.eq_ignore_ascii_case("hr") {
+                if rest.is_empty() && line.len() == raw.len() {
+                    // Preserve the existing standalone image/rule path.
+                    self.start_paragraph_line();
+                    self.handle_html(line);
+                    self.flush_paragraph_like();
+                } else if name.eq_ignore_ascii_case("img") {
+                    let tag = &line[..line.len() - rest.len()];
+                    if let Some(alt) = extract_html_attr(tag, &tag.to_ascii_lowercase(), "alt=") {
+                        text.push_str(&alt);
+                    }
+                }
+            }
+            line = rest;
+        }
+        self.emit_disclosure_text(&text, false);
+    }
+
+    fn emit_disclosure_text(&mut self, text: &str, summary: bool) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        self.start_paragraph_line();
+        let style = if summary {
+            InlineStyle::Strong
+        } else {
+            InlineStyle::Plain
+        };
+        self.push_inline_styled(text, style);
+        self.flush_paragraph_like();
+    }
+
     fn handle_html(&mut self, raw: &str) {
         let trimmed = raw.trim();
         if trimmed.eq_ignore_ascii_case("<br>")
             || trimmed.eq_ignore_ascii_case("<br/>")
             || trimmed.eq_ignore_ascii_case("<br />")
         {
-            self.push_inline_text("\n", false);
+            self.push_inline_text("\n");
         } else if trimmed.eq_ignore_ascii_case("<hr>")
             || trimmed.eq_ignore_ascii_case("<hr/>")
             || trimmed.eq_ignore_ascii_case("<hr />")
@@ -1404,22 +1626,24 @@ impl DocBuilder {
         self.push_span(span);
     }
 
-    fn push_inline_text(&mut self, text: &str, code: bool) {
-        self.push_inline_styled(text, code, false);
+    fn push_inline_text(&mut self, text: &str) {
+        self.push_inline_styled(text, InlineStyle::Plain);
     }
 
     fn push_inline_math(&mut self, text: &str) {
-        self.push_inline_styled(text, false, true);
+        self.push_inline_styled(text, InlineStyle::Math);
     }
 
-    fn push_inline_styled(&mut self, text: &str, code: bool, math: bool) {
+    fn push_inline_styled(&mut self, text: &str, style: InlineStyle) {
         if text.is_empty() {
             return;
         }
         if !self.pending_images.is_empty() && !text.trim().is_empty() {
             self.materialize_pending_images_inline();
         }
-        let bold = self.strong_depth > 0;
+        let bold = self.strong_depth > 0 || matches!(style, InlineStyle::Strong);
+        let code = matches!(style, InlineStyle::Code);
+        let math = matches!(style, InlineStyle::Math);
         let italic = self.emphasis_depth > 0;
         let strikethrough = self.strike_depth > 0;
         let link = self.link_stack.last();
@@ -1549,6 +1773,44 @@ fn slugify_heading(text: &str) -> String {
     } else {
         out
     }
+}
+
+fn disclosure_tag(name: &str) -> bool {
+    let name = name.trim_start_matches('/');
+    name.eq_ignore_ascii_case("details") || name.eq_ignore_ascii_case("summary")
+}
+
+/// Split one tag from the start of a raw disclosure line. Retain the slash
+/// on closing names. Cap lookahead on malformed attributes and respect quoted
+/// `>` so attribute values never become part of the displayed label.
+fn html_tag(line: &str) -> Option<(&str, &str)> {
+    let tag = line.strip_prefix('<')?;
+    let name = tag.strip_prefix('/').unwrap_or(tag);
+    if !name.as_bytes().first()?.is_ascii_alphabetic() {
+        return None;
+    }
+    let mut quote = None;
+    let mut name_end = None;
+    for (i, b) in tag.bytes().take(1024).enumerate() {
+        if let Some(q) = quote {
+            if b == q {
+                quote = None;
+            }
+        } else if b == b'>' {
+            return Some((&tag[..name_end.unwrap_or(i)], &tag[i + 1..]));
+        } else if name_end.is_none() {
+            if b.is_ascii_whitespace() || (b == b'/' && tag.as_bytes().get(i + 1) == Some(&b'>')) {
+                name_end = Some(i);
+            } else if !(b.is_ascii_alphanumeric() || b == b'-' || (i == 0 && b == b'/')) {
+                return None;
+            }
+        } else if b == b'<' {
+            return None;
+        } else if b == b'\'' || b == b'"' {
+            quote = Some(b);
+        }
+    }
+    None
 }
 
 fn parse_html_img_attrs(tag: &str) -> Option<(String, String, String)> {
@@ -2235,6 +2497,10 @@ fn char_display_width(ch: char) -> usize {
         1
     }
 }
+
+#[cfg(test)]
+#[path = "markdown/html_tests.rs"]
+mod html_tests;
 
 #[cfg(test)]
 mod tests {
