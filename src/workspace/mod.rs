@@ -4,6 +4,7 @@ mod actions;
 mod chrome;
 mod dialogs;
 mod drafts;
+mod reading;
 mod session;
 pub(crate) use session::Session;
 mod shelf;
@@ -197,6 +198,7 @@ pub(super) struct Workspace {
     recheck_task: Option<Task<()>>,
     dialog: Option<dialogs::Dialog>,
     preview_task: Option<Task<()>>,
+    pub(super) reading: reading::Reading,
 }
 
 /// The title bar can replace the document bar only if it would not hide a
@@ -736,12 +738,7 @@ impl MdViewApp {
     fn set_view(&mut self, mode: View, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_menus();
         let Some(tab) = self.tab() else { return };
-        if tab.mode == View::Source && mode != View::Source {
-            self.list_state.scroll_to(ListOffset {
-                item_ix: block_for_line(&self.workspace.lines, tab.line(cx)),
-                offset_in_item: px(0.),
-            });
-        }
+        let top = (tab.mode != mode).then(|| self.reading_top(cx));
         if mode != View::Preview && tab.retained_bytes() > MAX_EDITOR_BYTES {
             self.set_transient_notice("Large note · preview only", cx);
             return;
@@ -755,6 +752,14 @@ impl MdViewApp {
                 .unwrap_or(1);
             let text = tab.base().text.to_string();
             let input = cx.new(|cx| NoteInput::new(text, true, cx));
+            let scrolled = cx.subscribe(
+                &input,
+                |this, input, _: &crate::note_input::Scrolled, cx| {
+                    if this.tab().is_some_and(|t| t.input.as_ref() == Some(&input)) {
+                        this.pane_scrolled(true, cx);
+                    }
+                },
+            );
             let changed = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
                 if !this.tab().is_some_and(|t| t.input.as_ref() == Some(input)) {
                     return;
@@ -785,7 +790,7 @@ impl MdViewApp {
             });
             let blurred = cx.on_blur(&focus, window, |_, _, cx| cx.notify());
             let tab = self.tab_mut().unwrap();
-            tab.subscriptions = vec![changed, focused, blurred];
+            tab.subscriptions = vec![changed, focused, blurred, scrolled];
             tab.input = Some(input);
         }
         let tab = self.tab_mut().unwrap();
@@ -798,6 +803,9 @@ impl MdViewApp {
             if mode == View::Source {
                 self.search = search::SearchState::default();
             }
+        }
+        if let Some(top) = top {
+            self.restore_reading(top, cx);
         }
         cx.notify();
     }

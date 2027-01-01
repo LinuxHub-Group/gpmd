@@ -236,7 +236,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 
 ## Working with notes
 
-- **Read · Split · Source**: a single standalone note opens without a tab bar. The top line marks the current tab. Use the switch on the right to change views; in very narrow panes, click the single view icon to cycle. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Unsaved notes show **M** in the sidebar and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note.
+- **Read · Split · Source**: a single standalone note opens without a tab bar. The top line marks the current tab. Use the switch on the right to change views; in very narrow panes, click the single view icon to cycle. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Scroll either pane to guide the other. Switching views keeps your reading position without moving an existing selection. Unsaved notes show **M** in the sidebar and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note.
 - **Find connections**: click the magnifier beside **+** on the root folder to search file names and paths. Choose **View → Find in Files** to search the saved text of Markdown notes across the folder. The inline menu also offers Tags and Backlinks. An empty Name or Text field keeps the folder tree visible. In **Text**, turn off **Aa** to ignore case. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with **View → Back / Forward** or `Alt+Left` and `Alt+Right`.
 - **Collect material**: paste text into a writable `.md` note. Open its folder as a library to paste screenshots or drop local images. Only referenced images go into `assets/` on save. Use the bottom-left table button in Split or Source for copied TSV cells.
 - **Recovery**: **File → Recovery** opens local drafts, revisions and Trash. **Dismiss** hides the earlier-draft reminder for this tab without deleting anything. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
@@ -864,6 +864,7 @@ impl MdViewApp {
         let (outline, heading_anchors) = build_outline(&initial_doc);
         let list_state = ListState::new(initial_doc.blocks.len(), ListAlignment::Top, px(480.))
             .with_uniform_item_height(px(estimated_item_height));
+        list_state.set_scroll_handler(cx.listener(|this, _, _, cx| this.preview_scrolled(cx)));
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -1168,6 +1169,7 @@ impl MdViewApp {
         self.error_banner = None;
         self.preview = None;
         self.current_path = path;
+        self.workspace.reading = Default::default();
         self.workspace.lines = loaded.lines;
         self.estimated_item_height = estimated_h;
 
@@ -1311,6 +1313,7 @@ impl MdViewApp {
             LinkTarget::Anchor(anchor) => {
                 self.remember_jump(cx);
                 if self.scroll_to_anchor(&anchor) {
+                    self.preview_scrolled(cx);
                     self.set_transient_notice(format!("Jumped to #{anchor}"), cx);
                 } else {
                     self.set_transient_notice(format!("Heading #{anchor} not found"), cx);
@@ -1338,6 +1341,7 @@ impl MdViewApp {
             item_ix: block_ix.min(self.document.blocks.len()),
             offset_in_item: px(0.),
         });
+        self.preview_scrolled(cx);
         cx.notify();
     }
 
@@ -2017,18 +2021,21 @@ impl MdViewApp {
             item_ix: 0,
             offset_in_item: px(0.),
         });
+        self.preview_scrolled(cx);
         cx.notify();
     }
 
     pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
         self.dismiss_menus();
         self.list_state.scroll_to_end();
+        self.preview_scrolled(cx);
         cx.notify();
     }
 
     fn scroll_by_px(&mut self, delta_px: f32, cx: &mut Context<Self>) {
         self.dismiss_menus();
         self.list_state.scroll_by(px(delta_px));
+        self.preview_scrolled(cx);
         cx.notify();
     }
 
@@ -3868,6 +3875,12 @@ impl MdViewApp {
                             "doc-vertical-scrollbar",
                             self.list_state.clone(),
                             ScrollbarPalette::from_chrome(&chrome),
+                            {
+                                let view = cx.weak_entity();
+                                move |cx| {
+                                    let _ = view.update(cx, |view, cx| view.preview_scrolled(cx));
+                                }
+                            },
                         )),
                 )
                 .into_any_element()

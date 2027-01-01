@@ -23,6 +23,17 @@ pub enum InputEvent {
     Rejected(&'static str),
 }
 
+/// Source coordinate shared with the preview. The fraction is progress through
+/// a single (possibly soft-wrapped) one-based line, not a document percentage.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ReadingTop {
+    Line(usize, f32),
+    End,
+}
+
+pub(crate) struct Scrolled;
+impl EventEmitter<Scrolled> for NoteInput {}
+
 struct Style {
     theme: Theme,
     font: SharedString,
@@ -148,6 +159,13 @@ impl NoteInput {
     pub fn line(&self) -> usize {
         1 + self.doc.line(self.doc.part(self.doc.sel.head))
     }
+    pub fn reading_top(&self) -> ReadingTop {
+        self.view.reading_top(&self.doc)
+    }
+    pub fn scroll_to_top(&mut self, top: ReadingTop, cx: &mut Context<Self>) {
+        self.view.follow(&self.doc, top);
+        cx.notify();
+    }
 
     fn edited(&mut self, changed: bool, cx: &mut Context<Self>) {
         if let Some(reason) = self.doc.rejected.take() {
@@ -162,7 +180,7 @@ impl NoteInput {
     }
     fn selection_changed(&mut self, caret: Caret, cx: &mut Context<Self>) {
         self.view.upstream = caret.upstream;
-        self.view.reveal = true;
+        self.view.request_reveal();
         self.view.goal = None;
         self.native_change.get_or_insert(NativeChange::Selection);
         cx.notify();
@@ -594,6 +612,9 @@ impl Render for NoteInput {
                     input
                         .view
                         .layout(bounds, &input.doc, &input.style, window.text_system());
+                    if input.style.multiline && input.view.take_scroll() {
+                        cx.emit(Scrolled);
+                    }
                     input.view.paint(
                         &input.doc,
                         &input.style,

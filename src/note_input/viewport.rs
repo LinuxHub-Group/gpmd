@@ -1,6 +1,6 @@
 //! Byte-anchored viewport. Only shape visible parts and the destinations of
 //! navigation commands. A wrap, resize or font change never reflows the file.
-use super::{buffer::Buffer, Style};
+use super::{buffer::Buffer, ReadingTop, Style};
 use gpui::{
     fill, font, point, px, rgb, size, App, Bounds, ContentMask, Pixels, Point, TextAlign, TextRun,
     Window, WindowTextSystem, WrappedLine,
@@ -324,6 +324,8 @@ impl Bar {
 #[derive(Default)]
 pub(super) struct Viewport {
     top: usize,
+    following: Option<ReadingTop>,
+    scrolled: bool,
     x: Pixels,
     width: Pixels,
     remainder: Pixels,
@@ -339,12 +341,64 @@ pub(super) struct Viewport {
 }
 
 impl Viewport {
+    pub fn reading_top(&self, doc: &Buffer) -> ReadingTop {
+        if let Some(top) = self.following {
+            return top;
+        }
+        let byte = self.top.min(doc.text.len());
+        if byte > 0
+            && self
+                .rows
+                .last()
+                .is_some_and(|row| row.end() == doc.text.len())
+        {
+            return ReadingTop::End;
+        }
+        let line = doc.line(doc.part(byte));
+        let range = doc.line_range(byte);
+        ReadingTop::Line(
+            line + 1,
+            (byte - range.start) as f32 / range.len().max(1) as f32,
+        )
+    }
+
+    /// Leave text, selection, horizontal position and IME state alone. Defer
+    /// resolving the byte until layout knows the new pane width and wrap mode.
+    pub fn follow(&mut self, doc: &Buffer, top: ReadingTop) {
+        self.top = match top {
+            ReadingTop::End => doc.text.len(),
+            ReadingTop::Line(line, fraction) => {
+                let line = line.saturating_sub(1).min(doc.line(doc.count() - 1));
+                let start = doc.start(doc.first(line));
+                let len = doc.start(doc.first(line + 1)) - start;
+                let offset = ((fraction * len as f32).round() as usize).min(len.saturating_sub(1));
+                doc.text.floor_char_boundary(start + offset)
+            }
+        };
+        self.following = Some(top);
+        self.scrolled = false;
+        self.pending = 0;
+        self.remainder = px(0.);
+        self.reveal = false;
+    }
+
+    pub fn take_scroll(&mut self) -> bool {
+        std::mem::take(&mut self.scrolled)
+    }
+
+    pub fn request_reveal(&mut self) {
+        self.following = None;
+        self.reveal = true;
+    }
+
     pub fn restyle(&mut self, doc: &Buffer) {
         // Changing the wrap setting while reading far from the caret must not
         // jump back to the insertion point. Keep the top source byte anchored.
         let reveal = self.reveal || self.rows.iter().any(|r| r.contains(self.caret(doc)));
+        let following = self.following;
         self.invalidate();
-        self.reveal = reveal;
+        self.following = following;
+        self.reveal = reveal && following.is_none();
     }
     pub fn invalidate(&mut self) {
         self.rows.clear();
@@ -352,7 +406,7 @@ impl Viewport {
         self.width = px(0.);
         self.upstream = false;
         self.goal = None;
-        self.reveal = true;
+        self.request_reveal();
     }
     pub fn caret(&self, doc: &Buffer) -> Caret {
         Caret {
@@ -399,6 +453,9 @@ impl Viewport {
         self.reveal = false;
         self.x = (self.x - delta.x).max(px(0.));
         self.remainder -= delta.y;
+        if delta.y != px(0.) {
+            self.following = None;
+        }
         let rows = (self.remainder / self.height.max(px(1.))).trunc() as isize;
         self.pending = self
             .pending
@@ -425,6 +482,8 @@ impl Viewport {
         self.reveal = false;
         let fraction = bar.fraction(pt, grab);
         if bar.vertical {
+            self.following = None;
+            self.scrolled = true;
             let layout = Layout {
                 doc,
                 style,
@@ -528,7 +587,11 @@ impl Viewport {
     ) {
         let bounds = bounds.unwrap_or(self.bounds);
         if !bounds.is_empty()
-            && (self.reveal || self.rows.is_empty() || self.pending != 0 || self.bounds != bounds)
+            && (self.reveal
+                || self.following.is_some()
+                || self.rows.is_empty()
+                || self.pending != 0
+                || self.bounds != bounds)
         {
             self.layout(bounds, doc, style, system);
         }
@@ -609,7 +672,9 @@ impl Viewport {
             bounds.origin + point(gutter, y),
             size(width, self.height * count),
         );
-        if self.bounds != bounds {
+        let following = self.following.take().is_some();
+        let report_scroll = !following && (self.pending != 0 || self.reveal);
+        if self.bounds != bounds && !following {
             self.reveal |=
                 self.rows.is_empty() || self.rows.iter().any(|row| row.contains(self.caret(doc)));
         }
@@ -633,6 +698,7 @@ impl Viewport {
             };
             self.rows = layout.visible(top, count);
         }
+        self.scrolled |= report_scroll && self.top != self.rows[0].start();
         self.top = self.rows[0].start();
         if style.wrap {
             self.width = width;
@@ -957,6 +1023,8 @@ mod tests {
         assert_eq!(view.rows.last().unwrap().start(), doc.text.len());
         assert_eq!(view.x, px(0.));
         assert_eq!(view.rectangles(doc.sel.range()).len(), 1);
+        assert_eq!(view.reading_top(&doc), ReadingTop::End);
+        assert!(view.take_scroll());
         let top = view.top;
         view.scroll(point(px(0.), view.height));
         view.layout(bounds, &doc, &style, &system);
@@ -966,6 +1034,20 @@ mod tests {
         style.wrap = true;
         view.layout(bounds, &doc, &style, &system);
         assert_eq!(view.top, top);
+        let selection = doc.sel.range();
+        view.follow(&doc, ReadingTop::Line(12_345, 0.));
+        let mut resized = bounds;
+        resized.size.width = px(310.);
+        view.layout(resized, &doc, &style, &system);
+        assert_eq!(view.reading_top(&doc), ReadingTop::Line(12_345, 0.));
+        assert!(!view.take_scroll());
+        assert_eq!(doc.sel.range(), selection);
+        view.follow(&doc, ReadingTop::Line(1, 0.5));
+        view.layout(bounds, &doc, &style, &system);
+        assert!(matches!(view.reading_top(&doc), ReadingTop::Line(1, f) if f > 0.35 && f <= 0.51));
+        view.follow(&doc, ReadingTop::End);
+        view.layout(bounds, &doc, &style, &system);
+        assert_eq!(view.reading_top(&doc), ReadingTop::End);
         assert_eq!(
             view.native_hit(bounds.origin - point(px(5.), px(0.)), &doc),
             None

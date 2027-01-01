@@ -688,7 +688,7 @@ impl MdViewApp {
                     .active
                     .min(view.search.count().saturating_sub(1));
                 if reveal {
-                    view.reveal_search_hit();
+                    view.reveal_search_hit(cx);
                 }
                 cx.notify();
             });
@@ -700,10 +700,11 @@ impl MdViewApp {
     }
     fn navigate_search(&mut self, backwards: bool, cx: &mut Context<Self>) {
         self.search.step(backwards);
-        self.reveal_search_hit();
+        self.reveal_search_hit(cx);
         cx.notify();
     }
-    fn reveal_search_hit(&mut self) {
+    fn reveal_search_hit(&mut self, cx: &mut Context<Self>) {
+        self.preview_scrolled(cx);
         if let Some(hit) = self.search.hits.get(self.search.active) {
             self.search.reveal = Rc::new(Cell::new(true));
             let ix = hit.block();
@@ -720,11 +721,12 @@ impl MdViewApp {
             }
         }
     }
-    fn reveal_search_rect(&self, rect: Bounds<Pixels>, cx: &mut Context<Self>) {
+    fn reveal_search_rect(&mut self, rect: Bounds<Pixels>, cx: &mut Context<Self>) {
         let vp = self.list_state.viewport_bounds();
         if rect.top() < vp.top() || rect.bottom() > vp.bottom() {
             self.list_state
                 .scroll_by(rect.top() - vp.top() - vp.size.height * 0.35);
+            self.preview_scrolled(cx);
             cx.notify();
         }
         let Some(hit) = self.search.hits.get(self.search.active) else {
