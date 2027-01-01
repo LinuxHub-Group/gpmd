@@ -76,7 +76,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::NewFolder),
                 action(KeyAction::OpenFile),
                 ShortcutRow {
-                    label: "Launching with a path opens it instead of restoring the last window.",
+                    label: "A launch path takes priority. If it fails, close Home to keep the last session.",
                     keys: Vec::new(),
                 },
                 action(KeyAction::SaveNote),

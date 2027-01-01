@@ -189,6 +189,9 @@ impl Tab {
 pub(super) struct Workspace {
     tabs: Vec<Tab>,
     session: session::State,
+    // Opening a missing command-line path should not replace the last
+    // usable session with Home. Clear on accepting a tab or folder.
+    pub(super) unfulfilled_launch: bool,
     shelf: Shelf,
     pub(super) hit_line: Option<usize>,
     tab_scroll: ScrollHandle,
@@ -600,6 +603,7 @@ impl MdViewApp {
         self.workspace.preview_task = None;
         self.workspace.recheck_task = None;
         self.workspace.pending_recheck = None;
+        self.workspace.unfulfilled_launch = false;
         self.workspace.history.record(previous, path, navigation);
         let tabs = &mut self.workspace.tabs;
         Some(tabs.iter().position(|t| t.path == path).unwrap_or_else(|| {

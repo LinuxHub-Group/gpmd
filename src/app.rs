@@ -232,7 +232,7 @@ pub const WELCOME_MARKDOWN: &str = r#"# mdview
 
 Your Markdown folder is your **personal knowledge base**. No import, server or proprietary notebook format.
 
-Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or press `Ctrl+N` / `Cmd+N` to start writing. **Shelf** lists pinned and recent paths on this device. Launch without a path to reopen the last window. An explicit file takes priority and starts loading while the window opens. Only the selected file loads immediately. Turn this off under **Settings → General → Restore Session**.
+Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or press `Ctrl+N` / `Cmd+N` to start writing. **Shelf** lists pinned and recent paths on this device. Launch without a path to reopen the last window. An explicit file takes priority and starts loading while the window opens. If opening fails, close that empty window to keep your previous session. Only the selected file loads immediately. Turn this off under **Settings → General → Restore Session**.
 
 ## Working with notes
 
@@ -924,6 +924,7 @@ impl MdViewApp {
         app.update_window_title(window);
 
         if let Some(pending) = initial {
+            app.workspace.unfulfilled_launch = true;
             app.await_open(pending, Navigation::Open(None), window, cx);
         } else if let Some(session) = session {
             app.resume_session(session, window, cx);

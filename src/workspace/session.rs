@@ -264,8 +264,17 @@ impl Session {
     }
 }
 
+impl Workspace {
+    fn preserve_previous_session(&self, loading: bool, has_folder: bool) -> bool {
+        (self.unfulfilled_launch || self.session.restoring || loading)
+            && self.tabs.is_empty()
+            && !has_folder
+    }
+}
+
 impl MdViewApp {
     pub(in crate::app) fn replace_session_root(&mut self) {
+        self.workspace.unfulfilled_launch = false;
         // Explicitly choosing a root supersedes an offline library, even when
         // the replacement is subsequently closed before quitting.
         let pending = &mut self.workspace.session.unavailable;
@@ -299,9 +308,9 @@ impl MdViewApp {
         if !self.config.restore_session {
             return state.forget.then(Session::default);
         }
-        if (state.restoring || self.loading)
-            && self.workspace.tabs.is_empty()
-            && self.folder.is_none()
+        if self
+            .workspace
+            .preserve_previous_session(self.loading, self.folder.is_some())
         {
             return None;
         }
@@ -468,6 +477,22 @@ mod tests {
             offset: 19.,
             line: Some(12),
         }
+    }
+
+    #[test]
+    fn failed_explicit_open_is_not_a_request_to_replace_the_last_window_with_home() {
+        let mut workspace = Workspace {
+            unfulfilled_launch: true,
+            ..Workspace::default()
+        };
+        assert!(workspace.preserve_previous_session(true, false));
+        assert!(workspace.preserve_previous_session(false, false));
+        assert!(!workspace.preserve_previous_session(false, true));
+        workspace.unfulfilled_launch = false;
+        assert!(!workspace.preserve_previous_session(false, false));
+        assert!(workspace.preserve_previous_session(true, false));
+        workspace.tabs.push(Tab::deferred("loaded.md".into()));
+        assert!(!workspace.preserve_previous_session(true, false));
     }
 
     #[test]
