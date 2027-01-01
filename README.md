@@ -85,6 +85,8 @@ mdview --version
 
 ### Data and safety
 
+**File → Recovery** separates Drafts, History and Trash for the current folder. Expand a path to compare older entries. History lists the disk version *before* each save, not the current file. Version numbers are relative to retained copies; timestamps use UTC. Sizes are note bytes excluding recovery metadata and staged images. Restore creates a new file. Confirm the path and version before discarding a draft.
+
 **Upgrading from an early workspace build?** This branch uses `mdview-workspace` by default, separate from the reader's `mdview` folder. Nothing is automatically copied, moved or deleted. To find earlier drafts, run `mdview --legacy-profile [FOLDER]` and open **File → Recovery**. This opts into **reading and writing** the old settings, shelf and recovery store for the entire process. Close the reader first to avoid competing settings writes. See **Help → About** for the active profile. The notes themselves stay in place. An absolute `XDG_CONFIG_HOME` overrides the platform config root.
 
 - Only writable, regular `.md` notes (case insensitive) with valid UTF-8 and consistent line endings are editable. UTF-8 BOM and LF / CRLF are preserved on save. The editor opens notes up to 4 MiB; the reader rejects files larger than 32 MiB. Use an external editor for larger changes. Nonstandard files, links or unsuitable filesystem permissions can disable editing or prevent opening.

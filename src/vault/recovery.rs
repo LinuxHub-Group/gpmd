@@ -54,9 +54,17 @@ pub struct Record {
     pub path: PathBuf,
     pub kind: Kind,
     pub modified: SystemTime,
+    note_bytes: usize,
     name: String,
     digest: String,
     size: u64,
+}
+
+impl Record {
+    /// Original note payload, excluding the recovery envelope and staged assets.
+    pub fn note_bytes(&self) -> usize {
+        self.note_bytes
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -283,6 +291,7 @@ impl Store {
             path: header.path.clone(),
             kind: header.kind,
             modified: meta.modified()?,
+            note_bytes: header.len,
             name: name.to_owned(),
             digest: digest.to_owned(),
             size: meta.len(),
@@ -457,11 +466,14 @@ fn damaged_header_does_not_hide_recovery_or_block_another_library_save() {
     let damaged = format!("{}\n{{invalid json\n", "0".repeat(64));
     backup_draft(&note, &base, "draft", &[]).unwrap();
     fs::write(&bad, &damaged).unwrap();
-    assert_eq!(recovery(&library).unwrap().len(), 1);
+    let drafts = recovery(&library).unwrap();
+    assert_eq!(drafts.len(), 1);
+    assert_eq!(drafts[0].note_bytes(), b"draft".len());
     super::save(&note, &base, "new").unwrap();
     let records = recovery(&library).unwrap();
     assert_eq!(records.len(), 2);
     let history = records.iter().find(|r| r.kind == Kind::History).unwrap();
+    assert_eq!(history.note_bytes(), b"old".len());
     assert_eq!(
         fs::read(restore(&library, history).unwrap()).unwrap(),
         b"old"

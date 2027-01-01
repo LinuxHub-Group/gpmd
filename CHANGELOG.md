@@ -8,6 +8,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Browse Drafts, History and Trash separately in Recovery. Expand older versions by path, compare note sizes and confirm the exact version before restoring or discarding a draft.
 - Developer tooling: generate four offline reading fixtures and measure the Markdown parser, heading index, height estimate and editor buffer independently of GPUI.
 - Keep your reading position when switching Read / Split / Source. Scrolling either Split pane now guides the other using source lines and measured block heights, without selecting text or moving the caret.
 - Open TXT, source files, logs and other plain text in read-only tabs with literal rendering, syntax highlighting for known languages, selection, copy, wrapping and Find. UTF-8 and BOM-marked UTF-16 are supported.
