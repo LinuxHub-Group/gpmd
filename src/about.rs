@@ -149,6 +149,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 },
                 action(KeyAction::ToggleTheme),
                 action(KeyAction::ToggleCodeWrap),
+                ShortcutRow {
+                    label: "Preview refreshes reuse highlighting for unchanged code blocks.",
+                    keys: Vec::new(),
+                },
                 with_alias(KeyAction::ZoomIn, zoom_plus, &format!("{mod_key}++")),
                 action(KeyAction::ZoomOut),
                 action(KeyAction::ResetZoom),

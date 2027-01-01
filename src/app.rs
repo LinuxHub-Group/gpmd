@@ -257,7 +257,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 - **External editor handoff**: open the active file in your preferred editor via **File → Edit in External Editor** or `Ctrl+E` / `Cmd+E`.
 - **Real text selection & copy**: drag across paragraphs, code and table cells, or Shift-click to extend. Hold near the top or bottom to scroll. Double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
 - **Source line numbers**: show or hide them in Settings → General → Rendering for both Split and Source.
-- **On-demand syntax highlighting** with horizontal scrolling and per-block or global soft-wrap (`Alt+Z`).
+- **On-demand syntax highlighting** reuses unchanged code when a note refreshes. Use horizontal scrolling and per-block or global soft-wrap (`Alt+Z`).
 - **Custom typography, reading width & shortcuts**: configure fonts, theme, external editor, and custom keybindings in **Options → Settings** (`Ctrl+,` / `Cmd+,`).
 - **0% idle CPU/GPU**: strictly event-driven rendering with background async file loading.
 
@@ -1154,7 +1154,13 @@ impl MdViewApp {
         let same_doc = path.is_some() && path == self.current_path && self.has_text_canvas();
         let previous_scroll = same_doc.then(|| self.list_state.logical_scroll_top());
 
-        self.highlight_cache.borrow_mut().clear();
+        if same_doc {
+            self.highlight_cache
+                .borrow_mut()
+                .retain_unchanged(&self.document.blocks, &loaded.doc.blocks);
+        } else {
+            self.highlight_cache.borrow_mut().clear();
+        }
         self.inline_cache.borrow_mut().clear();
         self.text_selection.clear();
         self.code_scroll_handles.borrow_mut().clear();

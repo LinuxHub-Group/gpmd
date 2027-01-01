@@ -116,6 +116,19 @@ impl HighlightCache {
         self.total_bytes = 0;
     }
 
+    /// A preview reparse can insert, remove or replace blocks. Check only the
+    /// cached indices, never walk the entire document on the UI thread. The
+    /// tokenizer depends on the code chunk and its language, not its neighbors.
+    pub fn retain_unchanged(&mut self, previous: &[Block], next: &[Block]) {
+        self.entries.retain(|&ix, _| {
+            matches!((previous.get(ix), next.get(ix)),
+                (Some(Block::CodeBlock(a)), Some(Block::CodeBlock(b)))
+                if a.language == b.language && a.code == b.code)
+        });
+        self.lru.retain(|ix| self.entries.contains_key(ix));
+        self.total_bytes = self.entries.values().map(|entry| entry.approx_bytes).sum();
+    }
+
     fn touch_lru(&mut self, block_ix: usize) {
         if self.lru.back() == Some(&block_ix) {
             return;
@@ -183,6 +196,11 @@ impl HighlightCache {
             .max(64);
         let highlights: Arc<[(Range<usize>, HighlightStyle)]> = runs.into();
 
+        // One dense code chunk can exceed the budget by itself. Return its
+        // runs to this frame without flushing or overfilling the cache.
+        if approx_bytes > HIGHLIGHT_CACHE_MAX_BYTES {
+            return highlights;
+        }
         self.evict_if_needed(approx_bytes);
         self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
         self.entries.insert(
@@ -1810,6 +1828,48 @@ mod tests {
         cache.clear();
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn only_identical_code_and_language_survive_a_reparse() {
+        let mut cache = HighlightCache::new();
+        let theme = Theme::dark();
+        let parse = |lang: &str, x: usize| {
+            mdview::markdown::parse(&format!(
+                "```rust\nlet x = {x};\n```\n\n```{lang}\nlet y = 2;\n```\n\n```rust\nlet z = 3;\n```"
+            ))
+        };
+        let old = parse("rust", 1);
+        let new = parse("text", 9);
+        let mut runs = Vec::new();
+        for (ix, block) in old.blocks.iter().enumerate() {
+            let Block::CodeBlock(data) = block else { panic!() };
+            runs.push(cache.get_or_highlight(ix, &data.code, data.language.as_deref(), theme));
+        }
+        assert_eq!(cache.len(), 3);
+        cache.retain_unchanged(&old.blocks, &new.blocks);
+        assert_eq!(cache.len(), 1);
+        assert!(Arc::ptr_eq(&runs[2], &cache.entries[&2].highlights));
+        assert_eq!(cache.total_bytes(), cache.entries[&2].approx_bytes);
+        assert_eq!(cache.lru, [2]);
+        cache.retain_unchanged(&new.blocks, &[]);
+        assert_eq!(cache.total_bytes(), 0);
+        assert!(cache.lru.is_empty());
+    }
+
+    #[test]
+    fn oversized_runs_bypass_the_cache_without_evicting_other_blocks() {
+        let mut cache = HighlightCache::new();
+        let theme = Theme::light();
+        cache.get_or_highlight(0, "let x = 1;", Some("rust"), theme);
+        let bytes = cache.total_bytes();
+        // Stay below the tokenizer's 256 KiB / minified-line guards.
+        let code = format!("{}\n", "1;".repeat(500)).repeat(110);
+        let runs = cache.get_or_highlight(1, &code, Some("rust"), theme);
+        assert!(std::mem::size_of_val(&*runs) > HIGHLIGHT_CACHE_MAX_BYTES);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), bytes);
+        assert_eq!(cache.lru, [0]);
     }
 
     #[test]
