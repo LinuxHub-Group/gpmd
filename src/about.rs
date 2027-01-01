@@ -212,7 +212,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 },
                 action(KeyAction::ToggleSettings),
                 ShortcutRow {
-                    label: "Settings → General → Rendering: show or hide source line numbers.",
+                    label: "Settings → General → Rendering: toggle line numbers. Source editing supports notes up to 4 MiB.",
                     keys: vec![],
                 },
                 ShortcutRow {

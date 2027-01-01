@@ -257,7 +257,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 - **External editor handoff**: open the active file in your preferred editor via **File → Edit in External Editor** or `Ctrl+E` / `Cmd+E`.
 - **Common HTML labels**: <kbd>Ctrl</kbd> + <kbd>S</kbd>, <mark>important</mark>, V<sub>1</sub> and t<sup>2</sup>. Details and summaries stay expanded so their text is searchable.
 - **Real text selection & copy**: drag across paragraphs, inline formulas, code and table cells, or Shift-click to extend. Double-click an inline equation to copy its Markdown math source. Hold near the top or bottom to scroll. Double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
-- **Source line numbers**: show or hide them in Settings → General → Rendering for both Split and Source.
+- **Source line numbers**: show or hide them in Settings → General → Rendering for both Split and Source. Both use a compact line index for notes up to 4 MiB.
 - **On-demand syntax highlighting** reuses unchanged code when a note refreshes. Use horizontal scrolling and per-block or global soft-wrap (`Alt+Z`).
 - **Custom typography, reading width & shortcuts**: configure fonts, theme, external editor, and custom keybindings in **Options → Settings** (`Ctrl+,` / `Cmd+,`).
 - **0% idle CPU/GPU**: strictly event-driven rendering with background async file loading.

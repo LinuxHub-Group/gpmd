@@ -34,9 +34,25 @@ impl Selection {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Start {
-    byte: usize,
-    utf16: usize,
-    line: usize,
+    // The editor is bounded at 4 MiB (disk comparison views at 32 MiB).
+    // Both UTF-16 units and line numbers are bounded by the UTF-8 byte count.
+    // Keep each part at 12 bytes even on 64-bit hosts; do all external range
+    // and slice operations in usize, including arbitrarily large IME requests.
+    byte: u32,
+    utf16: u32,
+    line: u32,
+}
+
+const _: () = assert!(MAX_EDITOR_BYTES < u32::MAX as usize);
+
+// Long ASCII stretches (data URIs and logs) need no scalar-by-scalar
+// conversion. Keep the exact UTF-16 count on mixed and non-BMP text.
+fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() {
+        text.len()
+    } else {
+        text.encode_utf16().count()
+    }
 }
 
 // The first part of each logical line and any safety continuations. Include a
@@ -62,13 +78,13 @@ fn index(text: &str, mut start: Start, parts: &mut Vec<Start>) {
                 break;
             }
             parts.push(start);
-            start.byte += n;
-            start.utf16 += rest[..n].encode_utf16().count();
+            start.byte += n as u32;
+            start.utf16 += utf16_len(&rest[..n]) as u32;
             rest = &rest[n..];
         }
         parts.push(start);
-        start.byte += rest.len();
-        start.utf16 += rest.encode_utf16().count();
+        start.byte += rest.len() as u32;
+        start.utf16 += utf16_len(rest) as u32;
         start.line += 1;
     }
     if text.is_empty() || text.ends_with('\n') {
@@ -165,6 +181,7 @@ pub(super) struct Buffer {
 
 impl Buffer {
     pub fn new(text: String) -> Self {
+        assert!(text.len() < u32::MAX as usize, "input exceeds index range");
         let mut parts = Vec::new();
         index(&text, Start::default(), &mut parts);
         Self {
@@ -181,16 +198,18 @@ impl Buffer {
         self.parts.len()
     }
     pub fn part(&self, at: usize) -> usize {
-        self.parts.partition_point(|p| p.byte <= at) - 1
+        self.parts.partition_point(|p| p.byte as usize <= at) - 1
     }
     pub fn line(&self, part: usize) -> usize {
-        self.parts[part].line
+        self.parts[part].line as usize
     }
     pub fn start(&self, part: usize) -> usize {
-        self.parts.get(part).map_or(self.text.len(), |p| p.byte)
+        self.parts
+            .get(part)
+            .map_or(self.text.len(), |p| p.byte as usize)
     }
     pub fn first(&self, line: usize) -> usize {
-        self.parts.partition_point(|p| p.line < line)
+        self.parts.partition_point(|p| (p.line as usize) < line)
     }
     pub fn line_range(&self, at: usize) -> Range<usize> {
         let line = self.line(self.part(at));
@@ -204,15 +223,20 @@ impl Buffer {
     }
     pub fn utf16(&self, byte: usize) -> usize {
         let p = self.parts[self.part(byte)];
-        p.utf16 + self.text[p.byte..byte].encode_utf16().count()
+        p.utf16 as usize + utf16_len(&self.text[p.byte as usize..byte])
     }
     pub fn units(&self, range: Range<usize>) -> Range<usize> {
         self.utf16(range.start)..self.utf16(range.end)
     }
     fn byte(&self, utf16: usize) -> usize {
-        let i = self.parts.partition_point(|p| p.utf16 <= utf16) - 1;
+        let i = self.parts.partition_point(|p| p.utf16 as usize <= utf16) - 1;
         let p = self.parts[i];
-        p.byte + byte_at(&self.text[p.byte..self.start(i + 1)], utf16 - p.utf16)
+        let start = p.byte as usize;
+        start
+            + byte_at(
+                &self.text[start..self.start(i + 1)],
+                utf16 - p.utf16 as usize,
+            )
     }
     pub fn bytes(&self, range: Range<usize>) -> Range<usize> {
         self.byte(range.start)..self.byte(range.end.max(range.start))
@@ -282,7 +306,7 @@ impl Buffer {
         let end = self.start(next) - range.len() + replacement.len();
         self.text.replace_range(range, replacement);
         let mut updated = Vec::new();
-        index(&self.text[origin.byte..end], origin, &mut updated);
+        index(&self.text[origin.byte as usize..end], origin, &mut updated);
         if next < self.count() {
             let old = self.parts[next];
             let new = updated.pop().unwrap(); // first start of the unchanged suffix
@@ -295,6 +319,11 @@ impl Buffer {
             }
         }
         self.parts.splice(first..next, updated);
+        // Undoing a line-heavy paste should not pin tens of MiB until the
+        // tab closes. Leave room for new lines and avoid shrinking on normal edits.
+        if self.parts.capacity() > 256 * 1024 && self.parts.capacity() / 4 > self.parts.len() {
+            self.parts.shrink_to(self.parts.len() + 1024);
+        }
     }
 
     pub fn unmark(&mut self) {
@@ -523,6 +552,76 @@ impl Buffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "manual edit latency probe; see docs/reading-bench.md"]
+    fn benchmark_index_pressure() {
+        use std::hint::black_box;
+        const N: usize = 3 * 1024 * 1024;
+        let dir = std::path::PathBuf::from(std::env::var_os("GPMD_READING_FIXTURES").unwrap());
+        let mixed = std::fs::read_to_string(dir.join("03-mixed.md")).unwrap();
+        assert_eq!(mixed.len(), N);
+        for (name, body) in [
+            ("mixed", mixed),
+            ("one_line", "x".repeat(N)),
+            ("short_lines", "1\n".repeat(N / 2)),
+            ("blank_lines", "\n".repeat(N)),
+        ] {
+            for middle in [false, true] {
+                let mut doc = Buffer::new(body.clone());
+                let mut plain = body.clone();
+                let pos = if middle {
+                    body.floor_char_boundary(N / 2)
+                } else {
+                    0
+                };
+                doc.select(Selection::caret(pos));
+                let mut edits = Vec::with_capacity(100);
+                let mut moves = Vec::with_capacity(100);
+                for i in 0..105 {
+                    let at = doc.sel.head;
+                    let start = Instant::now();
+                    plain.insert(at, '中');
+                    black_box(&plain);
+                    let moved = start.elapsed();
+                    let start = Instant::now();
+                    assert!(doc.insert(at..at, "中", true));
+                    black_box(&doc);
+                    let elapsed = start.elapsed();
+                    if i >= 5 {
+                        edits.push(elapsed);
+                        moves.push(moved);
+                    }
+                }
+                assert_eq!(plain, doc.text);
+                assert_eq!(doc.utf16(doc.text.len()), plain.encode_utf16().count());
+                edits.sort_unstable();
+                moves.sort_unstable();
+                eprintln!("{name} middle={middle} parts={} index_bytes={} edit_p50={:?} p95={:?} max={:?} plain_p50={:?}",
+                    doc.count(), doc.parts.capacity() * std::mem::size_of::<Start>(),
+                    edits[49], edits[94], edits[99], moves[49]);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_coordinates_survive_bulk_paste_undo_and_large_ime_offsets() {
+        assert_eq!(std::mem::size_of::<Start>(), 12);
+        let mut doc = Buffer::new("A🙂中".into());
+        let paste = "\n".repeat(300_000);
+        assert!(doc.insert(1..1, &paste, false));
+        assert_eq!(doc.count(), 300_001);
+        assert_eq!(doc.units(300_001..300_005), 300_001..300_003);
+        assert_eq!(doc.bytes(300_003..usize::MAX), 300_005..300_008);
+        assert_eq!(doc.part(usize::MAX), 300_000);
+        assert_eq!(doc.first(usize::MAX), doc.count());
+        assert!(doc.undo(false));
+        assert_eq!(doc.text, "A🙂中");
+        assert!(doc.parts.capacity() < 2048);
+        assert!(doc.undo(true));
+        assert_eq!(doc.line(doc.part(doc.text.len())), 300_000);
+        assert_eq!(doc.utf16(doc.text.len()), 300_004);
+    }
 
     #[test]
     fn index_tracks_utf16_newlines_and_trailing_empty_lines() {

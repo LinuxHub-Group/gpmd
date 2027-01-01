@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explicit version-checked saves, local draft backups with staged images, revision history, conflict actions, close prompts and non-destructive recovery of copies. See README for plaintext storage and limits.
 
 ### Changed
+- Halve editor index storage on 64-bit systems, release excess capacity after large deletions and speed up long ASCII lines. Keep the 4 MiB editing limit and UTF-16 input semantics.
 - Add an offline clipboard fixture shared by the Windows field checklist and converter tests.
 - Preserve exact preview offsets and blank source lines on repeated navigation. Place the caret at EOF when resuming the end of a note without a trailing newline.
 - On OS quit during Save, isolate newer edits from the older save’s draft cleanup. Keep input errors raised during the write visible.
