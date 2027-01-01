@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explicit version-checked saves, local draft backups with staged images, revision history, conflict actions, close prompts and non-destructive recovery of copies. See README for plaintext storage and limits.
 
 ### Changed
+- Reduce unnecessary per-line searches and ASCII lowercase work in Find in Files without adding an index or changing literal matching.
 - List open files and their folders beside the tab strip. Switch with the mouse or arrow keys, or save and close background tabs directly. The unsaved-close prompt now shows the full path.
 - Show or hide line numbers in Source and Split under Settings → General → Rendering. The default stays on; hiding them gives the space back to your text.
 - Reuse up to three recent clean Markdown parses within a 48 MiB estimated budget. Recheck file content, identity and access on every open; never substitute a cached parse for an unsaved draft or explicit reload.

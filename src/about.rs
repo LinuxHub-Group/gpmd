@@ -174,6 +174,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 },
                 action(KeyAction::SearchLibrary),
                 ShortcutRow {
+                    label: "Find in Files searches saved notes on demand, without an index.",
+                    keys: Vec::new(),
+                },
+                ShortcutRow {
                     label: "Find works in text and code previews. Find in Files searches saved Markdown only.",
                     keys: Vec::new(),
                 },

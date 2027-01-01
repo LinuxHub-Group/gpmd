@@ -16,6 +16,7 @@ const MAX_HITS: usize = 200;
 const MAX_BYTES: usize = 4 * 1024 * 1024;
 const MAX_OPEN_DIRS: usize = 64;
 const MAX_TAGS_SHOWN: usize = 8;
+const LITERAL_BATCH_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -224,21 +225,7 @@ pub fn search_with_text_case(
         };
         match mode {
             Mode::Files => unreachable!("filename scans never read content"),
-            Mode::Text => {
-                for (index, line) in text.lines().enumerate() {
-                    check(cancel)?;
-                    let start = match &mut folded {
-                        Some(pattern) => pattern.find(line, cancel)?,
-                        None => line.find(query),
-                    };
-                    if let Some(start) = start {
-                        results.push(path, index + 1, snippet(line, start));
-                        if results.truncated {
-                            break;
-                        }
-                    }
-                }
-            }
+            Mode::Text => text_hits(text, query, &mut folded, path, cancel, results)?,
             Mode::Tags => {
                 if let Some((line, tags)) = note_tags(text, &filter, cancel)? {
                     results.push(path, line, tags);
@@ -256,6 +243,53 @@ pub fn search_with_text_case(
         }
         Ok(())
     })
+}
+
+fn text_hits(
+    text: &str,
+    query: &str,
+    folded: &mut Option<FoldedPattern>,
+    path: &Path,
+    cancel: &AtomicBool,
+    results: &mut Results,
+) -> io::Result<()> {
+    if folded.is_none() && !may_contain_literal(text, query, cancel)? {
+        return Ok(());
+    }
+    for (index, line) in text.lines().enumerate() {
+        check(cancel)?;
+        let start = match folded {
+            Some(pattern) => pattern.find(line, cancel)?,
+            None => line.find(query),
+        };
+        if let Some(start) = start {
+            results.push(path, index + 1, snippet(line, start));
+            if results.truncated {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+// Reject misses in batches instead of starting a search on every line. Cut
+// only at LF so a literal within a line can never straddle two batches.
+// On a long line defer to the normal matcher, as for any possible hit.
+fn may_contain_literal(mut text: &str, query: &str, cancel: &AtomicBool) -> io::Result<bool> {
+    loop {
+        check(cancel)?;
+        let end = text.floor_char_boundary(LITERAL_BATCH_BYTES);
+        if text[..end].contains(query) {
+            return Ok(true);
+        }
+        if end == text.len() {
+            return Ok(false);
+        }
+        let Some(lf) = text[..end].rfind('\n') else {
+            return Ok(true);
+        };
+        text = &text[lf + 1..];
+    }
 }
 
 // Stream lowercase scalars through KMP without copying even a single long
@@ -305,6 +339,12 @@ impl FoldedPattern {
         for (offset, c) in line.char_indices() {
             if offset % 4096 < 4 {
                 check(cancel)?;
+            }
+            // With no pending prefix, an ASCII miss cannot contribute to
+            // the match or its source offsets. Still fold every non-ASCII
+            // scalar: even an ASCII query can match K or part of İ.
+            if matched == 0 && c.is_ascii() && c.to_ascii_lowercase() != self.needle[0] {
+                continue;
             }
             for ch in c.to_lowercase() {
                 self.starts[cursor] = offset as u32;
@@ -791,6 +831,127 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "disposable library benchmark; see docs/search-bench.md"]
+    fn synthetic_library_benchmark() {
+        use std::time::{Duration, Instant};
+
+        fn measure(label: &str, mut sample: impl FnMut() -> Duration) {
+            sample(); // Warm up, including filesystem caches.
+            let mut times: [_; 5] = std::array::from_fn(|_| sample());
+            times.sort_unstable();
+            println!("{label}: median {:?}, max {:?}", times[2], times[4]);
+        }
+
+        let v = Vault::new();
+        let target = v.put("manual.md", "# Reference\n");
+        let body = concat!(
+            "## PWM capture\n\n",
+            "采样窗口：检查电机转速与相位，记录波形。\n\n",
+            "```c\n",
+            "TIM1_CCR1 = 128;\nTIM1_CCR2 = 256;\n",
+            "if (status & READY) capture(channel);\n",
+            "```\n\n",
+            "| channel | time (us) |\n| --- | --- |\n| ADC1 | 14 |\n\n",
+        )
+        .repeat(128);
+        let mut bytes = 0;
+        for i in 0..512 {
+            let mut text = format!("# 记录 {i}\n\n{body}");
+            let name = if i % 16 == 0 { "Scope" } else { "Log" };
+            match i % 16 {
+                0 => text.push_str("过流保护：TIM1_CCR4 = 32;\n"),
+                1 => text.push_str("tim1_ccr4 = 64;\n"),
+                2 => text.push_str("标签：#Motor\n"),
+                3 => text.push_str("[参考](../manual.md)\n"),
+                4 => text.push_str("#Other [记录](../other.md)\n"),
+                _ => (),
+            }
+            if i % 3 == 0 {
+                text = format!("\u{feff}{}", text.replace('\n', "\r\n"));
+            }
+            bytes += text.len();
+            v.put(&format!("测量{:02}/{name}-{i:04}.md", i / 32), text);
+        }
+        println!("512 notes ({bytes} bytes) + manual.md");
+
+        use TextCase::{Insensitive, Sensitive};
+        // Isolate the matching cost from filesystem and decoding variance.
+        for (query, case) in [
+            ("过流", Sensitive),
+            ("TIM1_CCR4", Sensitive),
+            ("TIM1_CCR4", Insensitive),
+        ] {
+            let cancel = AtomicBool::new(false);
+            let mut folded =
+                (case == Insensitive).then(|| FoldedPattern::new(query, &cancel).unwrap());
+            let mut result = Results::default();
+            measure(&format!("in-memory miss {query} {case:?}"), || {
+                let start = Instant::now();
+                for _ in 0..512 {
+                    text_hits(
+                        std::hint::black_box(&body),
+                        query,
+                        &mut folded,
+                        &target,
+                        &cancel,
+                        &mut result,
+                    )
+                    .unwrap();
+                }
+                let elapsed = start.elapsed();
+                assert!(result.hits.is_empty());
+                elapsed
+            });
+        }
+        for (mode, query, case, expected) in [
+            (Mode::Files, "scope", Sensitive, 32),
+            (Mode::Text, "过流", Sensitive, 32),
+            (Mode::Text, "TIM1_CCR4", Sensitive, 32),
+            (Mode::Text, "TIM1_CCR4", Insensitive, 64),
+            (Mode::Tags, "#motor", Sensitive, 32),
+            (Mode::Backlinks, "", Sensitive, 32),
+        ] {
+            let label = if mode == Mode::Text {
+                format!("Text {query} {case:?} ({expected})")
+            } else {
+                format!("{mode:?} {query} ({expected})")
+            };
+            measure(&label, || {
+                let cancel = AtomicBool::new(false);
+                let start = Instant::now();
+                let result =
+                    search_with_text_case(&v.0, mode, query, Some(&target), case, &cancel).unwrap();
+                let elapsed = start.elapsed();
+                assert_eq!(result.hits.len(), expected);
+                assert!(!result.truncated && result.skipped == 0);
+                elapsed
+            });
+        }
+        measure("cancel to Interrupted (insensitive TIM1_CCR4)", || {
+            let cancel = AtomicBool::new(false);
+            std::thread::scope(|scope| {
+                let timer = scope.spawn(|| {
+                    std::thread::sleep(Duration::from_millis(5));
+                    let sent = Instant::now();
+                    cancel.store(true, Ordering::Relaxed);
+                    sent
+                });
+                let result = search_with_text_case(
+                    &v.0,
+                    Mode::Text,
+                    "TIM1_CCR4",
+                    None,
+                    Insensitive,
+                    &cancel,
+                );
+                let end = Instant::now();
+                assert_eq!(result.unwrap_err().kind(), io::ErrorKind::Interrupted);
+                end.duration_since(timer.join().unwrap())
+            })
+        });
+    }
+
+    #[test]
     fn show_all_search_lists_binary_and_dot_files_without_searching_their_contents() {
         let v = Vault::new();
         let pdf = v.put("手册/Driver.PDF", [0xff, 0x00]);
@@ -853,6 +1014,41 @@ mod tests {
         fs::write(path, "已解决").unwrap();
         assert!(v.find(Mode::Text, "过流").hits.is_empty());
         assert_eq!(v.find(Mode::Text, "已解决").hits.len(), 1);
+    }
+
+    #[test]
+    fn literal_batches_preserve_partial_lines_and_unbounded_exact_queries() {
+        let v = Vault::new();
+        let prefix = "x\n".repeat(LITERAL_BATCH_BYTES / 2 - 1);
+        let long = "a".repeat(LITERAL_BATCH_BYTES + 1);
+        v.put("note.md", format!("{prefix}过流过流\r\n{long}TIM1_CCR4"));
+        let hits = v.find(Mode::Text, "过流").hits;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].line, LITERAL_BATCH_BYTES / 2);
+        assert_eq!(hits[0].snippet, "过流过流");
+        assert_eq!(v.find(Mode::Text, &long).hits.len(), 1);
+        assert_eq!(
+            v.find(Mode::Text, "TIM1_CCR4").hits[0].line,
+            hits[0].line + 1
+        );
+        assert!(v.find(Mode::Text, "过流\r\na").hits.is_empty());
+    }
+
+    #[test]
+    fn ascii_misses_do_not_hide_unicode_match_starts_or_overlaps() {
+        let cancel = AtomicBool::new(false);
+        let prefix = "x".repeat(8192);
+        let line = format!("{prefix}KKkİm");
+        for (query, suffix) in [
+            ("kkki", "KKkİm"),
+            ("kki", "Kkİm"),
+            ("i", "İm"),
+            ("\u{307}m", "İm"),
+        ] {
+            let mut pattern = FoldedPattern::new(query, &cancel).unwrap();
+            let start = pattern.find(&line, &cancel).unwrap().unwrap();
+            assert_eq!(&line[start..], suffix);
+        }
     }
 
     #[test]
@@ -1102,6 +1298,12 @@ mod tests {
         })
         .unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::Interrupted);
+        assert_eq!(
+            may_contain_literal("miss", "needle", &cancel)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Interrupted
+        );
         let mut pattern = FoldedPattern::new("NEEDLE", &AtomicBool::new(false)).unwrap();
         assert_eq!(
             pattern.find("needle", &cancel).unwrap_err().kind(),
