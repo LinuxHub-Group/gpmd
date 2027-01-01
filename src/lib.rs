@@ -4,6 +4,7 @@
 pub mod config;
 pub mod editor;
 pub mod highlight;
+pub mod i18n;
 pub mod keybindings;
 pub mod markdown;
 pub mod theme;
@@ -17,6 +18,7 @@ pub use editor::{
     split_command_args, validate_editor_command, DetectedEditor, LaunchPlan,
 };
 pub use highlight::{highlight, HighlightToken, Language, TokenKind};
+pub use i18n::{LanguagePreference, Locale, Strings};
 pub use keybindings::{
     canonical_from_parts, format_keystroke_display, keystroke_display_parts,
     keystroke_has_primary_modifier, normalize_keystroke, parse_keystroke, KeyAction, Keybindings,

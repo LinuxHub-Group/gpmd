@@ -18,6 +18,7 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
 - **Core library (`src/lib.rs`, no GPUI dependency)**:
   - `src/markdown.rs` — GFM parser producing flat, virtualizable `Document` / `Block` / `TextSpan` (inline images degrade to links).
   - `src/highlight.rs` — zero-dependency syntax tokenizer for code blocks.
+  - `src/i18n.rs` — zero-dependency compile-time UI string tables (`en`, `zh-CN`, `zh-TW`, `ja`, `ko`) and `Auto` OS locale detection.
   - `src/theme.rs` — Light/Dark GitHub + Zed chrome pure RGB palettes.
   - `src/config.rs` — zero-dependency atomic `config.toml` persistence.
   - `src/keybindings.rs` — shortcut definitions, OS defaults, validation, and conflict detection.

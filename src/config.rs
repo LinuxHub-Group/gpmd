@@ -8,6 +8,7 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::i18n::LanguagePreference;
 use crate::keybindings::{KeyAction, Keybindings};
 use crate::theme::{ThemeMode, ThemePreference};
 
@@ -37,6 +38,8 @@ pub const MAX_SIDEBAR_WIDTH: f32 = 420.0;
 pub struct AppConfig {
     /// Fixed light/dark palette or follow the system appearance.
     pub theme_mode: ThemePreference,
+    /// Fixed UI language or follow the operating system locale.
+    pub language: LanguagePreference,
     /// User-chosen prose font family; empty means system sans-serif default.
     pub body_font: String,
     /// User-chosen monospace font family; empty means system monospace default.
@@ -65,6 +68,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             theme_mode: ThemePreference::Fixed(ThemeMode::Dark),
+            language: LanguagePreference::Auto,
             body_font: String::new(),
             mono_font: String::new(),
             font_size: DEFAULT_FONT_SIZE,
@@ -244,6 +248,9 @@ impl AppConfig {
         out.push_str("theme_mode = \"");
         out.push_str(self.theme_mode.as_str());
         out.push_str("\"\n");
+        out.push_str("language = \"");
+        out.push_str(self.language.as_str());
+        out.push_str("\"\n");
         out.push_str("body_font = \"");
         push_escaped(&mut out, &self.body_font);
         out.push_str("\"\n");
@@ -313,6 +320,13 @@ impl AppConfig {
                         if let Some(s) = parse_toml_string(val) {
                             if let Some(mode) = ThemePreference::parse(&s) {
                                 cfg.theme_mode = mode;
+                            }
+                        }
+                    }
+                    "language" => {
+                        if let Some(s) = parse_toml_string(val) {
+                            if let Some(lang) = LanguagePreference::parse(&s) {
+                                cfg.language = lang;
                             }
                         }
                     }
@@ -495,6 +509,7 @@ mod tests {
 
         let cfg = AppConfig {
             theme_mode: ThemePreference::Fixed(ThemeMode::Light),
+            language: LanguagePreference::Fixed(crate::i18n::Locale::Ja),
             body_font: "Inter \"Display\"".to_string(),
             mono_font: "JetBrains Mono\\NF".to_string(),
             font_size: 17.5,
@@ -511,6 +526,23 @@ mod tests {
         assert!(serialized.contains("[keybindings]"));
         let parsed = AppConfig::from_toml(&serialized);
         assert_eq!(parsed, cfg);
+    }
+
+    #[test]
+    fn language_preferences_roundtrip_and_fallback_to_auto() {
+        for pref in LanguagePreference::ALL {
+            let cfg = AppConfig::from_toml(&format!("language = \"{}\"", pref.as_str()));
+            assert_eq!(cfg.language, pref);
+            let saved = cfg.to_toml();
+            assert!(saved.contains(&format!("language = \"{}\"\n", pref.as_str())));
+            assert_eq!(AppConfig::from_toml(&saved), cfg);
+        }
+        for input in ["", "language = \"klingon\"", "language = "] {
+            assert_eq!(
+                AppConfig::from_toml(input).language,
+                LanguagePreference::Auto
+            );
+        }
     }
 
     #[test]
@@ -554,6 +586,7 @@ mod tests {
         "#;
         let parsed = AppConfig::from_toml(v01);
         assert_eq!(parsed.theme_mode, ThemePreference::Fixed(ThemeMode::Light));
+        assert_eq!(parsed.language, LanguagePreference::Auto);
         assert_eq!(parsed.body_font, "Inter");
         assert_eq!(parsed.mono_font, "JetBrains Mono");
         assert_eq!(parsed.font_size, 16.0);
@@ -654,6 +687,7 @@ mod tests {
 
         let cfg = AppConfig {
             theme_mode: ThemePreference::System,
+            language: LanguagePreference::Fixed(crate::i18n::Locale::ZhCn),
             body_font: "SF Pro Text".to_string(),
             mono_font: "Fira Code".to_string(),
             font_size: 16.0,

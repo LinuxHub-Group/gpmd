@@ -438,6 +438,7 @@ impl ImagePathCache {
 #[derive(Clone)]
 pub struct RenderContext {
     pub theme: Theme,
+    pub locale: mdview::i18n::Locale,
     pub body_font: SharedString,
     pub mono_font: SharedString,
     pub font_size: f32,
@@ -1421,9 +1422,10 @@ fn render_rich_card(
     let md = ctx.theme.markdown;
     let chrome = ctx.theme.chrome;
 
+    let t = ctx.locale.strings();
     let pending_label = match kind {
-        RichKind::Math | RichKind::InlineMath => "Rendering equation…",
-        RichKind::Mermaid => "Rendering diagram…",
+        RichKind::Math | RichKind::InlineMath => t.rendering_equation,
+        RichKind::Mermaid => t.rendering_diagram,
     };
 
     let force_source = ctx.rich_source_overrides.borrow().contains(&block_ix);

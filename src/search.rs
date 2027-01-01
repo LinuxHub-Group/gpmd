@@ -562,13 +562,14 @@ impl MdViewApp {
         )
         .w_full()
         .h(px(20.));
+        let t = self.i18n();
         let count = self.search.count();
         let label = if self.search.worker.is_some() {
-            "Searching…".to_string()
+            t.find_searching.to_string()
         } else if self.search.query.text.is_empty() {
             String::new()
         } else if count == 0 {
-            "No matches".into()
+            t.find_no_matches.into()
         } else {
             format!(
                 "{} / {}{}",
@@ -614,7 +615,7 @@ impl MdViewApp {
                     cx.notify();
                 }
             }))
-            .child("Find")
+            .child(t.find_label)
             .child(
                 div()
                     .id("find-field")
@@ -659,12 +660,12 @@ impl MdViewApp {
             )
             .child(
                 button("find-prev")
-                    .child("Prev")
+                    .child(t.find_prev)
                     .on_click(cx.listener(|this, _, _, cx| this.navigate_search(true, cx))),
             )
             .child(
                 button("find-next")
-                    .child("Next")
+                    .child(t.find_next)
                     .on_click(cx.listener(|this, _, _, cx| this.navigate_search(false, cx))),
             )
             .child(
