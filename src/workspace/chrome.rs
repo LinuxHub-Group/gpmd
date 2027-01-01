@@ -4,12 +4,12 @@ use super::*;
 use crate::app::folder::controls::{button, segment, tip};
 
 // Align with one loose note in the sidebar: 30px row + 2 × 5px padding + rule.
-const BAR_HEIGHT: f32 = 41.;
+pub(super) const BAR_HEIGHT: f32 = 41.;
 const LABELED_MODES_WIDTH: f32 = 600.;
 const MIN_TAB_WIDTH: f32 = 104.;
 const TAB_GAP: f32 = 5.;
-// Three compact buttons, their insets and the right margin take 117px.
-const THREE_MODES_WIDTH: f32 = MIN_TAB_WIDTH + 117.;
+// Reserve room for the file switcher as well as the compact modes.
+const THREE_MODES_WIDTH: f32 = MIN_TAB_WIDTH + 117. + 31.;
 
 impl MdViewApp {
     pub(in crate::app) fn source_focused(&self, window: &Window, cx: &App) -> bool {
@@ -231,7 +231,24 @@ impl MdViewApp {
                     ),
             );
         }
-        tabs.into_any_element()
+        if self.workspace.tabs.len() < 2 {
+            return tabs.into_any_element();
+        }
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .child(tabs)
+            .child(
+                button(self.theme, "open-files", Icon::ChevronDown, "Switch files")
+                    .size(px(28.))
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                        this.open_switcher(event.position().x, window, cx);
+                    })),
+            )
+            .into_any_element()
     }
 
     fn view_switch(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {

@@ -18,6 +18,7 @@ pub(super) enum Dialog {
         input: Entity<NoteInput>,
     },
     Shelf,
+    Files(super::switcher::Switcher),
     Headings,
     Trash(PathBuf),
     Close(PathBuf),
@@ -28,13 +29,6 @@ pub(super) enum Dialog {
         records: Arc<Vec<vault::Record>>,
     },
     Disk(Entity<NoteInput>),
-}
-
-fn file_name(path: &Path) -> String {
-    path.file_name()
-        .unwrap_or_default()
-        .to_string_lossy()
-        .into_owned()
 }
 
 impl MdViewApp {
@@ -123,7 +117,11 @@ impl MdViewApp {
             Dialog::Reload => self.reload_confirmed(window, cx),
             Dialog::Close(path) => self.close_confirmed(path, true, window, cx),
             Dialog::Exit(quit) => self.backup_and_exit(quit, window, cx),
-            Dialog::Shelf | Dialog::Headings | Dialog::Recovery { .. } | Dialog::Disk(_) => {}
+            Dialog::Shelf
+            | Dialog::Files(_)
+            | Dialog::Headings
+            | Dialog::Recovery { .. }
+            | Dialog::Disk(_) => {}
         }
     }
 
@@ -138,6 +136,7 @@ impl MdViewApp {
         let c = self.theme.chrome;
         let (title,detail,submit) = match dialog {
             Dialog::Shelf=>return self.render_shelf(window,cx),
+            Dialog::Files(state)=>return self.render_switcher(state, window, cx),
             Dialog::Headings=>("Jump to heading",format!("{} headings",self.outline.len()),""),
             Dialog::Name{intent,path,..} => {
                 let (title,verb)=match intent { Intent::Note=>("New note","Create"),Intent::Folder=>("New folder","Create"),Intent::Rename=>("Rename note","Rename"),Intent::Copy=>("Save a copy","Save copy") };
@@ -151,7 +150,7 @@ impl MdViewApp {
                 (title,detail,verb)
             }
             Dialog::Trash(path)=>("Move note to Trash?",format!("{} will be removed from its folder. Restore a copy from Recovery. Linked images stay in place.",path.display()),"Move to Trash"),
-            Dialog::Close(path)=>("Close unsaved note?",format!("Keep your changes to {} as a local draft, or discard them. Neither option changes the original file.",file_name(path)),"Keep draft"),
+            Dialog::Close(path)=>("Close unsaved note?",format!("Keep your changes to {} as a local draft, or discard them. Neither option changes the original file.",path.display()),"Keep draft"),
             Dialog::Reload=>("Discard changes and reload?","Replace your unsaved edits with the disk version. This cannot be undone.".into(),"Discard & reload"),
             Dialog::Exit(_)=>{let count=self.workspace.tabs.iter().filter(|tab|tab.dirty).count(); ("Keep changes before closing?",format!("Unsaved notes: {count}. Keep them as local drafts in Recovery without modifying the originals, or cancel to save manually."),"Keep drafts & close")},
             Dialog::Recovery{root,records} => return self.render_recovery(root, records, window, cx),

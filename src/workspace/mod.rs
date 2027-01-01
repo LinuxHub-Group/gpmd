@@ -9,6 +9,7 @@ mod reading;
 mod session;
 pub(crate) use session::Session;
 mod shelf;
+mod switcher;
 use shelf::Shelf;
 
 use super::*;

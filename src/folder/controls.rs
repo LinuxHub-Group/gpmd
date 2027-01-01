@@ -191,6 +191,7 @@ pub(in crate::app) fn save_mark(
                 if !matches!(event, gpui::ClickEvent::Mouse(_)) {
                     view.focus_handle.focus(window, cx);
                 }
+                view.dismiss_switcher(window, cx);
                 view.save_path(&path, window, cx);
             });
         })

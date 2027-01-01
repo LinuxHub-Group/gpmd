@@ -77,7 +77,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::OpenFile),
                 action(KeyAction::SaveNote),
                 ShortcutRow {
-                    label: "The top line marks the active tab. Click M on any tab or sidebar note to save it.",
+                    label: "The top line marks the active tab. Click M on a tab, in the sidebar or in the file switcher to save it.",
                     keys: Vec::new(),
                 },
                 action(KeyAction::CloseNote),
@@ -190,6 +190,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
         ShortcutGroup {
             title: "APP",
             rows: vec![
+                ShortcutRow {
+                    label: "File switcher: choose a file, open it or cancel",
+                    keys: vec!["↑ / ↓".into(), "Enter".into(), "Esc".into()],
+                },
                 action(KeyAction::ToggleSettings),
                 ShortcutRow {
                     label: "Settings → General → Rendering: show or hide source line numbers.",
