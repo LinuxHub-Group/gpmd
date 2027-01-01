@@ -113,7 +113,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             rows: vec![
                 action(KeyAction::CycleView),
                 ShortcutRow {
-                    label: "Split: scroll either pane. Save without waiting for preview.",
+                    label: "Split: scroll either pane. Preview waits for a short pause; Save does not.",
                     keys: Vec::new(),
                 },
                 ShortcutRow {

@@ -208,6 +208,7 @@ pub(super) struct Workspace {
     recheck_task: Option<Task<()>>,
     dialog: Option<dialogs::Dialog>,
     preview_task: Option<Task<()>>,
+    last_split_edit: Option<std::time::Instant>,
     pub(super) preview_stale: bool,
     pub(super) preview_pending: Option<crate::note_input::ReadingTop>,
     pub(super) reading: reading::Reading,
@@ -601,6 +602,7 @@ impl MdViewApp {
             }
         }
         self.workspace.preview_task = None;
+        self.workspace.last_split_edit = None;
         self.workspace.recheck_task = None;
         self.workspace.pending_recheck = None;
         self.workspace.unfulfilled_launch = false;
@@ -834,6 +836,7 @@ impl MdViewApp {
         }
         tab.conflict = false;
         self.workspace.preview_task = None;
+        self.workspace.last_split_edit = None;
         self.apply_loaded_document(parsed, Some(path), None, window, cx);
         self.restore_reading(top, cx);
         if mode != self.view_mode() {

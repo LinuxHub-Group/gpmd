@@ -401,15 +401,22 @@ pub(super) enum PreviewDemand {
 }
 
 impl PreviewDemand {
-    fn delay(self, stale: bool, mode: View) -> Option<Duration> {
+    fn delay(self, stale: bool, mode: View, gap: Option<Duration>) -> Option<Duration> {
         if !stale || (mode == View::Source && !matches!(self, Self::Headings)) {
             return None;
         }
-        Some(if matches!(self, Self::Edit) {
-            Duration::from_millis(160)
-        } else {
-            Duration::ZERO
-        })
+        if !matches!(self, Self::Edit) {
+            return Some(Duration::ZERO);
+        }
+        // At 4–5 keys/s a fixed 160 ms timer starts a full parse after
+        // almost every key. Leave a little room for the next similar gap,
+        // but keep isolated edits and fast typing on the short delay.
+        let min = Duration::from_millis(160);
+        let max = Duration::from_millis(320);
+        let wait = gap
+            .filter(|gap| *gap < max)
+            .map_or(min, |gap| (gap + Duration::from_millis(60)).clamp(min, max));
+        Some(wait)
     }
 }
 
@@ -418,18 +425,31 @@ fn source_typing_defers_parsing_until_the_document_is_needed() {
     use PreviewDemand::*;
     for mode in [View::Source, View::Split, View::Preview] {
         for request in [Edit, Switch, Headings] {
-            assert_eq!(request.delay(false, mode), None);
+            assert_eq!(request.delay(false, mode, None), None);
         }
-        assert_eq!(Headings.delay(true, mode), Some(Duration::ZERO));
+        assert_eq!(Headings.delay(true, mode, None), Some(Duration::ZERO));
     }
-    assert_eq!(Edit.delay(true, View::Source), None);
-    assert_eq!(Switch.delay(true, View::Source), None);
+    assert_eq!(Edit.delay(true, View::Source, None), None);
+    assert_eq!(Switch.delay(true, View::Source, None), None);
+    assert_eq!(Switch.delay(true, View::Split, None), Some(Duration::ZERO));
     assert_eq!(
-        Edit.delay(true, View::Split),
-        Some(Duration::from_millis(160))
+        Switch.delay(true, View::Preview, None),
+        Some(Duration::ZERO)
     );
-    assert_eq!(Switch.delay(true, View::Split), Some(Duration::ZERO));
-    assert_eq!(Switch.delay(true, View::Preview), Some(Duration::ZERO));
+}
+
+#[test]
+fn split_typing_coalesces_regular_edits_without_delaying_navigation() {
+    use PreviewDemand::*;
+    let ms = Duration::from_millis;
+    assert_eq!(Edit.delay(true, View::Split, None), Some(ms(160)));
+    for (gap, expected) in [(50, 160), (200, 260), (250, 310), (290, 320), (500, 160)] {
+        let gap = Some(ms(gap));
+        assert_eq!(Edit.delay(true, View::Split, gap), Some(ms(expected)));
+        assert_eq!(Switch.delay(true, View::Split, gap), Some(Duration::ZERO));
+        assert_eq!(Headings.delay(true, View::Split, gap), Some(Duration::ZERO));
+        assert_eq!(Edit.delay(true, View::Source, gap), None);
+    }
 }
 
 impl MdViewApp {
@@ -542,7 +562,16 @@ impl MdViewApp {
         cx: &mut Context<Self>,
     ) {
         self.workspace.preview_task = None;
-        let Some(delay) = demand.delay(self.workspace.preview_stale, self.view_mode()) else {
+        let mode = self.view_mode();
+        let previous = self.workspace.last_split_edit.take();
+        let gap = if mode == View::Split && matches!(demand, PreviewDemand::Edit) {
+            let now = Instant::now();
+            self.workspace.last_split_edit = Some(now);
+            previous.map(|then| now.saturating_duration_since(then))
+        } else {
+            None
+        };
+        let Some(delay) = demand.delay(self.workspace.preview_stale, mode, gap) else {
             return;
         };
         let Some(tab) = self.tab() else { return };
