@@ -525,13 +525,13 @@ impl MdViewApp {
                 )
             })
             .when(self.error_banner.is_some(), |el| {
-                el.child(
-                    action("hide-error", "Dismiss").on_click(cx.listener(|this, _, window, cx| {
+                el.child(action("hide-error", "Dismiss").on_click(cx.listener(
+                    |this, _, window, cx| {
                         this.error_banner = None;
                         this.restore_workspace_focus(window, cx);
                         cx.notify();
-                    })),
-                )
+                    },
+                )))
             })
             .into_any_element()
     }
