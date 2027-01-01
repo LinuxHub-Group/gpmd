@@ -181,7 +181,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             rows: vec![
                 action(KeyAction::Find),
                 ShortcutRow {
-                    label: "In Find, Enter confirms IME text; Esc cancels composition first.",
+                    label: "Find: click within IME text to move, Enter to confirm, Esc to cancel.",
                     keys: Vec::new(),
                 },
                 ShortcutRow {

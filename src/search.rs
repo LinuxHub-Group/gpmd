@@ -272,6 +272,11 @@ impl Query {
     fn select_utf16(&mut self, range: Range<usize>) {
         self.anchor = utf8_index(&self.text, range.start);
         self.cursor = utf8_index(&self.text, range.end);
+        self.reconcile_preedit();
+    }
+    // Moving the caret inside an active composition is not a commit. Use
+    // the same boundary check for clicks, Shift-clicks and native selection.
+    fn reconcile_preedit(&mut self) {
         let sel = self.selection();
         if self
             .marked
@@ -364,11 +369,11 @@ impl Query {
         changed
     }
     fn move_to(&mut self, position: usize, extend: bool) {
-        self.marked = None;
         self.cursor = position;
         if !extend {
             self.anchor = position;
         }
+        self.reconcile_preedit();
     }
     fn adjacent(&self, forward: bool, unit: QueryUnit) -> Range<usize> {
         let at = self.cursor;
@@ -427,6 +432,7 @@ impl Query {
         let end = self.marked.as_ref()?.range.end;
         match key {
             "enter" | "return" => {
+                self.marked = None;
                 self.move_to(end, false);
                 Some(false)
             }
@@ -1095,6 +1101,26 @@ mod tests {
         assert!(q.marked.is_none());
         q.commit(None, "前");
         assert_eq!(q.text, "🙂日 🙂한前");
+    }
+
+    #[test]
+    fn moving_inside_preedit_keeps_the_replacement_and_cancel_target() {
+        let mut q = Query::default();
+        q.replace(None, "A温度B", false, None);
+        q.move_to(7, false);
+        q.move_to(1, true);
+        q.replace(None, "ni", true, None);
+        q.move_to(2, false);
+        q.move_to(3, true);
+        assert_eq!(q.marked_range(), Some(1..3));
+        q.replace(None, "你", true, None);
+        assert_eq!(q.text, "A你B");
+        assert_eq!(q.composition_key("escape"), Some(true));
+        assert_eq!((q.text.as_str(), q.anchor, q.cursor), ("A温度B", 7, 1));
+        q.replace(None, "ni", true, None);
+        q.move_to(0, false);
+        assert_eq!(q.composition_key("escape"), None);
+        assert_eq!(q.text, "AniB");
     }
 
     #[test]

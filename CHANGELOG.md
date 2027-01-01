@@ -56,7 +56,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 - Check the conflict copy's parent, destination and staged contents before publishing attachments. Allow exact rescue of a missing read-only note without overwriting a file.
-- Restore the previous Find selection on IME cancellation, confirm preedit without skipping a result, and move or delete whole graphemes instead of splitting emoji.
+- Keep Find composition active when clicking inside marked text, restore the previous selection on IME cancellation, confirm preedit without skipping a result, and move or delete whole graphemes instead of splitting emoji.
 - Preserve the draft's UTF-8 BOM and line endings when saving a conflict copy, even if another process changed the original.
 - Saving immediately after typing in Split no longer cancels the queued preview update. Editor text revisions are independent of draft cleanup.
 - Settings → Shortcuts now scrolls all actions instead of compressing and clipping the rows. Drag the scrollbar or scroll the list. A conflict keeps the recording row visible below the warning.
