@@ -99,7 +99,7 @@ impl History {
 #[derive(Default)]
 struct DraftGate {
     revision: AtomicU64,
-    writer: Mutex<()>,
+    writer: Mutex<drafts::BackupOrder>,
 }
 
 struct Tab {
@@ -121,7 +121,7 @@ struct Tab {
     pending: Vec<Attachment>,
     images: Rc<HashMap<String, Arc<gpui::Image>>>,
     gate: Arc<DraftGate>,
-    backup_task: Option<Task<()>>,
+    backup: drafts::DraftQueue,
     backup_error: Option<String>,
 }
 
@@ -151,7 +151,7 @@ impl Tab {
             pending: Vec::new(),
             images: Rc::default(),
             gate: Arc::default(),
-            backup_task: None,
+            backup: drafts::DraftQueue::default(),
             backup_error: None,
         }
     }
@@ -641,7 +641,7 @@ impl MdViewApp {
             tab.subscriptions.clear();
             tab.pending.clear();
             tab.images = Rc::default();
-            tab.base = Some(base);
+            tab.replace_base(base);
         }
         tab.conflict = conflict;
         tab.recovered = recovered;
@@ -818,7 +818,7 @@ impl MdViewApp {
         let mode = tab.mode;
         let line = tab.line(cx);
         let path = tab.path.clone();
-        tab.base = Some(snapshot);
+        tab.replace_base(snapshot);
         tab.pending.clear();
         tab.images = Rc::default();
         if tab.retained_bytes() > MAX_EDITOR_BYTES {

@@ -85,6 +85,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     keys: Vec::new(),
                 },
                 ShortcutRow {
+                    label: "Drafts: queued after 600 ms idle or 2 seconds of continuous typing.",
+                    keys: Vec::new(),
+                },
+                ShortcutRow {
                     label: "The top line marks the active tab. Click M on a tab, in the sidebar or in the file switcher to save it.",
                     keys: Vec::new(),
                 },

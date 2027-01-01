@@ -299,7 +299,7 @@ impl MdViewApp {
                         this.workspace.history.forget(&old);
                         if let Some(tab) = this.tab_mut() {
                             tab.path = new.clone();
-                            tab.base = Some(tab.base().renamed(&new));
+                            tab.replace_base(tab.base().renamed(&new));
                         }
                         this.current_path = Some(new.clone());
                         this.rename_shelf(&old, Some(&new), cx);

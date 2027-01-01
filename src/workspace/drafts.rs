@@ -1,4 +1,112 @@
 use super::*;
+use std::time::Instant;
+
+const DRAFT_IDLE: Duration = Duration::from_millis(600);
+const DRAFT_INTERVAL: Duration = Duration::from_secs(2);
+
+#[derive(Default)]
+pub(super) struct DraftQueue {
+    pending: Option<DraftDeadline>,
+    in_flight: bool,
+    task: Option<Task<()>>,
+}
+
+struct DraftDeadline {
+    limit: Instant,
+    due: Instant,
+    revision: u64,
+}
+
+impl DraftQueue {
+    // One timer per burst. Typing can move the quiet deadline, never the
+    // maximum delay. Expiry snapshots the latest edit, not the first one.
+    fn schedule(&mut self, now: Instant, revision: u64) -> bool {
+        if let Some(pending) = &mut self.pending {
+            pending.due = pending.limit.min(now + DRAFT_IDLE);
+            pending.revision = revision;
+            return false;
+        }
+        self.pending = Some(DraftDeadline {
+            limit: now + DRAFT_INTERVAL,
+            due: now + DRAFT_IDLE,
+            revision,
+        });
+        // A slow writer will pick up the newest request when it finishes.
+        !self.in_flight
+    }
+
+    fn poll(&mut self, now: Instant) -> Option<Result<u64, Duration>> {
+        let pending = self.pending.as_ref()?;
+        if pending.due > now {
+            return Some(Err(pending.due - now));
+        }
+        self.in_flight = true;
+        self.pending.take().map(|deadline| Ok(deadline.revision))
+    }
+
+    fn finished(&mut self, now: Instant) -> Option<Duration> {
+        self.in_flight = false;
+        self.pending
+            .as_ref()
+            .map(|next| next.due.saturating_duration_since(now))
+    }
+}
+
+impl Tab {
+    // A disk snapshot owns a distinct recovery slot. Cleanup of the old
+    // slot can finish independently of edits against the new base.
+    pub(super) fn replace_base(&mut self, base: Snapshot) {
+        self.backup = DraftQueue::default();
+        self.gate = Arc::default();
+        self.base = Some(base);
+    }
+}
+
+// Protected by the same lock as publication. A queued snapshot may lag
+// ordinary typing, but never overwrite a newer backup, cleanup or discard.
+#[derive(Default)]
+pub(super) struct BackupOrder {
+    latest: u64,
+    discarded: Option<u64>,
+}
+
+impl BackupOrder {
+    fn claim(&mut self, revision: u64) -> bool {
+        if revision < self.latest || self.discarded == Some(revision) {
+            return false;
+        }
+        self.latest = revision;
+        true
+    }
+}
+
+#[test]
+fn draft_deadline_tracks_the_last_edit_but_does_not_starve() {
+    let start = Instant::now();
+    let at = |ms| start + Duration::from_millis(ms);
+    let mut queue = DraftQueue::default();
+    assert!(queue.schedule(start, 1));
+    assert!(!queue.schedule(at(450), 2));
+    assert_eq!(queue.poll(at(600)), Some(Err(Duration::from_millis(450))));
+    assert_eq!(queue.poll(at(1050)), Some(Ok(2)));
+    assert_eq!(queue.finished(at(1100)), None);
+    assert!(queue.schedule(at(1200), 3));
+    for n in 1..=20 {
+        assert!(!queue.schedule(at(1200 + n * 100), 3 + n));
+    }
+    assert_eq!(queue.poll(at(3200)), Some(Ok(23)));
+    assert!(!queue.schedule(at(3250), 24));
+    assert_eq!(queue.finished(at(3350)), Some(Duration::from_millis(500)));
+    assert_eq!(queue.poll(at(3850)), Some(Ok(24)));
+    // Three seconds of edits while the previous write is still running:
+    // no additional worker, then one immediate snapshot of the latest edit.
+    for n in 1..=30 {
+        assert!(!queue.schedule(at(3850 + n * 100), 24 + n));
+    }
+    assert_eq!(queue.finished(at(6860)), Some(Duration::ZERO));
+    assert_eq!(queue.poll(at(6860)), Some(Ok(54)));
+    assert_eq!(queue.finished(at(6870)), None);
+}
 
 pub(super) struct ManualSave {
     gate: Arc<DraftGate>,
@@ -62,17 +170,37 @@ impl Write {
     }
 
     pub fn backup(&self) -> io::Result<()> {
-        let _guard = self
+        self.current()?;
+        self.queued_backup()?;
+        self.current()
+    }
+
+    fn queued_backup(&self) -> io::Result<()> {
+        self.publish_in_order(|| {
+            if self.text == self.base.text {
+                vault::discard_draft(&self.path, &self.base)
+            } else {
+                self.store_draft(&self.base)
+            }
+        })
+    }
+
+    fn publish_in_order(&self, publish: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut order = self
             .gate
             .writer
             .lock()
             .map_err(|_| io::Error::other("Draft worker stopped"))?;
-        self.current()?;
-        if self.text == self.base.text {
-            return vault::discard_draft(&self.path, &self.base);
+        if order.claim(self.revision) {
+            // A delayed cleanup is destructive: after Redo the existing
+            // draft may already be the best copy of the editor contents.
+            // Check under the writer lock, not when the task is enqueued.
+            if self.text == self.base.text {
+                self.current()?;
+            }
+            publish()?;
         }
-        self.store_draft(&self.base)?;
-        self.current()
+        Ok(())
     }
 
     pub(super) fn shutdown_backup(&self, newer_than_save: bool) -> io::Result<()> {
@@ -94,7 +222,11 @@ impl Write {
     }
 
     pub fn discard(&self) -> io::Result<()> {
-        let _guard = self
+        self.retire_with(|| vault::discard_draft(&self.path, &self.base))
+    }
+
+    fn retire_with(&self, remove: impl FnOnce() -> io::Result<()>) -> io::Result<()> {
+        let mut order = self
             .gate
             .writer
             .lock()
@@ -108,7 +240,13 @@ impl Write {
                 Ordering::Acquire,
             )
             .map_err(|_| io::Error::other("The draft changed; close cancelled."))?;
-        vault::discard_draft(&self.path, &self.base)
+        let next = self.revision.wrapping_add(1);
+        order.latest = next;
+        remove()?;
+        // OS quit can capture a dirty tab after removal but before the UI
+        // receives the result. That new snapshot must not recreate this slot.
+        order.discarded = Some(next);
+        Ok(())
     }
 
     pub(super) fn check_publication(&self, root: Option<&Path>) -> io::Result<()> {
@@ -152,6 +290,85 @@ fn stale_draft_jobs_cannot_write_discard_or_authorize_close() {
     assert!(delayed.save(None).is_err());
     assert_eq!(tab.gate.revision.load(Ordering::Acquire), 1);
     assert_eq!(std::fs::read_to_string(path).unwrap(), "before");
+}
+
+#[test]
+fn delayed_snapshots_make_progress_but_never_resurrect_a_retired_slot() {
+    let path = Path::new("note.md");
+    let mut tab = Tab::new(
+        path.into(),
+        Snapshot::from_bytes(path, b"original".to_vec()),
+    );
+    let old = Write::new(&tab, "first".into());
+    tab.gate.revision.fetch_add(1, Ordering::AcqRel);
+    let newer = Write::new(&tab, "second".into());
+    let mut saved = Vec::new();
+    for job in [&old, &newer, &old] {
+        job.publish_in_order(|| {
+            saved.push(job.text.to_string());
+            Ok(())
+        })
+        .unwrap();
+    }
+    assert_eq!(saved, ["first", "second"]);
+    newer.retire_with(|| Ok(())).unwrap();
+    let quit = Write::new(&tab, "second".into());
+    for job in [&old, &newer, &quit] {
+        job.publish_in_order(|| panic!("revived a discarded draft"))
+            .unwrap();
+    }
+    tab.replace_base(Snapshot::from_bytes(path, b"external".to_vec()));
+    let fresh = Write::new(&tab, "fresh".into());
+    assert!(!Arc::ptr_eq(&fresh.gate, &old.gate));
+    assert!(fresh.retire_with(|| Err(io::Error::other("busy"))).is_err());
+    let retry = Write::new(&tab, "fresh".into());
+    retry
+        .publish_in_order(|| {
+            saved.push(retry.text.to_string());
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(saved.last().unwrap(), "fresh");
+}
+
+#[test]
+fn delayed_clean_undo_cannot_remove_a_redone_draft() {
+    let path = Path::new("note.md");
+    let tab = Tab::new(path.into(), Snapshot::from_bytes(path, b"base".to_vec()));
+    let next = |text: &str| {
+        tab.gate.revision.fetch_add(1, Ordering::AcqRel);
+        Write::new(&tab, text.into())
+    };
+    let initial = next("draft");
+    let mut slot = String::new();
+    initial
+        .publish_in_order(|| {
+            slot.push_str(&initial.text);
+            Ok(())
+        })
+        .unwrap();
+    let clean = next("base");
+    let redo = next("draft");
+    assert!(clean
+        .publish_in_order(|| {
+            slot.clear();
+            Ok(())
+        })
+        .is_err());
+    assert!(redo
+        .publish_in_order(|| Err(io::Error::other("full")))
+        .is_err());
+    assert_eq!(slot, "draft");
+    let keep = Write::new(&tab, "draft".into());
+    for job in [&keep, &redo, &keep] {
+        let mut called = false;
+        job.publish_in_order(|| {
+            called = true;
+            Ok(())
+        })
+        .unwrap();
+        assert!(called);
+    }
 }
 
 #[test]
@@ -233,7 +450,7 @@ impl MdViewApp {
             // commits. Don't invalidate the immutable manual write or queue a
             // backup against an about-to-be-retired recovery slot. The editor
             // revision still invalidates stale preview jobs immediately.
-            tab.backup_task = None;
+            tab.backup = DraftQueue::default();
             tab.dirty = true;
         } else {
             self.schedule_draft(cx);
@@ -251,57 +468,69 @@ impl MdViewApp {
         };
         tab.dirty = input.read(cx).text() != tab.base().text.as_ref();
         let revision = tab.gate.revision.fetch_add(1, Ordering::AcqRel) + 1;
-        let gate = tab.gate.clone();
-        let target = tab.path.clone();
         if !tab.dirty {
-            tab.backup_task = None;
+            tab.backup = DraftQueue::default();
             tab.backup_error = None;
             let clean = Write::now(tab, cx);
             // The clean tab can close at once. Do not make this dependent on
             // the lifetime of a debounce timer owned by the tab.
             cx.background_executor()
                 .spawn(async move {
-                    let _ = clean.backup();
+                    let _ = clean.queued_backup();
                 })
                 .detach();
-        } else {
-            tab.backup_task = Some(cx.spawn(async move |this, cx| {
-                cx.background_executor()
-                    .timer(Duration::from_millis(600))
-                    .await;
-                let Ok(Some(write)) = this.read_with(cx, |view, cx| {
-                    let tab = view
-                        .workspace
-                        .tabs
-                        .iter()
-                        .find(|t| t.path == target && Arc::ptr_eq(&t.gate, &gate))?;
-                    let mut write = Write::now(tab, cx);
-                    write.revision = revision;
-                    write.current().ok()?;
-                    Some(write)
-                }) else {
-                    return;
-                };
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { write.backup() })
-                    .await;
-                let _ = this.update(cx, |view, cx| {
-                    if gate.revision.load(Ordering::Acquire) != revision {
-                        return;
+        } else if tab.backup.schedule(Instant::now(), revision) {
+            let gate = tab.gate.clone();
+            let target = tab.path.clone();
+            tab.backup.task = Some(cx.spawn(async move |this, cx| {
+                let mut delay = DRAFT_IDLE;
+                loop {
+                    if !delay.is_zero() {
+                        cx.background_executor().timer(delay).await;
                     }
-                    if let Some(tab) = view
-                        .workspace
-                        .tabs
-                        .iter_mut()
-                        .find(|t| Arc::ptr_eq(&t.gate, &gate))
-                    {
+                    let Ok(Some(step)) = this.update(cx, |view, cx| {
+                        let tab = view
+                            .workspace
+                            .tabs
+                            .iter_mut()
+                            .find(|t| t.path == target && Arc::ptr_eq(&t.gate, &gate))?;
+                        Some(tab.backup.poll(Instant::now())?.map(|revision| {
+                            let mut write = Write::now(tab, cx);
+                            // A manual save or discard may have advanced the
+                            // gate before its result reached the UI thread.
+                            write.revision = revision;
+                            write
+                        }))
+                    }) else {
+                        return;
+                    };
+                    let write = match step {
+                        Ok(write) => write,
+                        Err(wait) => {
+                            delay = wait;
+                            continue;
+                        }
+                    };
+                    let result = cx
+                        .background_executor()
+                        .spawn(async move { write.queued_backup() })
+                        .await;
+                    let Ok(Some(wait)) = this.update(cx, |view, cx| {
+                        let tab = view
+                            .workspace
+                            .tabs
+                            .iter_mut()
+                            .find(|t| Arc::ptr_eq(&t.gate, &gate))?;
                         tab.backup_error = result
                             .err()
                             .map(|err| format!("Draft backup failed: {err}"));
                         cx.notify();
-                    }
-                });
+                        tab.backup.finished(Instant::now())
+                    }) else {
+                        return;
+                    };
+                    delay = wait;
+                }
             }));
         }
     }
@@ -436,8 +665,7 @@ impl MdViewApp {
                 };
                 match result {
                     Ok((base, obsolete)) => {
-                        tab.backup_task = None;
-                        tab.base = Some(base);
+                        tab.replace_base(base);
                         tab.conflict = false;
                         tab.backup_error = None;
                         tab.dirty = tab
