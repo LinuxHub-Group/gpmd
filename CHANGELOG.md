@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explicit version-checked saves, local draft backups with staged images, revision history, conflict actions, close prompts and non-destructive recovery of copies. See README for plaintext storage and limits.
 
 ### Changed
+- Accept typing in the focused source editor while a manual save is in progress. Save only the requested snapshot; keep newer edits dirty and restart draft backup against the resulting file version.
 - Reuse syntax highlighting for unchanged code chunks on preview refresh. Results larger than the entire 2 MiB cache budget no longer evict other entries or exceed the cache limit.
 - Restore the visible reading position rather than an off-screen caret on Back, Forward, tab changes and session restore. Keep the source selection when returning to an unchanged tab.
 - Reduce unnecessary per-line searches and ASCII lowercase work in Find in Files without adding an index or changing literal matching.

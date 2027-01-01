@@ -77,6 +77,10 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::OpenFile),
                 action(KeyAction::SaveNote),
                 ShortcutRow {
+                    label: "Typing during a save stays in the editor. Save again if M remains.",
+                    keys: Vec::new(),
+                },
+                ShortcutRow {
                     label: "The top line marks the active tab. Click M on a tab, in the sidebar or in the file switcher to save it.",
                     keys: Vec::new(),
                 },

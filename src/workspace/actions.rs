@@ -4,8 +4,8 @@ use super::drafts::Write;
 use super::*;
 
 impl MdViewApp {
-    /// Serialize explicit writes in a window. Keep navigation, editor input and
-    /// window close guarded until the commit result is back on the UI thread.
+    /// Serialize explicit writes in a window. Guard navigation and window
+    /// close until completion. Only a snapshot save allows continued typing.
     pub(super) fn work<R: Send + 'static>(
         &mut self,
         label: &'static str,

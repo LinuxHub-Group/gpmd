@@ -194,8 +194,33 @@ impl MdViewApp {
         if self.status_notice.as_deref() == Some("Saved") {
             self.status_notice = None;
         }
+        let saving = self.workspace.saving.clone();
         let Some(tab) = self.tab_mut() else { return };
-        let Some(input) = tab.input.clone() else {
+        if tab.input.is_none() {
+            return;
+        }
+        if saving
+            .as_ref()
+            .is_some_and(|gate| Arc::ptr_eq(gate, &tab.gate))
+        {
+            // Even an undo to the old base may become dirty once the save
+            // commits. Don't invalidate the immutable manual write or queue a
+            // backup against an about-to-be-retired recovery slot. The editor
+            // revision still invalidates stale preview jobs immediately.
+            tab.backup_task = None;
+            tab.dirty = true;
+        } else {
+            self.schedule_draft(cx);
+        }
+        self.workspace.preview_stale = true;
+        self.refresh_preview(PreviewDemand::Edit, window, cx);
+        self.update_window_title(window);
+        cx.notify();
+    }
+
+    fn schedule_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.tab_mut() else { return };
+        let Some(input) = tab.input.as_ref() else {
             return;
         };
         tab.dirty = input.read(cx).text() != tab.base().text.as_ref();
@@ -253,12 +278,6 @@ impl MdViewApp {
                 });
             }));
         }
-        // The draft timer above is independent of preview demand. Source-only
-        // typing must not snapshot and parse the entire file just for the UI.
-        self.workspace.preview_stale = true;
-        self.refresh_preview(PreviewDemand::Edit, window, cx);
-        self.update_window_title(window);
-        cx.notify();
     }
 
     pub(super) fn refresh_preview(
@@ -360,6 +379,8 @@ impl MdViewApp {
         let write = Write::now(tab, cx);
         let library = self.library_root().map(Path::to_owned);
         let gate = write.gate.clone();
+        let before = tab.input.as_ref().map(|i| i.read(cx).content_revision());
+        self.workspace.saving = Some(gate.clone());
         self.work(
             "Saving note…",
             window,
@@ -375,6 +396,7 @@ impl MdViewApp {
                 Ok((result, conflict, published))
             },
             move |this, (result, conflict, published), window, cx| {
+                this.workspace.saving = None;
                 let Some(tab) = this
                     .workspace
                     .tabs
@@ -393,12 +415,6 @@ impl MdViewApp {
                             .input
                             .as_ref()
                             .is_some_and(|i| i.read(cx).text() != tab.base().text.as_ref());
-                        if tab.dirty {
-                            if this.current_path.as_ref() == Some(&tab.path) {
-                                this.note_changed(window, cx);
-                            }
-                            return;
-                        }
                         // The image preview cache does not own attachments. Keep
                         // omitted ones (including PDFs) so Undo can restore links.
                         for url in &published {
@@ -406,10 +422,16 @@ impl MdViewApp {
                         }
                         tab.pending
                             .retain(|a| !published.iter().any(|url| url == a.url()));
+                        let newer = tab.dirty && this.current_path.as_ref() == Some(&tab.path);
+                        if newer {
+                            this.schedule_draft(cx);
+                        }
                         this.error_banner = None;
                         this.update_window_title(window);
                         this.set_transient_notice(
-                            if obsolete {
+                            if newer {
+                                "Saved · newer edits not saved"
+                            } else if obsolete {
                                 "Saved · old draft still in Recovery"
                             } else {
                                 "Saved"
@@ -421,6 +443,12 @@ impl MdViewApp {
                         tab.conflict |= conflict;
                         this.error_banner =
                             Some(format!("Could not save {}: {err}", tab.path.display()));
+                        if this.current_path.as_ref() == Some(&tab.path)
+                            && before != tab.input.as_ref().map(|i| i.read(cx).content_revision())
+                        {
+                            this.schedule_draft(cx);
+                            this.update_window_title(window);
+                        }
                     }
                 }
             },

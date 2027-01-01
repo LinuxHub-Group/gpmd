@@ -24,7 +24,7 @@ impl MdViewApp {
             if let Some(editor) = &tab.input {
                 let font = self.settings.effective_mono_font(&self.config);
                 let locked = tab.read_only().is_some()
-                    || self.workspace.busy
+                    || (self.workspace.busy && self.workspace.saving.is_none())
                     || self.loading
                     || self.modal()
                     || self.show_settings
