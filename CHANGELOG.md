@@ -29,6 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explicit version-checked saves, local draft backups with staged images, revision history, conflict actions, close prompts and non-destructive recovery of copies. See README for plaintext storage and limits.
 
 ### Changed
+- Reuse up to three recent clean Markdown parses within a 48 MiB estimated budget. Recheck file content, identity and access on every open; never substitute a cached parse for an unsaved draft or explicit reload.
 - Defer full preview parsing while editing in Source. Live line and size counters use the editor index. Jump to Heading, Split and Read refresh from the latest edit, independently of backups and saves.
 - Replaced floating tab buttons with a 41px document strip. The selected tab joins the page, the view modes form a single control, and very narrow panes have a cycle button. Save and Close keep separate, stable positions. Clicking a note's **M** no longer takes keyboard focus away when it disappears.
 - Moved **File → Search Library** to **View → Find in Files** beside **Find in Document**. The folder magnifier starts a name search. The document shortcut no longer starts a folder-wide search on Home. Existing shortcut bindings are preserved.

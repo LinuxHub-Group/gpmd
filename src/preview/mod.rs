@@ -39,11 +39,11 @@ pub(super) fn read(path: &Path, font: f32, width: f32) -> io::Result<Opened> {
     Ok(Opened {
         kind,
         parsed: LoadedDocument {
-            doc,
-            lines,
+            doc: Arc::new(doc),
+            lines: Arc::new(lines),
             estimated_item_height,
-            outline: Vec::new(),
-            heading_anchors: HashMap::new(),
+            outline: Arc::default(),
+            heading_anchors: Arc::default(),
         },
     })
 }
@@ -162,7 +162,7 @@ mod tests {
         let opened = read(&path, 14., 800.).unwrap();
         assert!(matches!(opened.kind, Kind::Text("C")));
         assert!(opened.parsed.outline.is_empty());
-        assert_eq!(opened.parsed.lines, [1, 129, 257]);
+        assert_eq!(opened.parsed.lines.as_slice(), [1, 129, 257]);
         let blocks = &opened.parsed.doc.blocks;
         assert!(blocks.iter().all(|b| matches!(b, Block::CodeBlock(_))));
         let Block::CodeBlock(first) = &blocks[0] else {

@@ -1,6 +1,7 @@
 //! Window-local note sessions. GPUI entities never leave the foreground thread;
 //! readers, writers and the preview parser only receive owned, immutable snapshots.
 mod actions;
+mod cache;
 mod chrome;
 mod dialogs;
 mod drafts;
@@ -191,7 +192,8 @@ pub(super) struct Workspace {
     tab_scroll: ScrollHandle,
     last_bar_width: std::cell::Cell<f32>,
     history: History,
-    pub(super) lines: Vec<usize>,
+    pub(super) lines: Arc<Vec<usize>>,
+    recent: cache::Recent,
     pub(super) busy: bool,
     pub(super) epoch: u64,
     pending_recheck: Option<PathBuf>,
@@ -280,8 +282,17 @@ pub(super) enum OpenedFile {
 
 impl OpenedFile {
     pub(super) fn read(path: &Path, font: f32, width: f32) -> io::Result<Self> {
+        Self::read_with(path, font, width, None)
+    }
+
+    pub(super) fn read_with(
+        path: &Path,
+        font: f32,
+        width: f32,
+        candidate: Option<cache::Candidate>,
+    ) -> io::Result<Self> {
         if folder::is_markdown(path) {
-            Opened::read(path, font, width).map(|note| Self::Note(Box::new(note)))
+            Opened::read_with(path, font, width, candidate).map(|note| Self::Note(Box::new(note)))
         } else {
             preview::read(path, font, width).map(|file| Self::Preview(Box::new(file)))
         }
@@ -290,6 +301,7 @@ impl OpenedFile {
 
 pub(super) struct Opened {
     parsed: LoadedDocument,
+    reuse: Option<cache::Candidate>,
     base: Snapshot,
     watch: notify::Result<FileWatch>,
     conflict: bool,
@@ -298,10 +310,28 @@ pub(super) struct Opened {
 
 impl Opened {
     pub(super) fn read(path: &Path, font: f32, width: f32) -> io::Result<Self> {
+        Self::read_with(path, font, width, None)
+    }
+
+    fn read_with(
+        path: &Path,
+        font: f32,
+        width: f32,
+        candidate: Option<cache::Candidate>,
+    ) -> io::Result<Self> {
         let watch = FileWatch::new(path);
-        let (base, parsed) = LoadedDocument::read(path, font, width)?;
+        let base = read_snapshot(path)?;
+        let (parsed, reuse) = if let Some(hit) = candidate.and_then(|c| c.reuse(&base, font, width))
+        {
+            (hit.parsed(), Some(hit))
+        } else {
+            let parsed = LoadedDocument::parse(&base.text, font, width);
+            let reuse = cache::Candidate::prepare(&base, &parsed);
+            (parsed, reuse)
+        };
         Ok(Self {
             parsed,
+            reuse,
             base,
             watch,
             conflict: false,
@@ -323,6 +353,7 @@ impl Draft {
         let parsed = LoadedDocument::parse(&self.text, font, width);
         Opened {
             parsed,
+            reuse: None,
             base: self.base,
             watch,
             conflict,
@@ -368,6 +399,10 @@ impl MdViewApp {
             return false;
         }
         self.workspace.dialog.is_none()
+    }
+
+    pub(super) fn cached_parse(&self, path: &Path) -> Option<cache::Candidate> {
+        self.workspace.recent.lookup(path)
     }
 
     pub(super) fn draft_for(&self, path: &Path, cx: &App) -> Option<Draft> {
@@ -488,7 +523,9 @@ impl MdViewApp {
             if let Some(i) = self.workspace.tabs.iter().position(|t| {
                 !t.dirty && t.path != path && Some(&t.path) != self.current_path.as_ref()
             }) {
-                retained_bytes -= self.workspace.tabs.remove(i).retained_bytes();
+                let removed = self.workspace.tabs.remove(i);
+                self.workspace.recent.update(&removed.path, None, cx);
+                retained_bytes -= removed.retained_bytes();
             } else if !is_new {
                 // A draft must always remain reachable, even after a large
                 // active note was replaced on disk.
@@ -527,11 +564,13 @@ impl MdViewApp {
         };
         let Opened {
             parsed,
+            reuse,
             base,
             watch,
             conflict,
             recovered,
         } = opened;
+        self.workspace.recent.update(&path, reuse, cx);
         let lossy = base.lossy();
         let tab = &mut self.workspace.tabs[index];
         if !tab.dirty && !tab.base.as_ref().is_some_and(|old| old.same_version(&base)) {

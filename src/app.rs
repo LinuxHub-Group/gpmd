@@ -252,7 +252,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 - **Read other files**: open TXT, source code, logs or configs as literal, searchable text. PNG, JPEG, GIF, WebP and BMP open as still images. These tabs are read-only; use **File → Reload** to refresh them. Other formats such as PDF offer **Open with Default App**.
 - **Browse a folder tree**: use **File → Open Folder…**, drop a directory or run `mdview ./docs`. Click the root to fold it. Unrelated open notes appear above the tree. Hidden and non-Markdown files are shown by default; select **Markdown Only** in **Settings → General** to filter them. Use the heading button on the right or **View → Jump to Heading** for chapters.
 - **Find in document**: press `Ctrl+F` / `Cmd+F`, then `Enter` or `Shift+Enter` to move between highlighted matches. Press `Esc` to close Find.
-- **Live reload**: saved notes refresh in place. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. Unsaved text is never silently merged. If sync software blocks a save, check the original and recovery files before trying a regular local copy.
+- **Live reload**: saved notes refresh in place. Switching back to a recent note rechecks the file before reusing parsed content. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. Unsaved text is never silently merged. If sync software blocks a save, check the original and recovery files before trying a regular local copy.
 - **Virtualized rendering** via GPUI `ListState` with visible Zed-style scrollbars so multi-megabyte documents scroll smoothly.
 - **External editor handoff**: open the active file in your preferred editor via **File → Edit in External Editor** or `Ctrl+E` / `Cmd+E`.
 - **Real text selection & copy**: drag across paragraphs, code and table cells, or Shift-click to extend. Hold near the top or bottom to scroll. Double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
@@ -725,7 +725,7 @@ pub struct MdViewApp {
     current_path: Option<PathBuf>,
     workspace: Workspace,
     outline: Arc<Vec<OutlineEntry>>,
-    heading_anchors: HashMap<String, usize>,
+    heading_anchors: Arc<HashMap<String, usize>>,
     list_state: ListState,
     estimated_item_height: f32,
     outline_scroll: UniformListScrollHandle,
@@ -763,12 +763,13 @@ pub struct MdViewApp {
     _copy_feedback_task: Option<Task<()>>,
 }
 
+#[derive(Clone)]
 struct LoadedDocument {
-    doc: Document,
-    outline: Vec<OutlineEntry>,
-    heading_anchors: HashMap<String, usize>,
+    doc: Arc<Document>,
+    outline: Arc<Vec<OutlineEntry>>,
+    heading_anchors: Arc<HashMap<String, usize>>,
     estimated_item_height: f32,
-    lines: Vec<usize>,
+    lines: Arc<Vec<usize>>,
 }
 
 impl LoadedDocument {
@@ -783,11 +784,11 @@ impl LoadedDocument {
         let (outline, heading_anchors) = build_outline(&doc);
         let estimated_item_height = doc.estimate_mean_block_height(font_size, max_width);
         Self {
-            doc,
-            outline,
-            heading_anchors,
+            doc: Arc::new(doc),
+            outline: Arc::new(outline),
+            heading_anchors: Arc::new(heading_anchors),
             estimated_item_height,
-            lines,
+            lines: Arc::new(lines),
         }
     }
 }
@@ -876,7 +877,7 @@ impl MdViewApp {
             current_path: None,
             workspace: Workspace::default(),
             outline: Arc::new(outline),
-            heading_anchors,
+            heading_anchors: Arc::new(heading_anchors),
             list_state,
             estimated_item_height,
             outline_scroll: UniformListScrollHandle::new(),
@@ -955,6 +956,11 @@ impl MdViewApp {
         }
         let path = workspace::note_path(path);
         let draft = self.draft_for(&path, cx);
+        let cached = if draft.is_some() || matches!(navigation, Navigation::Reload) {
+            None
+        } else {
+            self.cached_parse(&path)
+        };
         self.load_generation = self.load_generation.wrapping_add(1);
         let gen = self.load_generation;
         self.loading = true;
@@ -998,7 +1004,7 @@ impl MdViewApp {
                             "Not a regular file",
                         ));
                     }
-                    workspace::OpenedFile::read(&path_for_bg, font_size, max_width)
+                    workspace::OpenedFile::read_with(&path_for_bg, font_size, max_width, cached)
                         .map(OpenOutcome::File)
                 })
                 .await;
@@ -1175,9 +1181,9 @@ impl MdViewApp {
         self.workspace.lines = loaded.lines;
         self.estimated_item_height = estimated_h;
 
-        let old_outline = std::mem::replace(&mut self.outline, Arc::new(loaded.outline));
+        let old_outline = std::mem::replace(&mut self.outline, loaded.outline);
         let old_anchors = std::mem::replace(&mut self.heading_anchors, loaded.heading_anchors);
-        let old_doc = std::mem::replace(&mut self.document, Arc::new(loaded.doc));
+        let old_doc = std::mem::replace(&mut self.document, loaded.doc);
 
         // Drop previous large document structures off the UI thread so switching files stays instant.
         if old_doc.blocks.len() > 256 || old_outline.len() > 256 {

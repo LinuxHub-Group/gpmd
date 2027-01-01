@@ -457,6 +457,7 @@ impl MdViewApp {
             return;
         };
         self.workspace.tabs.remove(ix);
+        self.workspace.recent.update(path, None, cx);
         if self.current_path.as_deref() == Some(path) {
             // A failed read of the next note must not leave the closed note editable.
             self.workspace.preview_task = None;
