@@ -19,6 +19,7 @@ use gpui::{
 };
 use mdview::config::{AppConfig, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use mdview::editor::{detected_editors, DetectedEditor};
+use mdview::i18n::{LanguagePreference, Locale};
 use mdview::keybindings::{canonical_from_parts, KeyAction};
 use mdview::theme::{Rgb, Theme, ThemeMode, ThemePreference};
 
@@ -754,6 +755,7 @@ pub struct SettingsCallbacks {
     pub on_close: SettingsAction,
     pub on_select_tab: SettingsCallback<SettingsTab>,
     pub on_select_theme: SettingsCallback<ThemePreference>,
+    pub on_select_language: SettingsCallback<LanguagePreference>,
     pub on_set_content_width: SettingsCallback<f32>,
     pub on_set_font_size: SettingsCallback<f32>,
     pub on_zoom_in: SettingsAction,
@@ -943,14 +945,17 @@ pub fn render_settings_modal(
     callbacks: SettingsCallbacks,
 ) -> AnyElement {
     let chrome = theme.chrome;
+    let locale = config.language.resolve();
     let on_close_backdrop = Rc::clone(&callbacks.on_close);
     let on_close_header = Rc::clone(&callbacks.on_close);
 
     let body_content = match state.active_tab {
-        SettingsTab::Appearance => render_appearance_tab(config, theme, system_mode, &callbacks),
-        SettingsTab::Typography => render_typography_tab(state, config, theme, &callbacks),
-        SettingsTab::General => render_general_tab(state, config, theme, &callbacks),
-        SettingsTab::Shortcuts => render_shortcuts_tab(state, config, theme, &callbacks),
+        SettingsTab::Appearance => {
+            render_appearance_tab(config, theme, system_mode, locale, &callbacks)
+        }
+        SettingsTab::Typography => render_typography_tab(state, config, theme, locale, &callbacks),
+        SettingsTab::General => render_general_tab(state, config, theme, locale, &callbacks),
+        SettingsTab::Shortcuts => render_shortcuts_tab(state, config, theme, locale, &callbacks),
     };
 
     let modal_shadows = vec![
@@ -1012,7 +1017,7 @@ pub fn render_settings_modal(
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
                 })
-                .child(render_modal_header(theme, on_close_header))
+                .child(render_modal_header(theme, locale, on_close_header))
                 .child(
                     div()
                         .flex_1()
@@ -1020,7 +1025,7 @@ pub fn render_settings_modal(
                         .w_full()
                         .flex()
                         .overflow_hidden()
-                        .child(render_sidebar(state.active_tab, theme, &callbacks))
+                        .child(render_sidebar(state.active_tab, theme, locale, &callbacks))
                         .child(
                             div()
                                 .flex_1()
@@ -1038,8 +1043,9 @@ pub fn render_settings_modal(
         .into_any_element()
 }
 
-fn render_modal_header(theme: Theme, on_close: SettingsAction) -> AnyElement {
+fn render_modal_header(theme: Theme, locale: Locale, on_close: SettingsAction) -> AnyElement {
     let chrome = theme.chrome;
+    let t = locale.strings();
 
     div()
         .w_full()
@@ -1059,7 +1065,7 @@ fn render_modal_header(theme: Theme, on_close: SettingsAction) -> AnyElement {
                 .text_size(px(13.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(hsla_rgb(chrome.text))
-                .child("Settings"),
+                .child(t.settings_title),
         )
         .child(
             div()
@@ -1082,24 +1088,26 @@ fn render_modal_header(theme: Theme, on_close: SettingsAction) -> AnyElement {
 fn render_sidebar(
     active_tab: SettingsTab,
     theme: Theme,
+    locale: Locale,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
     let chrome = theme.chrome;
-    const TABS: [(&str, &str, SettingsTab); 4] = [
+    let t = locale.strings();
+    let tabs: [(&str, &str, SettingsTab); 4] = [
         (
             "settings-nav-appearance",
-            "Appearance",
+            t.tab_appearance,
             SettingsTab::Appearance,
         ),
         (
             "settings-nav-typography",
-            "Typography",
+            t.tab_typography,
             SettingsTab::Typography,
         ),
-        ("settings-nav-general", "General", SettingsTab::General),
+        ("settings-nav-general", t.tab_general, SettingsTab::General),
         (
             "settings-nav-shortcuts",
-            "Shortcuts",
+            t.tab_shortcuts,
             SettingsTab::Shortcuts,
         ),
     ];
@@ -1122,7 +1130,7 @@ fn render_sidebar(
                 .flex()
                 .flex_col()
                 .gap(px(2.))
-                .children(TABS.into_iter().map(|(id, label, tab)| {
+                .children(tabs.into_iter().map(|(id, label, tab)| {
                     let active = active_tab == tab;
                     let on_select = Rc::clone(&callbacks.on_select_tab);
 
@@ -1188,7 +1196,7 @@ fn render_sidebar(
                 .border_color(hsla_rgb(chrome.border_subtle))
                 .text_size(px(10.5))
                 .text_color(hsla_rgba(chrome.text_muted, 0xCC))
-                .child("Saved automatically"),
+                .child(t.settings_saved_auto),
         )
         .into_any_element()
 }
@@ -1201,16 +1209,14 @@ fn render_appearance_tab(
     config: &AppConfig,
     theme: Theme,
     system_mode: ThemeMode,
+    locale: Locale,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
+    let t = locale.strings();
     tab_scroll_pane("settings-appearance-scroll")
-        .child(tab_header(
-            "Appearance",
-            "Choose a GitHub palette and comfortable reading column width.",
-            theme,
-        ))
+        .child(tab_header(t.tab_appearance, t.appearance_subtitle, theme))
         .child(section_group(
-            "THEME",
+            t.section_theme,
             theme,
             div()
                 .w_full()
@@ -1218,11 +1224,7 @@ fn render_appearance_tab(
                 .flex()
                 .flex_col()
                 .gap(px(10.))
-                .child(setting_label(
-                    "Color Theme",
-                    "Choose a fixed palette or follow your system appearance.",
-                    theme,
-                ))
+                .child(setting_label(t.color_theme_title, t.color_theme_desc, theme))
                 .child(
                     div().w_full().flex().gap(px(10.)).children(
                         [
@@ -1237,6 +1239,7 @@ fn render_appearance_tab(
                                 Theme::for_mode(preference.resolve(system_mode)),
                                 config.theme_mode == preference,
                                 theme,
+                                locale,
                                 Rc::clone(&callbacks.on_select_theme),
                             )
                         }),
@@ -1244,7 +1247,7 @@ fn render_appearance_tab(
                 ),
         ))
         .child(section_group(
-            "LAYOUT",
+            t.section_layout,
             theme,
             div()
                 .w_full()
@@ -1252,6 +1255,7 @@ fn render_appearance_tab(
                 .child(render_column_width_picker(
                     config.content_max_width,
                     theme,
+                    locale,
                     Rc::clone(&callbacks.on_set_content_width),
                 )),
         ))
@@ -1263,16 +1267,26 @@ fn render_theme_preview_card(
     preview: Theme,
     selected: bool,
     host_theme: Theme,
+    locale: Locale,
     on_select: SettingsCallback<ThemePreference>,
 ) -> AnyElement {
+    let t = locale.strings();
     let (id, title, subtitle) = match preference {
-        ThemePreference::Fixed(ThemeMode::Dark) => {
-            ("settings-theme-card-dark", "Dark", "GitHub Dark")
-        }
-        ThemePreference::Fixed(ThemeMode::Light) => {
-            ("settings-theme-card-light", "Light", "GitHub Light")
-        }
-        ThemePreference::System => ("settings-theme-card-system", "System", "Automatic"),
+        ThemePreference::Fixed(ThemeMode::Dark) => (
+            "settings-theme-card-dark",
+            t.theme_card_dark,
+            t.theme_github_dark,
+        ),
+        ThemePreference::Fixed(ThemeMode::Light) => (
+            "settings-theme-card-light",
+            t.theme_card_light,
+            t.theme_github_light,
+        ),
+        ThemePreference::System => (
+            "settings-theme-card-system",
+            t.theme_card_system,
+            t.theme_card_auto_sub,
+        ),
     };
     let chrome = host_theme.chrome;
     let p_chrome = preview.chrome;
@@ -1436,9 +1450,17 @@ fn render_theme_preview_card(
 fn render_column_width_picker(
     current_width: f32,
     theme: Theme,
+    locale: Locale,
     on_set_width: SettingsCallback<f32>,
 ) -> AnyElement {
     let chrome = theme.chrome;
+    let t = locale.strings();
+    let width_labels = [
+        t.width_compact,
+        t.width_standard,
+        t.width_wide,
+        t.width_full,
+    ];
 
     div()
         .w_full()
@@ -1446,16 +1468,13 @@ fn render_column_width_picker(
         .flex_col()
         .gap(px(10.))
         .child(setting_row(
-            setting_label(
-                "Reading Column Width",
-                "Maximum content width for centered Markdown prose and tables.",
-                theme,
-            ),
+            setting_label(t.reading_width_title, t.reading_width_desc, theme),
             badge_pill(format!("{} px", current_width.round() as i32), theme),
         ))
         .child(
             segmented_group(theme).children(COLUMN_WIDTH_PRESETS.iter().enumerate().map(
-                |(ix, &(label, width_text, width_px))| {
+                |(ix, &(_, width_text, width_px))| {
+                    let label = width_labels[ix];
                     let active = (current_width - width_px).abs() < 1.0;
                     let on_click = Rc::clone(&on_set_width);
 
@@ -1529,40 +1548,38 @@ fn render_typography_tab(
     state: &SettingsState,
     config: &AppConfig,
     theme: Theme,
+    locale: Locale,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
+    let t = locale.strings();
     if let Some(target) = state.active_picker {
-        return render_font_picker_view(state, config, theme, target, callbacks);
+        return render_font_picker_view(state, config, theme, locale, target, callbacks);
     }
 
     let body_display = if config.body_font.trim().is_empty() {
-        format!("System Default ({})", state.default_ui_fallback)
+        locale.fmt_system_default_font(&state.default_ui_fallback)
     } else {
         config.body_font.clone()
     };
     let mono_display = if config.mono_font.trim().is_empty() {
-        format!("System Default ({})", state.default_mono_fallback)
+        locale.fmt_system_default_font(&state.default_mono_fallback)
     } else {
         config.mono_font.clone()
     };
 
     tab_scroll_pane("settings-typography-scroll")
-        .child(tab_header(
-            "Typography",
-            "Tune prose scale and choose installed Display and Monospace fonts.",
-            theme,
-        ))
-        .child(render_live_typography_preview(state, config, theme))
+        .child(tab_header(t.tab_typography, t.typography_subtitle, theme))
+        .child(render_live_typography_preview(state, config, theme, locale))
         .child(section_group(
-            "SCALE",
+            t.section_scale,
             theme,
             div()
                 .w_full()
                 .p(px(12.))
-                .child(render_font_size_section(config, theme, callbacks)),
+                .child(render_font_size_section(config, theme, locale, callbacks)),
         ))
         .child(section_group(
-            "FONT FAMILIES",
+            t.section_font_families,
             theme,
             div()
                 .w_full()
@@ -1571,13 +1588,14 @@ fn render_typography_tab(
                 .child(render_font_family_row(
                     "settings-pick-body-font",
                     "settings-reset-body-font",
-                    "Display Font",
-                    "Prose paragraphs, lists, tables, and headings",
+                    t.display_font_title,
+                    t.display_font_desc,
                     &body_display,
                     state.effective_body_font(config),
                     !config.body_font.trim().is_empty(),
                     FontPickerTarget::Body,
                     theme,
+                    locale,
                     Rc::clone(&callbacks.on_open_font_picker),
                     Rc::clone(&callbacks.on_select_body_font),
                 ))
@@ -1585,13 +1603,14 @@ fn render_typography_tab(
                 .child(render_font_family_row(
                     "settings-pick-mono-font",
                     "settings-reset-mono-font",
-                    "Code Monospace Font",
-                    "Fenced code blocks and inline code spans",
+                    t.mono_font_title,
+                    t.mono_font_desc,
                     &mono_display,
                     state.effective_mono_font(config),
                     !config.mono_font.trim().is_empty(),
                     FontPickerTarget::Mono,
                     theme,
+                    locale,
                     Rc::clone(&callbacks.on_open_font_picker),
                     Rc::clone(&callbacks.on_select_mono_font),
                 )),
@@ -1603,7 +1622,9 @@ fn render_live_typography_preview(
     state: &SettingsState,
     config: &AppConfig,
     theme: Theme,
+    locale: Locale,
 ) -> AnyElement {
+    let t = locale.strings();
     let md = theme.markdown;
     let syn = theme.syntax;
     let body_font = state.effective_body_font(config);
@@ -1644,9 +1665,9 @@ fn render_live_typography_preview(
                         .text_size(px(heading_px))
                         .font_weight(FontWeight::BOLD)
                         .text_color(hsla_rgb(md.text))
-                        .child("Heading Preview"),
+                        .child(t.preview_heading),
                 )
-                .child(badge_pill("LIVE", theme)),
+                .child(badge_pill(t.preview_live, theme)),
         )
         .child(
             div()
@@ -1658,7 +1679,7 @@ fn render_live_typography_preview(
                 .font_family(body_font)
                 .text_size(px(body_px))
                 .text_color(hsla_rgb(md.text))
-                .child("Body text with")
+                .child(t.preview_body_prefix)
                 .child(
                     div()
                         .px(px(5.))
@@ -1670,7 +1691,7 @@ fn render_live_typography_preview(
                         .text_color(hsla_rgb(md.inline_code_text))
                         .child("inline_code"),
                 )
-                .child("& 中文排版效果"),
+                .child(t.preview_body_suffix),
         )
         .child(
             div()
@@ -1709,9 +1730,11 @@ fn render_live_typography_preview(
 fn render_font_size_section(
     config: &AppConfig,
     theme: Theme,
+    locale: Locale,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
     let chrome = theme.chrome;
+    let t = locale.strings();
     let can_zoom_out = config.font_size > MIN_FONT_SIZE + 0.01;
     let can_zoom_in = config.font_size < MAX_FONT_SIZE - 0.01;
     let is_default = (config.font_size - DEFAULT_FONT_SIZE).abs() < 0.01;
@@ -1727,11 +1750,7 @@ fn render_font_size_section(
         .flex_col()
         .gap(px(10.))
         .child(setting_row(
-            setting_label(
-                "Base Font Size",
-                "Scales document prose, headings, and code proportionally.",
-                theme,
-            ),
+            setting_label(t.base_font_size_title, t.base_font_size_desc, theme),
             div()
                 .flex_shrink_0()
                 .flex()
@@ -1773,7 +1792,7 @@ fn render_font_size_section(
                 ))
                 .child(control_btn(
                     "settings-font-reset",
-                    "Reset",
+                    t.reset,
                     !is_default,
                     false,
                     false,
@@ -1792,7 +1811,7 @@ fn render_font_size_section(
                     div()
                         .text_size(px(11.))
                         .text_color(hsla_rgb(chrome.text_muted))
-                        .child("Quick presets"),
+                        .child(t.quick_presets),
                 )
                 .child(
                     segmented_group(theme).children(FONT_SIZE_PRESETS.iter().enumerate().map(
@@ -1825,10 +1844,12 @@ fn render_font_family_row(
     has_override: bool,
     target: FontPickerTarget,
     theme: Theme,
+    locale: Locale,
     on_open_picker: SettingsCallback<Option<FontPickerTarget>>,
     on_reset_font: SettingsCallback<String>,
 ) -> AnyElement {
     let chrome = theme.chrome;
+    let t = locale.strings();
 
     div()
         .w_full()
@@ -1873,7 +1894,7 @@ fn render_font_family_row(
                 .when(has_override, |el| {
                     el.child(control_btn(
                         reset_id,
-                        "Reset",
+                        t.reset,
                         true,
                         false,
                         false,
@@ -1883,7 +1904,7 @@ fn render_font_family_row(
                 })
                 .child(control_btn(
                     pick_id,
-                    "Change…",
+                    t.change_ellipsis,
                     true,
                     true,
                     false,
@@ -1898,20 +1919,22 @@ fn render_font_picker_view(
     state: &SettingsState,
     config: &AppConfig,
     theme: Theme,
+    locale: Locale,
     target: FontPickerTarget,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
     let chrome = theme.chrome;
+    let t = locale.strings();
 
     let (title, selected_font, fonts_source, total_count, scroll_handle, default_hint) =
         match target {
             FontPickerTarget::Body => (
-                "Display Font",
+                t.display_font_title,
                 config.body_font.clone(),
                 Arc::clone(&state.filtered_body),
                 state.all_fonts.len(),
                 &state.body_scroll,
-                format!("Auto · {}", state.default_ui_fallback),
+                locale.fmt_auto_font(&state.default_ui_fallback),
             ),
             FontPickerTarget::Mono => {
                 let total = if state.show_all_for_mono || state.mono_fonts.is_empty() {
@@ -1920,12 +1943,12 @@ fn render_font_picker_view(
                     state.mono_fonts.len()
                 };
                 (
-                    "Code Monospace Font",
+                    t.mono_font_title,
                     config.mono_font.clone(),
                     Arc::clone(&state.filtered_mono),
                     total,
                     &state.mono_scroll,
-                    format!("Auto · {}", state.default_mono_fallback),
+                    locale.fmt_auto_font(&state.default_mono_fallback),
                 )
             }
         };
@@ -1951,6 +1974,7 @@ fn render_font_picker_view(
 
     let fonts_for_list = Arc::clone(&fonts_source);
     let default_hint_for_list = default_hint.clone();
+    let system_default_label = t.system_default;
     let list_id = match target {
         FontPickerTarget::Body => "settings-body-font-list",
         FontPickerTarget::Mono => "settings-mono-font-list",
@@ -1966,7 +1990,7 @@ fn render_font_picker_view(
                     fonts_for_list.get(ix - 1).cloned().unwrap_or_default()
                 };
                 let display = if is_default {
-                    "System Default".to_string()
+                    system_default_label.to_string()
                 } else {
                     font_name.clone()
                 };
@@ -2070,10 +2094,7 @@ fn render_font_picker_view(
     .size_full();
 
     let (live_sample_family, live_sample_text) = match target {
-        FontPickerTarget::Body => (
-            state.effective_body_font(config),
-            "The quick brown fox jumps over the lazy dog · 中文排版效果",
-        ),
+        FontPickerTarget::Body => (state.effective_body_font(config), t.font_sample_prose),
         FontPickerTarget::Mono => (
             state.effective_mono_font(config),
             "fn parse(src: &str) -> Result<Doc, Error> { Ok(doc) }",
@@ -2105,7 +2126,7 @@ fn render_font_picker_view(
                         .gap(px(8.))
                         .child(control_btn(
                             "settings-font-picker-back",
-                            "← Back",
+                            t.back_with_arrow,
                             true,
                             false,
                             false,
@@ -2128,7 +2149,7 @@ fn render_font_picker_view(
                         .when(has_override, |el| {
                             el.child(control_btn(
                                 "settings-picker-reset-default",
-                                "Reset",
+                                t.reset,
                                 true,
                                 false,
                                 false,
@@ -2140,7 +2161,7 @@ fn render_font_picker_view(
                             segmented_group(theme)
                                 .child(segment_btn(
                                     "settings-picker-switch-body",
-                                    "Display",
+                                    t.font_tab_display,
                                     target == FontPickerTarget::Body,
                                     theme,
                                     move |window, cx| {
@@ -2149,7 +2170,7 @@ fn render_font_picker_view(
                                 ))
                                 .child(segment_btn(
                                     "settings-picker-switch-mono",
-                                    "Code",
+                                    t.font_tab_code,
                                     target == FontPickerTarget::Mono,
                                     theme,
                                     move |window, cx| {
@@ -2224,7 +2245,7 @@ fn render_font_picker_view(
                                     chrome.text
                                 }))
                                 .child(if search_query.is_empty() {
-                                    "Search installed fonts…".to_string()
+                                    t.search_fonts_placeholder.to_string()
                                 } else {
                                     search_query.clone()
                                 })
@@ -2272,7 +2293,7 @@ fn render_font_picker_view(
                             .flex_shrink_0()
                             .child(segment_btn(
                                 "settings-mono-filter-only",
-                                "Monospace only",
+                                t.monospace_only,
                                 !show_all_for_mono,
                                 theme,
                                 move |window, cx| {
@@ -2283,7 +2304,7 @@ fn render_font_picker_view(
                             ))
                             .child(segment_btn(
                                 "settings-mono-filter-all",
-                                "All fonts",
+                                t.all_fonts,
                                 show_all_for_mono,
                                 theme,
                                 move |window, cx| {
@@ -2320,8 +2341,10 @@ fn render_general_tab(
     state: &SettingsState,
     config: &AppConfig,
     theme: Theme,
+    locale: Locale,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
+    let t = locale.strings();
     let on_scroll = Rc::clone(&callbacks.on_toggle_code_wrap);
     let on_wrap = Rc::clone(&callbacks.on_toggle_code_wrap);
     let on_math_on = Rc::clone(&callbacks.on_toggle_render_math);
@@ -2332,13 +2355,17 @@ fn render_general_tab(
     let on_files_all = Rc::clone(&callbacks.on_toggle_show_all_files);
 
     tab_scroll_pane("settings-general-scroll")
-        .child(tab_header(
-            "General",
-            "Configure your external editor, rendering options, and file browser.",
+        .child(tab_header(t.tab_general, t.general_subtitle, theme))
+        .child(section_group(
+            t.section_language,
             theme,
+            div()
+                .w_full()
+                .p(px(12.))
+                .child(render_language_section(config, theme, locale, callbacks)),
         ))
         .child(section_group(
-            "EXTERNAL EDITOR",
+            t.section_external_editor,
             theme,
             div()
                 .w_full()
@@ -2348,30 +2375,27 @@ fn render_general_tab(
                     config,
                     detected_editors(),
                     theme,
+                    locale,
                     callbacks,
                 )),
         ))
         .child(section_group(
-            "FILE BROWSER",
+            t.section_file_browser,
             theme,
             div().w_full().px(px(12.)).py(px(10.)).child(setting_row(
-                setting_label(
-                    "Show All Files",
-                    "Display non-Markdown and hidden files in the Files sidebar.",
-                    theme,
-                ),
+                setting_label(t.show_all_files_title, t.show_all_files_desc, theme),
                 segmented_group(theme)
                     .flex_shrink_0()
                     .child(segment_btn(
                         "settings-files-md-only",
-                        "Markdown Only",
+                        t.markdown_only,
                         !config.show_all_files,
                         theme,
                         move |window, cx| on_files_md(false, window, cx),
                     ))
                     .child(segment_btn(
                         "settings-files-show-all",
-                        "Show All",
+                        t.show_all,
                         config.show_all_files,
                         theme,
                         move |window, cx| on_files_all(true, window, cx),
@@ -2379,7 +2403,7 @@ fn render_general_tab(
             )),
         ))
         .child(section_group(
-            "RENDERING",
+            t.section_rendering,
             theme,
             div()
                 .w_full()
@@ -2387,23 +2411,19 @@ fn render_general_tab(
                 .flex_col()
                 .child(
                     div().w_full().px(px(12.)).py(px(10.)).child(setting_row(
-                        setting_label(
-                            "Code Block Line Wrapping",
-                            "Wrap long code lines instead of showing a horizontal scrollbar.",
-                            theme,
-                        ),
+                        setting_label(t.code_wrap_title, t.code_wrap_desc, theme),
                         segmented_group(theme)
                             .flex_shrink_0()
                             .child(segment_btn(
                                 "settings-code-wrap-scroll",
-                                "Horizontal Scroll",
+                                t.horizontal_scroll,
                                 !config.code_wrap,
                                 theme,
                                 move |window, cx| on_scroll(false, window, cx),
                             ))
                             .child(segment_btn(
                                 "settings-code-wrap-soft",
-                                "Soft Wrap",
+                                t.soft_wrap,
                                 config.code_wrap,
                                 theme,
                                 move |window, cx| on_wrap(true, window, cx),
@@ -2413,23 +2433,19 @@ fn render_general_tab(
                 .child(hairline_divider(theme))
                 .child(
                     div().w_full().px(px(12.)).py(px(10.)).child(setting_row(
-                        setting_label(
-                            "LaTeX Math",
-                            "Typeset inline $...$ and display $$...$$ equations with RaTeX.",
-                            theme,
-                        ),
+                        setting_label(t.latex_math_title, t.latex_math_desc, theme),
                         segmented_group(theme)
                             .flex_shrink_0()
                             .child(segment_btn(
                                 "settings-render-math-on",
-                                "Rendered",
+                                t.rendered,
                                 config.render_math,
                                 theme,
                                 move |window, cx| on_math_on(true, window, cx),
                             ))
                             .child(segment_btn(
                                 "settings-render-math-off",
-                                "Raw Source",
+                                t.raw_source,
                                 !config.render_math,
                                 theme,
                                 move |window, cx| on_math_off(false, window, cx),
@@ -2439,23 +2455,19 @@ fn render_general_tab(
                 .child(hairline_divider(theme))
                 .child(
                     div().w_full().px(px(12.)).py(px(10.)).child(setting_row(
-                        setting_label(
-                            "Mermaid Diagrams",
-                            "Render ```mermaid fenced blocks as vector-rasterized diagrams.",
-                            theme,
-                        ),
+                        setting_label(t.mermaid_title, t.mermaid_desc, theme),
                         segmented_group(theme)
                             .flex_shrink_0()
                             .child(segment_btn(
                                 "settings-render-mermaid-on",
-                                "Rendered",
+                                t.rendered,
                                 config.render_mermaid,
                                 theme,
                                 move |window, cx| on_mermaid_on(true, window, cx),
                             ))
                             .child(segment_btn(
                                 "settings-render-mermaid-off",
-                                "Raw Source",
+                                t.raw_source,
                                 !config.render_mermaid,
                                 theme,
                                 move |window, cx| on_mermaid_off(false, window, cx),
@@ -2466,14 +2478,102 @@ fn render_general_tab(
         .into_any_element()
 }
 
+fn render_language_section(
+    config: &AppConfig,
+    theme: Theme,
+    locale: Locale,
+    callbacks: &SettingsCallbacks,
+) -> AnyElement {
+    let chrome = theme.chrome;
+    let t = locale.strings();
+    let badge_text = match config.language {
+        LanguagePreference::Auto => format!("{} · {}", t.language_auto, locale.native_name()),
+        LanguagePreference::Fixed(loc) => loc.native_name().to_string(),
+    };
+
+    let chips = div().w_full().flex().flex_wrap().gap(px(6.)).children(
+        LanguagePreference::ALL.iter().enumerate().map(|(ix, &pref)| {
+            let active = config.language == pref;
+            let on_pick = Rc::clone(&callbacks.on_select_language);
+            let label = match pref {
+                LanguagePreference::Auto => t.language_auto,
+                LanguagePreference::Fixed(loc) => loc.native_name(),
+            };
+
+            div()
+                .id(SharedString::from(format!("settings-lang-chip-{ix}")))
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(RADIUS_CONTROL))
+                .border_1()
+                .border_color(hsla_rgb(if active {
+                    chrome.accent
+                } else {
+                    chrome.border_subtle
+                }))
+                .bg(hsla_rgb(if active {
+                    chrome.active_bg
+                } else {
+                    chrome.panel_bg
+                }))
+                .cursor_pointer()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .text_size(px(12.))
+                .font_weight(if active {
+                    FontWeight::SEMIBOLD
+                } else {
+                    FontWeight::MEDIUM
+                })
+                .text_color(hsla_rgb(if active {
+                    chrome.text
+                } else {
+                    chrome.text_muted
+                }))
+                .hover(move |s| {
+                    s.bg(hsla_rgb(if active {
+                        chrome.active_bg
+                    } else {
+                        chrome.hover_bg
+                    }))
+                    .text_color(hsla_rgb(chrome.text))
+                })
+                .on_click(move |_, window, cx| on_pick(pref, window, cx))
+                .child(label)
+                .when(active, |el| {
+                    el.child(icon_svg(Icon::Check, 10., hsla_rgb(chrome.accent)))
+                })
+        }),
+    );
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .gap(px(10.))
+        .child(setting_row(
+            setting_label(
+                t.interface_language_title,
+                t.interface_language_desc,
+                theme,
+            ),
+            badge_pill(badge_text, theme),
+        ))
+        .child(chips)
+        .into_any_element()
+}
+
 fn render_external_editor_section(
     state: &SettingsState,
     config: &AppConfig,
     editors: &[DetectedEditor],
     theme: Theme,
+    locale: Locale,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
     let chrome = theme.chrome;
+    let t = locale.strings();
     let mono_font = state.effective_mono_font(config);
     let configured = config.editor_command.trim();
     let is_auto = configured.is_empty();
@@ -2491,8 +2591,8 @@ fn render_external_editor_section(
     let mut chips = div().w_full().flex().flex_wrap().gap(px(6.));
     chips = chips.child(render_editor_chip(
         "settings-editor-chip-auto",
-        "Auto",
-        "System text editor",
+        t.editor_auto,
+        t.editor_system_text,
         is_auto,
         theme,
         move |window, cx| on_select_auto(String::new(), window, cx),
@@ -2523,16 +2623,12 @@ fn render_external_editor_section(
         .flex_col()
         .gap(px(10.))
         .child(setting_row(
-            setting_label(
-                "External Editor",
-                "Application launched by the titlebar Edit button or Edit shortcut.",
-                theme,
-            ),
+            setting_label(t.external_editor_title, t.external_editor_desc, theme),
             badge_pill(
                 if is_auto {
-                    "Auto".to_string()
+                    t.editor_auto.to_string()
                 } else {
-                    "Custom".to_string()
+                    t.editor_custom.to_string()
                 },
                 theme,
             ),
@@ -2556,13 +2652,13 @@ fn render_external_editor_section(
                                 .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(hsla_rgb(chrome.text))
-                                .child("Custom Command"),
+                                .child(t.custom_command),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
                                 .text_color(hsla_rgb(chrome.text_muted))
-                                .child("Press Enter or click Apply to save"),
+                                .child(t.custom_command_apply_hint),
                         ),
                 )
                 .child(
@@ -2600,7 +2696,7 @@ fn render_external_editor_section(
                                 .child(if draft.is_empty() && !focused {
                                     div()
                                         .text_color(hsla_rgb(chrome.text_muted))
-                                        .child("e.g. code --reuse-window {file}")
+                                        .child(t.custom_command_placeholder)
                                         .into_any_element()
                                 } else {
                                     div()
@@ -2624,7 +2720,7 @@ fn render_external_editor_section(
                         )
                         .child(control_btn(
                             "settings-editor-apply",
-                            "Apply",
+                            t.apply,
                             draft_dirty,
                             true,
                             false,
@@ -2633,7 +2729,7 @@ fn render_external_editor_section(
                         ))
                         .child(control_btn(
                             "settings-editor-test",
-                            "Test",
+                            t.test_btn,
                             true,
                             false,
                             false,
@@ -2642,7 +2738,7 @@ fn render_external_editor_section(
                         ))
                         .child(control_btn(
                             "settings-editor-reset",
-                            "Reset",
+                            t.reset,
                             !is_auto || !draft.is_empty(),
                             false,
                             false,
@@ -2654,9 +2750,7 @@ fn render_external_editor_section(
                     div()
                         .text_size(px(10.5))
                         .text_color(hsla_rgb(chrome.text_muted))
-                        .child(
-                            "Use {file} to place the document path, or omit it to append automatically. Leave empty for Auto mode.",
-                        ),
+                        .child(t.custom_command_help),
                 )
                 .when_some(state.editor_feedback.as_ref(), |el, fb| {
                     let accent = if fb.ok {
@@ -2751,9 +2845,11 @@ fn render_shortcuts_tab(
     state: &SettingsState,
     config: &AppConfig,
     theme: Theme,
+    locale: Locale,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
     let chrome = theme.chrome;
+    let t = locale.strings();
     let mono_font = state.effective_mono_font(config);
     let has_overrides = config.keybindings.has_any_overrides();
     let on_reset_all = Rc::clone(&callbacks.on_reset_all_shortcuts);
@@ -2763,22 +2859,21 @@ fn render_shortcuts_tab(
         .all_conflicts(cfg!(target_os = "macos"));
     let banner_message = state.shortcut_warning.clone().or_else(|| {
         config_conflicts.first().map(|&(a, b)| {
-            format!(
-                "Conflict: \"{}\" and \"{}\" share {}",
-                a.label(),
-                b.label(),
-                config.keybindings.display(a)
+            locale.fmt_shortcut_conflict(
+                locale.action_label(a),
+                locale.action_label(b),
+                &config.keybindings.display(a),
             )
         })
     });
 
     tab_scroll_pane("settings-shortcuts-scroll")
         .child(tab_header_with_action(
-            "Shortcuts",
-            "Click a shortcut to rebind. Press Esc to cancel or Backspace to reset.",
+            t.tab_shortcuts,
+            t.shortcuts_subtitle,
             control_btn(
                 "settings-shortcuts-reset-all",
-                "Reset All",
+                t.reset_all,
                 has_overrides,
                 false,
                 false,
@@ -2808,6 +2903,7 @@ fn render_shortcuts_tab(
             config,
             mono_font,
             theme,
+            locale,
             callbacks,
         ))
         .into_any_element()
@@ -2818,9 +2914,11 @@ fn render_customizable_shortcuts_table(
     config: &AppConfig,
     mono_font: SharedString,
     theme: Theme,
+    locale: Locale,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
     let chrome = theme.chrome;
+    let t = locale.strings();
     let total = KeyAction::ALL.len();
 
     div()
@@ -2845,8 +2943,8 @@ fn render_customizable_shortcuts_table(
                 .text_size(px(10.5))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(hsla_rgb(chrome.text_muted))
-                .child("ACTION")
-                .child("SHORTCUT"),
+                .child(t.col_action)
+                .child(t.col_shortcut),
         )
         .children(KeyAction::ALL.iter().enumerate().map(|(ix, &action)| {
             let is_last = ix + 1 == total;
@@ -2900,7 +2998,7 @@ fn render_customizable_shortcuts_table(
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(hsla_rgb(chrome.accent))
-                        .child("Press shortcut…")
+                        .child(t.press_shortcut)
                         .into_any_element()
                 } else {
                     render_keycap_combo(&parts, mono_font.clone(), theme)
@@ -2946,7 +3044,7 @@ fn render_customizable_shortcuts_table(
                             div()
                                 .text_size(px(12.5))
                                 .text_color(hsla_rgb(chrome.text))
-                                .child(action.label()),
+                                .child(locale.action_label(action)),
                         )
                         .when(is_overridden, |el| {
                             el.child(

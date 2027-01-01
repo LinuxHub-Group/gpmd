@@ -82,11 +82,18 @@ enum DirState {
     Failed(String),
 }
 
+enum NoticeKind {
+    Loading,
+    Empty,
+    NoMarkdown,
+    Failed(SharedString),
+}
+
 enum RowKind {
     Directory { expanded: bool },
     MarkdownFile,
     OtherFile,
-    Notice(SharedString),
+    Notice(NoticeKind),
 }
 
 struct VisibleRow {
@@ -175,9 +182,9 @@ fn build_visible_rows(
                     rows.push(VisibleRow {
                         path: dir.to_path_buf(),
                         normalized: PathBuf::new(),
-                        name: SharedString::from("Loading folder…"),
+                        name: SharedString::default(),
                         depth,
-                        kind: RowKind::Notice(SharedString::from("Loading folder…")),
+                        kind: RowKind::Notice(NoticeKind::Loading),
                     });
                 }
             }
@@ -185,9 +192,9 @@ fn build_visible_rows(
                 rows.push(VisibleRow {
                     path: dir.to_path_buf(),
                     normalized: PathBuf::new(),
-                    name: SharedString::from(err.clone()),
+                    name: SharedString::default(),
                     depth,
-                    kind: RowKind::Notice(SharedString::from(err.clone())),
+                    kind: RowKind::Notice(NoticeKind::Failed(SharedString::from(err.clone()))),
                 });
             }
             Some(DirState::Ready(entries)) => {
@@ -237,17 +244,17 @@ fn build_visible_rows(
                     }
                 }
                 if depth == 0 && visible_count == 0 {
-                    let msg = if show_all_files {
-                        "This folder is empty."
+                    let notice = if show_all_files {
+                        NoticeKind::Empty
                     } else {
-                        "No Markdown files or subfolders."
+                        NoticeKind::NoMarkdown
                     };
                     rows.push(VisibleRow {
                         path: dir.to_path_buf(),
                         normalized: PathBuf::new(),
-                        name: SharedString::from(msg),
+                        name: SharedString::default(),
                         depth: 0,
-                        kind: RowKind::Notice(SharedString::from(msg)),
+                        kind: RowKind::Notice(notice),
                     });
                 }
             }
@@ -299,7 +306,7 @@ impl MdViewApp {
             files: false,
             directories: true,
             multiple: false,
-            prompt: Some("Open Folder".into()),
+            prompt: Some(self.i18n().prompt_open_folder.into()),
         });
         cx.spawn(async move |this, cx| {
             if let Ok(Ok(Some(paths))) = receiver.await {
@@ -439,7 +446,7 @@ impl MdViewApp {
                 }
                 let next_state = match result {
                     Ok(entries) => DirState::Ready(entries),
-                    Err(err) => DirState::Failed(format!("Could not read folder: {err}")),
+                    Err(err) => DirState::Failed(err.to_string()),
                 };
                 let old_state = folder.cache.insert(dir.clone(), next_state);
                 if matches!(&old_state, Some(DirState::Ready(entries)) if entries.len() > 256) {
@@ -643,6 +650,8 @@ impl MdViewApp {
         cx: &mut Context<Self>,
     ) -> (AnyElement, Option<&UniformListScrollHandle>) {
         let chrome = self.theme.chrome;
+        let locale = self.locale();
+        let t = locale.strings();
         let Some(folder) = &self.folder else {
             let empty = div()
                 .size_full()
@@ -661,7 +670,7 @@ impl MdViewApp {
                     div()
                         .text_size(px(12.))
                         .text_color(hsla_from_rgb(chrome.text_muted))
-                        .child("No folder opened"),
+                        .child(t.no_folder_opened),
                 )
                 .child(
                     div()
@@ -682,7 +691,7 @@ impl MdViewApp {
                         .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
                         .on_click(cx.listener(|this, _, _, cx| this.prompt_open_folder(cx)))
                         .child(icon_svg(Icon::FolderPlus, 14., hsla_from_rgb(chrome.text)))
-                        .child("Open Folder…"),
+                        .child(t.open_folder),
                 );
             return (empty.into_any_element(), None);
         };
@@ -705,7 +714,15 @@ impl MdViewApp {
             range
                 .map(|ix| {
                     let row = &rows[ix];
-                    if let RowKind::Notice(msg) = &row.kind {
+                    if let RowKind::Notice(notice) = &row.kind {
+                        let msg: SharedString = match notice {
+                            NoticeKind::Loading => SharedString::from(t.loading_folder),
+                            NoticeKind::Empty => SharedString::from(t.folder_empty),
+                            NoticeKind::NoMarkdown => SharedString::from(t.folder_no_markdown),
+                            NoticeKind::Failed(err) => {
+                                SharedString::from(locale.fmt_could_not_read_folder(err))
+                            }
+                        };
                         return div()
                             .id(SharedString::from(format!("folder-row-{ix}")))
                             .w_full()
@@ -719,7 +736,7 @@ impl MdViewApp {
                             .overflow_hidden()
                             .whitespace_nowrap()
                             .text_ellipsis()
-                            .child(msg.clone())
+                            .child(msg)
                             .into_any_element();
                     }
 

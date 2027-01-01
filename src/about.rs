@@ -6,6 +6,7 @@ use gpui::{
     div, img, point, prelude::*, px, relative, rgba, AnyElement, App, BoxShadow, FontWeight,
     MouseButton, SharedString, Window,
 };
+use mdview::i18n::Locale;
 use mdview::keybindings::{KeyAction, Keybindings};
 use mdview::theme::Theme;
 
@@ -46,8 +47,13 @@ pub struct ShortcutGroup {
 }
 
 /// Returns every keyboard shortcut active in `mdview`, reflecting user customizations in
-/// `keybindings` and formatted for the target OS.
-pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<ShortcutGroup> {
+/// `keybindings` and formatted for the target OS and active `locale`.
+pub fn shortcut_groups(
+    keybindings: &Keybindings,
+    is_macos: bool,
+    locale: Locale,
+) -> Vec<ShortcutGroup> {
+    let t = locale.strings();
     let mod_key = if is_macos { "Cmd" } else { "Ctrl" };
     let action_keys = |action: KeyAction, extra_when_default: Option<&str>| {
         let mut keys = vec![keybindings.display_for_os(action, is_macos)];
@@ -63,92 +69,92 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
 
     vec![
         ShortcutGroup {
-            title: "FILE & APP",
+            title: t.shortcuts_group_file,
             rows: vec![
                 ShortcutRow {
-                    label: KeyAction::OpenFile.label(),
+                    label: locale.action_label(KeyAction::OpenFile),
                     keys: action_keys(KeyAction::OpenFile, None),
                 },
                 ShortcutRow {
-                    label: KeyAction::EditFile.label(),
+                    label: locale.action_label(KeyAction::EditFile),
                     keys: action_keys(KeyAction::EditFile, None),
                 },
                 ShortcutRow {
-                    label: KeyAction::ReloadFile.label(),
+                    label: locale.action_label(KeyAction::ReloadFile),
                     keys: action_keys(KeyAction::ReloadFile, None),
                 },
                 ShortcutRow {
-                    label: KeyAction::ToggleSettings.label(),
+                    label: locale.action_label(KeyAction::ToggleSettings),
                     keys: action_keys(KeyAction::ToggleSettings, None),
                 },
                 ShortcutRow {
-                    label: KeyAction::Quit.label(),
+                    label: locale.action_label(KeyAction::Quit),
                     keys: action_keys(KeyAction::Quit, None),
                 },
             ],
         },
         ShortcutGroup {
-            title: "VIEW & NAVIGATION",
+            title: t.shortcuts_group_view,
             rows: vec![
                 ShortcutRow {
-                    label: KeyAction::ToggleOutline.label(),
+                    label: locale.action_label(KeyAction::ToggleOutline),
                     keys: action_keys(KeyAction::ToggleOutline, None),
                 },
                 ShortcutRow {
-                    label: KeyAction::ToggleTheme.label(),
+                    label: locale.action_label(KeyAction::ToggleTheme),
                     keys: action_keys(KeyAction::ToggleTheme, None),
                 },
                 ShortcutRow {
-                    label: KeyAction::ToggleCodeWrap.label(),
+                    label: locale.action_label(KeyAction::ToggleCodeWrap),
                     keys: action_keys(KeyAction::ToggleCodeWrap, None),
                 },
                 ShortcutRow {
-                    label: KeyAction::ZoomIn.label(),
+                    label: locale.action_label(KeyAction::ZoomIn),
                     keys: action_keys(KeyAction::ZoomIn, Some(&zoom_plus_alias)),
                 },
                 ShortcutRow {
-                    label: KeyAction::ZoomOut.label(),
+                    label: locale.action_label(KeyAction::ZoomOut),
                     keys: action_keys(KeyAction::ZoomOut, None),
                 },
                 ShortcutRow {
-                    label: KeyAction::ResetZoom.label(),
+                    label: locale.action_label(KeyAction::ResetZoom),
                     keys: action_keys(KeyAction::ResetZoom, None),
                 },
                 ShortcutRow {
-                    label: KeyAction::ScrollToTop.label(),
+                    label: locale.action_label(KeyAction::ScrollToTop),
                     keys: action_keys(KeyAction::ScrollToTop, Some("g")),
                 },
                 ShortcutRow {
-                    label: KeyAction::ScrollToBottom.label(),
+                    label: locale.action_label(KeyAction::ScrollToBottom),
                     keys: action_keys(KeyAction::ScrollToBottom, Some("Shift+G")),
                 },
                 ShortcutRow {
-                    label: "Page down / up",
+                    label: t.shortcut_page_down_up,
                     keys: vec!["PageDown".to_string(), "PageUp".to_string()],
                 },
                 ShortcutRow {
-                    label: "Scroll down / up",
+                    label: t.shortcut_scroll_down_up,
                     keys: vec!["j / ↓".to_string(), "k / ↑".to_string()],
                 },
             ],
         },
         ShortcutGroup {
-            title: "SELECTION & OVERLAYS",
+            title: t.shortcuts_group_selection,
             rows: vec![
                 ShortcutRow {
-                    label: KeyAction::Find.label(),
+                    label: locale.action_label(KeyAction::Find),
                     keys: action_keys(KeyAction::Find, None),
                 },
                 ShortcutRow {
-                    label: "Next / previous match in Find",
+                    label: t.shortcut_find_next_prev,
                     keys: vec!["Enter".into(), "Shift+Enter".into()],
                 },
                 ShortcutRow {
-                    label: "Copy selected text",
+                    label: t.shortcut_copy_selection,
                     keys: vec![format!("{mod_key}+C")],
                 },
                 ShortcutRow {
-                    label: "Close menu, modal, or selection",
+                    label: t.shortcut_close_overlay,
                     keys: vec!["Esc".to_string()],
                 },
             ],
@@ -165,9 +171,11 @@ pub type OpenUrlCallback = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
 /// Renders the centered About `mdview` modal dialog.
 pub fn render_about_modal(
     theme: Theme,
+    locale: Locale,
     on_close: ModalCloseCallback,
     on_open_url: OpenUrlCallback,
 ) -> AnyElement {
+    let t = locale.strings();
     let chrome = theme.chrome;
     let on_close_footer = Rc::clone(&on_close);
     let on_open_repo = Rc::clone(&on_open_url);
@@ -242,7 +250,7 @@ pub fn render_about_modal(
             div()
                 .text_size(px(12.5))
                 .text_color(hsla_from_rgb(chrome.text_muted))
-                .child("Read-only Markdown viewer with folders, Find and live reload."),
+                .child(t.about_tagline),
         )
         .child(
             div()
@@ -255,7 +263,7 @@ pub fn render_about_modal(
                 .flex()
                 .flex_col()
                 .child(meta_row(
-                    "License",
+                    t.about_license,
                     div()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(hsla_from_rgb(chrome.text))
@@ -264,7 +272,7 @@ pub fn render_about_modal(
                 ))
                 .child(meta_divider())
                 .child(meta_row(
-                    "Built with",
+                    t.about_built_with,
                     div()
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(hsla_from_rgb(chrome.text))
@@ -273,7 +281,7 @@ pub fn render_about_modal(
                 ))
                 .child(meta_divider())
                 .child(meta_row(
-                    "Repository",
+                    t.about_repository,
                     div()
                         .id("about-github-link")
                         .px(px(6.))
@@ -323,17 +331,22 @@ pub fn render_about_modal(
                 .on_click(move |_, window, cx| {
                     on_open_issues(GITHUB_ISSUES_URL, window, cx);
                 })
-                .child("Report an Issue"),
+                .child(t.report_an_issue),
         )
-        .child(close_button("about-close-footer-btn", theme, on_close_footer))
+        .child(close_button(
+            "about-close-footer-btn",
+            t.close,
+            theme,
+            on_close_footer,
+        ))
         .into_any_element();
 
     modal_shell(
         "about-modal",
         420.,
         None,
-        "About mdview",
-        "Version, license, and project links",
+        t.about_mdview,
+        t.about_subtitle,
         theme,
         on_close,
         body,
@@ -344,12 +357,14 @@ pub fn render_about_modal(
 /// Renders the centered Keyboard Shortcuts reference modal listing all active bindings.
 pub fn render_shortcuts_modal(
     theme: Theme,
+    locale: Locale,
     keybindings: &Keybindings,
     on_close: ModalCloseCallback,
 ) -> AnyElement {
+    let t = locale.strings();
     let chrome = theme.chrome;
     let on_close_footer = Rc::clone(&on_close);
-    let groups = shortcut_groups(keybindings, cfg!(target_os = "macos"));
+    let groups = shortcut_groups(keybindings, cfg!(target_os = "macos"), locale);
 
     let mut body = div()
         .id("shortcuts-modal-body")
@@ -457,10 +472,11 @@ pub fn render_shortcuts_modal(
             div()
                 .text_size(px(11.5))
                 .text_color(hsla_from_rgb(chrome.text_muted))
-                .child("Right-click in the document for quick actions."),
+                .child(t.shortcuts_footer_tip),
         )
         .child(close_button(
             "shortcuts-close-footer-btn",
+            t.close,
             theme,
             on_close_footer,
         ))
@@ -470,8 +486,8 @@ pub fn render_shortcuts_modal(
         "shortcuts-modal",
         500.,
         Some(560.),
-        "Keyboard Shortcuts",
-        "All keyboard bindings active across mdview",
+        t.keyboard_shortcuts,
+        t.shortcuts_modal_subtitle,
         theme,
         on_close,
         body.into_any_element(),
@@ -654,7 +670,12 @@ fn keycap_badge(label: String, theme: Theme) -> AnyElement {
         .into_any_element()
 }
 
-fn close_button(id: &'static str, theme: Theme, on_close: ModalCloseCallback) -> AnyElement {
+fn close_button(
+    id: &'static str,
+    label: &'static str,
+    theme: Theme,
+    on_close: ModalCloseCallback,
+) -> AnyElement {
     let chrome = theme.chrome;
     div()
         .id(id)
@@ -672,7 +693,7 @@ fn close_button(id: &'static str, theme: Theme, on_close: ModalCloseCallback) ->
         .on_click(move |_, window, cx| {
             on_close(window, cx);
         })
-        .child("Close")
+        .child(label)
         .into_any_element()
 }
 
@@ -683,7 +704,7 @@ mod tests {
     #[test]
     fn shortcut_groups_cover_all_bound_actions() {
         let kb = Keybindings::default();
-        let groups = shortcut_groups(&kb, false);
+        let groups = shortcut_groups(&kb, false, Locale::En);
         let labels: Vec<&str> = groups
             .iter()
             .flat_map(|g| g.rows.iter().map(|r| r.label))
@@ -712,12 +733,26 @@ mod tests {
         ] {
             assert!(labels.contains(&expected), "missing shortcut: {expected}");
         }
+
+        // Verify non-English locales produce distinct localized labels of the same length.
+        let zh_labels: Vec<&str> = shortcut_groups(&kb, false, Locale::ZhCn)
+            .iter()
+            .flat_map(|g| g.rows.iter().map(|r| r.label))
+            .collect();
+        assert_eq!(zh_labels.len(), 19);
+        assert!(zh_labels.contains(&"打开设置"));
+        let ja_labels: Vec<&str> = shortcut_groups(&kb, false, Locale::Ja)
+            .iter()
+            .flat_map(|g| g.rows.iter().map(|r| r.label))
+            .collect();
+        assert_eq!(ja_labels.len(), 19);
+        assert!(ja_labels.contains(&"設定を開く"));
     }
 
     #[test]
     fn shortcut_groups_use_platform_modifier_labels_and_reflect_custom_overrides() {
         let mut kb = Keybindings::default();
-        let linux_keys: Vec<String> = shortcut_groups(&kb, false)
+        let linux_keys: Vec<String> = shortcut_groups(&kb, false, Locale::En)
             .into_iter()
             .flat_map(|g| g.rows)
             .flat_map(|r| r.keys)
@@ -727,7 +762,7 @@ mod tests {
         assert!(linux_keys.iter().any(|k| k == "Ctrl+F"));
         assert!(!linux_keys.iter().any(|k| k.contains("Cmd")));
 
-        let mac_keys: Vec<String> = shortcut_groups(&kb, true)
+        let mac_keys: Vec<String> = shortcut_groups(&kb, true, Locale::En)
             .into_iter()
             .flat_map(|g| g.rows)
             .flat_map(|r| r.keys)
@@ -738,7 +773,7 @@ mod tests {
         assert!(!mac_keys.iter().any(|k| k.contains("Ctrl")));
 
         kb.set(KeyAction::EditFile, "ctrl-shift-e", false).unwrap();
-        let custom_keys: Vec<String> = shortcut_groups(&kb, false)
+        let custom_keys: Vec<String> = shortcut_groups(&kb, false, Locale::En)
             .into_iter()
             .flat_map(|g| g.rows)
             .flat_map(|r| r.keys)

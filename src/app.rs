@@ -23,6 +23,7 @@ use mdview::config::{
     AppConfig, DEFAULT_FONT_SIZE, DEFAULT_SIDEBAR_WIDTH, MAX_FONT_SIZE, MIN_FONT_SIZE,
 };
 use mdview::editor::{open_in_external_editor, validate_editor_command};
+use mdview::i18n::{LanguagePreference, Locale, Strings};
 use mdview::keybindings::{keystroke_has_primary_modifier, KeyAction, Keybindings};
 use mdview::markdown::{self, plain_text, Block, Document};
 use mdview::theme::{Rgb, Theme, ThemeMode, ThemePreference};
@@ -208,6 +209,7 @@ Jump directly to [Keyboard Shortcuts](#keyboard-shortcuts), [Syntax Highlighting
 - **External editor handoff**: open the active file in your preferred editor from the titlebar Edit button or `Ctrl+E` / `Cmd+E`.
 - **Real text selection & copy**: drag to select, double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
 - **On-demand syntax highlighting** with horizontal scrolling and per-block or global soft-wrap (`Alt+Z`).
+- **Multi-language UI**: follows your OS language automatically (`Auto`) or switches immediately between **English**, **简体中文**, **繁體中文**, **日本語**, and **한국어** in **Options → Settings → General → Language**.
 - **Custom typography, reading width & shortcuts**: configure fonts, theme, external editor, and custom keybindings in **Options → Settings** (`Ctrl+,` / `Cmd+,`).
 - **0% idle CPU/GPU**: strictly event-driven rendering with background async file loading.
 
@@ -616,16 +618,31 @@ fn next_content_width_preset(current: f32) -> f32 {
 
 /// Computes the un-clamped left edge `x` coordinate for a top-bar dropdown menu.
 #[inline]
-const fn menu_anchor_x(menu: TopMenu, is_macos: bool) -> f32 {
+const fn top_menu_widths(locale: Locale) -> (f32, f32, f32, f32) {
+    match locale {
+        Locale::En => (
+            FILE_MENU_WIDTH,
+            VIEW_MENU_WIDTH,
+            OPTIONS_MENU_WIDTH,
+            HELP_MENU_WIDTH,
+        ),
+        Locale::ZhCn | Locale::ZhTw | Locale::Ko => (46., 46., 46., 52.),
+        Locale::Ja => (66., 46., 78., 56.),
+    }
+}
+
+#[inline]
+const fn menu_anchor_x(menu: TopMenu, is_macos: bool, locale: Locale) -> f32 {
     let left_pad = if is_macos { 72. } else { 10. };
+    let (file_w, view_w, options_w, _) = top_menu_widths(locale);
     let file_x = left_pad + SIDEBAR_TOGGLE_WIDTH + TITLEBAR_GAP;
-    let view_x = file_x + FILE_MENU_WIDTH + TITLEBAR_GAP;
-    let options_x = view_x + VIEW_MENU_WIDTH + TITLEBAR_GAP;
+    let view_x = file_x + file_w + TITLEBAR_GAP;
+    let options_x = view_x + view_w + TITLEBAR_GAP;
     match menu {
         TopMenu::File => file_x,
         TopMenu::View => view_x,
         TopMenu::Options => options_x,
-        TopMenu::Help => options_x + OPTIONS_MENU_WIDTH + TITLEBAR_GAP,
+        TopMenu::Help => options_x + options_w + TITLEBAR_GAP,
     }
 }
 
@@ -831,6 +848,32 @@ impl MdViewApp {
         self.current_path.is_none() && self.folder.is_none() && !self.loading
     }
 
+    /// Returns the active resolved UI locale.
+    #[inline]
+    pub(super) fn locale(&self) -> Locale {
+        self.config.language.resolve()
+    }
+
+    /// Returns the active static UI string table.
+    #[inline]
+    pub(super) fn i18n(&self) -> &'static Strings {
+        self.locale().strings()
+    }
+
+    /// Updates and persists the UI language preference, refreshing the UI immediately.
+    pub fn set_language_preference(
+        &mut self,
+        preference: LanguagePreference,
+        cx: &mut Context<Self>,
+    ) {
+        if self.config.language == preference {
+            return;
+        }
+        self.config.language = preference;
+        self.persist_config();
+        cx.notify();
+    }
+
     /// Opens, parses, and builds the heading outline of a Markdown file entirely on the
     /// background executor without blocking the UI thread.
     pub fn open_path(
@@ -846,15 +889,16 @@ impl MdViewApp {
         self.dismiss_menus();
         self.active_help_modal = None;
         self.error_banner = None;
-        self.status_notice = Some(format!(
-            "Loading {}…",
-            path.file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("document")
-        ));
+        let locale = self.locale();
+        let file_label = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(locale.strings().document_fallback);
+        self.status_notice = Some(locale.fmt_loading_file(file_label));
         cx.notify();
 
         let path_for_bg = path.clone();
+        let not_regular_msg = locale.strings().notice_not_regular_file;
         let font_size = self.config.font_size;
         let max_width = self.config.content_max_width;
         let task = cx.spawn_in(window, async move |this, cx| {
@@ -874,7 +918,7 @@ impl MdViewApp {
                     if !metadata.is_file() {
                         return Err(std::io::Error::new(
                             std::io::ErrorKind::InvalidInput,
-                            "Not a regular file",
+                            not_regular_msg,
                         ));
                     }
                     if !folder::is_markdown(&path_for_bg) {
@@ -890,6 +934,8 @@ impl MdViewApp {
                 if view.load_generation != gen {
                     return;
                 }
+                let locale = view.locale();
+                let t = locale.strings();
                 view.loading = false;
                 match result {
                     Ok(OpenOutcome::Folder) => {
@@ -914,23 +960,23 @@ impl MdViewApp {
                         view.watch_task = match watch {
                             Ok(watch) => Some(view.watch_file(path, watch, window, cx)),
                             Err(err) => {
-                                view.error_banner = Some(format!("Live reload unavailable: {err}"));
+                                view.error_banner =
+                                    Some(locale.fmt_live_reload_unavailable(&err.to_string()));
                                 None
                             }
                         };
                         if lossy {
-                            view.set_transient_notice(
-                                "Opened with non-UTF-8 characters replaced",
-                                cx,
-                            );
+                            view.set_transient_notice(t.notice_lossy_utf8_open, cx);
                         } else {
                             view.status_notice = None;
                         }
                     }
                     Err(err) => {
-                        view.error_banner =
-                            Some(format!("Could not open {}: {}", path.display(), err));
-                        view.status_notice = Some("Open failed".to_string());
+                        view.error_banner = Some(locale.fmt_could_not_open(
+                            &path.display().to_string(),
+                            &err.to_string(),
+                        ));
+                        view.status_notice = Some(t.notice_open_failed.to_string());
                     }
                 }
                 cx.notify();
@@ -953,9 +999,9 @@ impl MdViewApp {
             loop {
                 if let Err(err) = watch.changed(cx.background_executor()).await {
                     let _ = this.update(cx, |view, cx| {
-                        view.error_banner = Some(format!(
-                            "Live reload stopped: {err}. Reload manually to retry."
-                        ));
+                        let locale = view.locale();
+                        view.error_banner =
+                            Some(locale.fmt_live_reload_stopped(&err.to_string()));
                         cx.notify();
                     });
                     break;
@@ -987,6 +1033,7 @@ impl MdViewApp {
                     if view.current_path.as_ref() != Some(&path) || view.loading {
                         return;
                     }
+                    let locale = view.locale();
                     match result {
                         Ok(loaded) => {
                             let lossy = loaded.lossy_utf8;
@@ -999,15 +1046,17 @@ impl MdViewApp {
                             );
                             if lossy {
                                 view.set_transient_notice(
-                                    "Reloaded with non-UTF-8 characters replaced",
+                                    locale.strings().notice_lossy_utf8_reload,
                                     cx,
                                 );
                             }
                         }
                         Err(err) => {
                             // Keep the last good document and continue watching for recreation.
-                            view.error_banner =
-                                Some(format!("Could not reload {}: {err}", path.display()));
+                            view.error_banner = Some(locale.fmt_could_not_reload(
+                                &path.display().to_string(),
+                                &err.to_string(),
+                            ));
                         }
                     }
                     cx.notify();
@@ -1050,8 +1099,11 @@ impl MdViewApp {
                 .spawn(async move { mdview::editor::open_with_system_app(&path) })
                 .await;
             let _ = this.update(cx, |view, cx| {
+                let locale = view.locale();
                 match result {
-                    Ok(()) => view.set_transient_notice(format!("Opened {label} externally"), cx),
+                    Ok(()) => {
+                        view.set_transient_notice(locale.fmt_opened_externally(&label), cx)
+                    }
                     Err(err) => view.error_banner = Some(err),
                 }
                 cx.notify();
@@ -1161,7 +1213,7 @@ impl MdViewApp {
             let name = path
                 .file_name()
                 .and_then(|n| n.to_str())
-                .unwrap_or("Document");
+                .unwrap_or(self.i18n().document_fallback);
             format!("{name} — mdview")
         } else if let Some(doc_title) = &self.document.title {
             format!("{doc_title} — mdview")
@@ -1178,7 +1230,7 @@ impl MdViewApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open Markdown File".into()),
+            prompt: Some(self.i18n().prompt_open_markdown.into()),
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1220,7 +1272,7 @@ impl MdViewApp {
     pub fn copy_selection(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.text_selection.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
-            self.set_transient_notice("Copied selection", cx);
+            self.set_transient_notice(self.i18n().notice_copied_selection, cx);
             cx.notify();
         }
     }
@@ -1236,10 +1288,11 @@ impl MdViewApp {
 
         match classify_link(raw_url, base_dir.as_deref()) {
             LinkTarget::Anchor(anchor) => {
+                let locale = self.locale();
                 if self.scroll_to_anchor(&anchor) {
-                    self.set_transient_notice(format!("Jumped to #{anchor}"), cx);
+                    self.set_transient_notice(locale.fmt_jumped_to_heading(&anchor), cx);
                 } else {
-                    self.set_transient_notice(format!("Heading #{anchor} not found"), cx);
+                    self.set_transient_notice(locale.fmt_heading_not_found(&anchor), cx);
                 }
                 cx.notify();
             }
@@ -1306,7 +1359,7 @@ impl MdViewApp {
         self.copied_code_group = Some(group_id);
         self.copied_rich_block = None;
         self.schedule_copy_feedback_clear(cx);
-        self.set_transient_notice("Copied code block to clipboard", cx);
+        self.set_transient_notice(self.i18n().notice_copied_code, cx);
         cx.notify();
     }
 
@@ -1315,7 +1368,7 @@ impl MdViewApp {
         self.copied_rich_block = Some(block_ix);
         self.copied_code_group = None;
         self.schedule_copy_feedback_clear(cx);
-        self.set_transient_notice("Copied source to clipboard", cx);
+        self.set_transient_notice(self.i18n().notice_copied_source, cx);
         cx.notify();
     }
 
@@ -1403,11 +1456,12 @@ impl MdViewApp {
         self.run_search(false, cx);
         self.list_state.remeasure();
         self.persist_config();
+        let t = self.i18n();
         self.set_transient_notice(
             if enabled {
-                "LaTeX math rendering enabled"
+                t.notice_math_enabled
             } else {
-                "LaTeX math showing raw source"
+                t.notice_math_raw
             },
             cx,
         );
@@ -1424,11 +1478,12 @@ impl MdViewApp {
         self.run_search(false, cx);
         self.list_state.remeasure();
         self.persist_config();
+        let t = self.i18n();
         self.set_transient_notice(
             if enabled {
-                "Mermaid diagram rendering enabled"
+                t.notice_mermaid_enabled
             } else {
-                "Mermaid diagrams showing raw source"
+                t.notice_mermaid_raw
             },
             cx,
         );
@@ -1443,11 +1498,12 @@ impl MdViewApp {
         self.config.show_all_files = enabled;
         self.refresh_folder_filter();
         self.persist_config();
+        let t = self.i18n();
         self.set_transient_notice(
             if enabled {
-                "Showing all files in sidebar"
+                t.notice_show_all_files
             } else {
-                "Showing Markdown files only"
+                t.notice_show_md_only
             },
             cx,
         );
@@ -1508,11 +1564,12 @@ impl MdViewApp {
         self.config.code_wrap = wrap;
         self.code_wrap_overrides.borrow_mut().clear();
         self.list_state.remeasure();
+        let t = self.i18n();
         self.set_transient_notice(
             if wrap {
-                "Code line wrapping enabled"
+                t.notice_code_wrap_on
             } else {
-                "Code line wrapping disabled"
+                t.notice_code_wrap_off
             },
             cx,
         );
@@ -1677,14 +1734,15 @@ impl MdViewApp {
     /// Launches the currently open file in the configured (or Auto) external text editor.
     pub fn edit_current_file(&mut self, cx: &mut Context<Self>) {
         self.dismiss_menus();
+        let locale = self.locale();
         let Some(path) = self.current_path.clone() else {
-            self.set_transient_notice("Open a local Markdown file to edit externally", cx);
+            self.set_transient_notice(locale.strings().notice_open_local_to_edit, cx);
             cx.notify();
             return;
         };
         match open_in_external_editor(&self.config.editor_command, &path) {
             Ok(editor_name) => {
-                self.set_transient_notice(format!("Opened in {editor_name}"), cx);
+                self.set_transient_notice(locale.fmt_opened_in(&editor_name), cx);
             }
             Err(err) => {
                 self.set_transient_notice(err, cx);
@@ -1702,10 +1760,11 @@ impl MdViewApp {
             self.persist_config();
         }
         self.settings.sync_editor_command(&self.config.editor_command);
+        let locale = self.locale();
         let label = if self.config.editor_command.is_empty() {
-            "External editor set to Auto".to_string()
+            locale.strings().notice_editor_auto.to_string()
         } else {
-            format!("External editor set to {}", self.config.editor_command)
+            locale.fmt_external_editor_set(&self.config.editor_command)
         };
         self.set_transient_notice(label, cx);
         cx.notify();
@@ -1737,10 +1796,11 @@ impl MdViewApp {
                 self.settings.set_shortcut_warning(None);
                 bind_keys(cx, &self.config.keybindings);
                 self.persist_config();
+                let locale = self.locale();
                 self.set_transient_notice(
                     format!(
                         "{}: {}",
-                        action.label(),
+                        locale.action_label(action),
                         self.config.keybindings.display(action)
                     ),
                     cx,
@@ -1760,7 +1820,8 @@ impl MdViewApp {
         if self.config.keybindings.reset(action) {
             bind_keys(cx, &self.config.keybindings);
             self.persist_config();
-            self.set_transient_notice(format!("Reset shortcut for {}", action.label()), cx);
+            let locale = self.locale();
+            self.set_transient_notice(locale.fmt_reset_shortcut(locale.action_label(action)), cx);
         }
         cx.notify();
     }
@@ -1772,7 +1833,7 @@ impl MdViewApp {
         if self.config.keybindings.reset_all() {
             bind_keys(cx, &self.config.keybindings);
             self.persist_config();
-            self.set_transient_notice("Reset all keyboard shortcuts to defaults", cx);
+            self.set_transient_notice(self.i18n().notice_reset_all_shortcuts, cx);
         }
         cx.notify();
     }
@@ -1798,7 +1859,8 @@ impl MdViewApp {
             self.config.set_sidebar_width(DEFAULT_SIDEBAR_WIDTH);
             self.persist_config();
             self.set_transient_notice(
-                format!("Sidebar width reset to {}px", DEFAULT_SIDEBAR_WIDTH as i32),
+                self.locale()
+                    .fmt_sidebar_width_reset(DEFAULT_SIDEBAR_WIDTH as i32),
                 cx,
             );
             cx.notify();
@@ -1810,7 +1872,10 @@ impl MdViewApp {
         self.dismiss_menus();
         let next = next_content_width_preset(self.config.content_max_width);
         self.set_content_max_width(next, cx);
-        self.set_transient_notice(format!("Reading width: {}px", next.round() as i32), cx);
+        self.set_transient_notice(
+            self.locale().fmt_reading_width(next.round() as i32),
+            cx,
+        );
         cx.notify();
     }
 
@@ -1962,7 +2027,7 @@ impl MdViewApp {
 
     fn persist_config(&mut self) {
         if let Err(err) = self.config.save() {
-            self.status_notice = Some(format!("Could not save settings: {err}"));
+            self.status_notice = Some(self.locale().fmt_could_not_save_settings(&err.to_string()));
         }
     }
 
@@ -1978,6 +2043,7 @@ impl MdViewApp {
         let e_close = entity.clone();
         let e_tab = entity.clone();
         let e_theme = entity.clone();
+        let e_lang = entity.clone();
         let e_width = entity.clone();
         let e_size = entity.clone();
         let e_zoom_in = entity.clone();
@@ -2019,6 +2085,9 @@ impl MdViewApp {
             }),
             on_select_theme: Rc::new(move |mode, _window, cx| {
                 let _ = e_theme.update(cx, |view, cx| view.set_theme_mode(mode, cx));
+            }),
+            on_select_language: Rc::new(move |lang, _window, cx| {
+                let _ = e_lang.update(cx, |view, cx| view.set_language_preference(lang, cx));
             }),
             on_set_content_width: Rc::new(move |width, _window, cx| {
                 let _ = e_width.update(cx, |view, cx| view.set_content_max_width(width, cx));
@@ -2102,6 +2171,9 @@ impl MdViewApp {
 
     fn render_titlebar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
+        let locale = self.locale();
+        let t = locale.strings();
+        let (file_w, view_w, options_w, help_w) = top_menu_widths(locale);
         let is_macos = cfg!(target_os = "macos");
         let left_pad = if is_macos { 72. } else { 10. };
 
@@ -2110,7 +2182,7 @@ impl MdViewApp {
                 let name = path
                     .file_name()
                     .and_then(|n| n.to_str())
-                    .unwrap_or("Untitled")
+                    .unwrap_or(t.untitled)
                     .to_string();
                 let parent = path
                     .parent()
@@ -2119,7 +2191,10 @@ impl MdViewApp {
                     .map(|s| s.to_string());
                 (name, parent)
             }
-            None => ("Welcome".to_string(), Some("Showcase".to_string())),
+            None => (
+                t.welcome_title.to_string(),
+                Some(t.showcase_subtitle.to_string()),
+            ),
         };
 
         let file_active = self.open_menu == Some(TopMenu::File);
@@ -2174,8 +2249,8 @@ impl MdViewApp {
 
         let file_btn = menu_bar_button(
             "menu-btn-file",
-            "File",
-            Some(FILE_MENU_WIDTH),
+            t.menu_file,
+            Some(file_w),
             file_active,
             self.theme,
             cx.listener(|this, _, _, cx| {
@@ -2188,8 +2263,8 @@ impl MdViewApp {
 
         let view_btn = menu_bar_button(
             "menu-btn-view",
-            "View",
-            Some(VIEW_MENU_WIDTH),
+            t.menu_view,
+            Some(view_w),
             view_active,
             self.theme,
             cx.listener(|this, _, _, cx| {
@@ -2202,8 +2277,8 @@ impl MdViewApp {
 
         let options_btn = menu_bar_button(
             "menu-btn-options",
-            "Options",
-            Some(OPTIONS_MENU_WIDTH),
+            t.menu_options,
+            Some(options_w),
             options_active,
             self.theme,
             cx.listener(|this, _, _, cx| {
@@ -2216,8 +2291,8 @@ impl MdViewApp {
 
         let help_btn = menu_bar_button(
             "menu-btn-help",
-            "Help",
-            Some(HELP_MENU_WIDTH),
+            t.menu_help,
+            Some(help_w),
             help_active,
             self.theme,
             cx.listener(|this, _, _, cx| {
@@ -2305,7 +2380,7 @@ impl MdViewApp {
                         .flex_shrink_0()
                         .text_size(px(11.5))
                         .text_color(hsla_from_rgb(chrome.accent))
-                        .child("Loading…"),
+                        .child(t.loading_ellipsis),
                 )
             });
 
@@ -2412,13 +2487,15 @@ impl MdViewApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chrome = self.theme.chrome;
+        let locale = self.locale();
+        let t = locale.strings();
         let kb = &self.config.keybindings;
         let viewport = window.viewport_size();
         let (inset_t, inset_r, inset_b, inset_l) =
             client_content_insets(window.window_decorations());
         let content_w = (f32::from(viewport.width) - inset_l - inset_r).max(0.);
         let content_h = (f32::from(viewport.height) - inset_t - inset_b).max(0.);
-        let raw_anchor_x = menu_anchor_x(menu, cfg!(target_os = "macos"));
+        let raw_anchor_x = menu_anchor_x(menu, cfg!(target_os = "macos"), locale);
         let (anchor_x, _) = clamp_popup_position(
             (raw_anchor_x, TITLEBAR_HEIGHT + 1.),
             (MENU_DROPDOWN_WIDTH, 0.),
@@ -2453,7 +2530,7 @@ impl MdViewApp {
                 panel = panel
                     .child(menu_item(
                         "menu-file-open",
-                        "Open File…",
+                        t.open_file,
                         Some(kb.display(KeyAction::OpenFile)),
                         false,
                         true,
@@ -2464,7 +2541,7 @@ impl MdViewApp {
                     ))
                     .child(menu_item(
                         "menu-file-open-folder",
-                        "Open Folder…",
+                        t.open_folder,
                         None,
                         false,
                         true,
@@ -2476,7 +2553,7 @@ impl MdViewApp {
                     .child(menu_separator(self.theme))
                     .child(menu_item(
                         "menu-file-edit",
-                        "Edit in External Editor",
+                        t.edit_external,
                         Some(kb.display(KeyAction::EditFile)),
                         false,
                         has_file,
@@ -2487,7 +2564,7 @@ impl MdViewApp {
                     ))
                     .child(menu_item(
                         "menu-file-reload",
-                        "Reload",
+                        t.reload,
                         Some(kb.display(KeyAction::ReloadFile)),
                         false,
                         has_file && self.unsupported_file.is_none(),
@@ -2499,7 +2576,7 @@ impl MdViewApp {
                     .child(menu_separator(self.theme))
                     .child(menu_item(
                         "menu-file-quit",
-                        "Quit",
+                        t.quit,
                         Some(kb.display(KeyAction::Quit)),
                         false,
                         true,
@@ -2515,7 +2592,7 @@ impl MdViewApp {
                 panel = panel
                     .child(menu_item(
                         "menu-view-find",
-                        "Find in Document…",
+                        t.find_in_doc,
                         Some(kb.display(KeyAction::Find)),
                         false,
                         is_md,
@@ -2525,7 +2602,7 @@ impl MdViewApp {
                     .child(menu_separator(self.theme))
                     .child(menu_item(
                         "menu-view-sidebar",
-                        "Sidebar",
+                        t.sidebar,
                         Some(kb.display(KeyAction::ToggleOutline)),
                         self.show_sidebar,
                         true,
@@ -2536,7 +2613,7 @@ impl MdViewApp {
                     ))
                     .child(menu_item(
                         "menu-view-code-wrap",
-                        "Wrap Code Lines",
+                        t.wrap_code_lines,
                         Some(kb.display(KeyAction::ToggleCodeWrap)),
                         self.config.code_wrap,
                         true,
@@ -2548,7 +2625,7 @@ impl MdViewApp {
                     .child(menu_separator(self.theme))
                     .child(menu_item(
                         "menu-view-zoom-in",
-                        "Zoom In",
+                        t.zoom_in,
                         Some(kb.display(KeyAction::ZoomIn)),
                         false,
                         true,
@@ -2559,7 +2636,7 @@ impl MdViewApp {
                     ))
                     .child(menu_item(
                         "menu-view-zoom-out",
-                        "Zoom Out",
+                        t.zoom_out,
                         Some(kb.display(KeyAction::ZoomOut)),
                         false,
                         true,
@@ -2570,7 +2647,7 @@ impl MdViewApp {
                     ))
                     .child(menu_item(
                         "menu-view-reset-zoom",
-                        "Reset Zoom",
+                        t.reset_zoom,
                         Some(kb.display(KeyAction::ResetZoom)),
                         false,
                         true,
@@ -2581,7 +2658,7 @@ impl MdViewApp {
                     ))
                     .child(menu_item(
                         "menu-view-top",
-                        "Scroll to Top",
+                        t.scroll_to_top,
                         Some(kb.display(KeyAction::ScrollToTop)),
                         false,
                         is_md,
@@ -2593,8 +2670,8 @@ impl MdViewApp {
             }
             TopMenu::Options => {
                 let theme_switch_label = match self.theme.mode {
-                    ThemeMode::Dark => "Switch to Light Theme",
-                    ThemeMode::Light => "Switch to Dark Theme",
+                    ThemeMode::Dark => t.switch_to_light,
+                    ThemeMode::Light => t.switch_to_dark,
                 };
                 panel = panel
                     .child(menu_item(
@@ -2610,7 +2687,7 @@ impl MdViewApp {
                     ))
                     .child(menu_item(
                         "menu-options-show-all-files",
-                        "Show All Files in Sidebar",
+                        t.show_all_files_menu,
                         None,
                         self.config.show_all_files,
                         true,
@@ -2622,7 +2699,7 @@ impl MdViewApp {
                     .child(menu_separator(self.theme))
                     .child(menu_item(
                         "menu-options-settings",
-                        "Settings…",
+                        t.settings_ellipsis,
                         Some(kb.display(KeyAction::ToggleSettings)),
                         false,
                         true,
@@ -2636,7 +2713,7 @@ impl MdViewApp {
                 panel = panel
                     .child(menu_item(
                         "menu-help-welcome",
-                        "Welcome Guide",
+                        t.welcome_guide,
                         None,
                         false,
                         true,
@@ -2647,7 +2724,7 @@ impl MdViewApp {
                     ))
                     .child(menu_item(
                         "menu-help-shortcuts",
-                        "Keyboard Shortcuts",
+                        t.keyboard_shortcuts,
                         None,
                         false,
                         true,
@@ -2659,7 +2736,7 @@ impl MdViewApp {
                     .child(menu_separator(self.theme))
                     .child(menu_item(
                         "menu-help-github",
-                        "GitHub Repository",
+                        t.github_repository,
                         None,
                         false,
                         true,
@@ -2672,7 +2749,7 @@ impl MdViewApp {
                     ))
                     .child(menu_item(
                         "menu-help-issue",
-                        "Report an Issue",
+                        t.report_an_issue,
                         None,
                         false,
                         true,
@@ -2686,7 +2763,7 @@ impl MdViewApp {
                     .child(menu_separator(self.theme))
                     .child(menu_item(
                         "menu-help-about",
-                        "About mdview",
+                        t.about_mdview,
                         None,
                         false,
                         true,
@@ -2740,6 +2817,7 @@ impl MdViewApp {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let chrome = self.theme.chrome;
+        let t = self.i18n();
         let mod_key = mod_key_label();
         let kb = &self.config.keybindings;
         let viewport = window.viewport_size();
@@ -2762,8 +2840,8 @@ impl MdViewApp {
         let has_selection = self.text_selection.has_selection();
         let has_file = self.current_path.is_some();
         let theme_switch_label = match self.theme.mode {
-            ThemeMode::Dark => "Switch to Light Theme",
-            ThemeMode::Light => "Switch to Dark Theme",
+            ThemeMode::Dark => t.switch_to_light,
+            ThemeMode::Light => t.switch_to_dark,
         };
 
         let panel = div()
@@ -2789,7 +2867,7 @@ impl MdViewApp {
             })
             .child(menu_item(
                 "ctx-copy",
-                "Copy",
+                t.copy,
                 Some(format!("{mod_key}+C")),
                 false,
                 has_selection,
@@ -2803,7 +2881,7 @@ impl MdViewApp {
             .child(menu_separator(self.theme))
             .child(menu_item(
                 "ctx-open-file",
-                "Open File…",
+                t.open_file,
                 Some(kb.display(KeyAction::OpenFile)),
                 false,
                 true,
@@ -2814,7 +2892,7 @@ impl MdViewApp {
             ))
             .child(menu_item(
                 "ctx-edit-file",
-                "Edit in External Editor",
+                t.edit_external,
                 Some(kb.display(KeyAction::EditFile)),
                 false,
                 has_file,
@@ -2825,7 +2903,7 @@ impl MdViewApp {
             ))
             .child(menu_item(
                 "ctx-reload",
-                "Reload",
+                t.reload,
                 Some(kb.display(KeyAction::ReloadFile)),
                 false,
                 has_file,
@@ -2837,7 +2915,7 @@ impl MdViewApp {
             .child(menu_separator(self.theme))
             .child(menu_item(
                 "ctx-sidebar",
-                "Sidebar",
+                t.sidebar,
                 Some(kb.display(KeyAction::ToggleOutline)),
                 self.show_sidebar,
                 true,
@@ -2848,7 +2926,7 @@ impl MdViewApp {
             ))
             .child(menu_item(
                 "ctx-code-wrap",
-                "Wrap Code Lines",
+                t.wrap_code_lines,
                 Some(kb.display(KeyAction::ToggleCodeWrap)),
                 self.config.code_wrap,
                 true,
@@ -2871,7 +2949,7 @@ impl MdViewApp {
             .child(menu_separator(self.theme))
             .child(menu_item(
                 "ctx-scroll-top",
-                "Scroll to Top",
+                t.scroll_to_top,
                 Some(kb.display(KeyAction::ScrollToTop)),
                 false,
                 true,
@@ -2882,7 +2960,7 @@ impl MdViewApp {
             ))
             .child(menu_item(
                 "ctx-settings",
-                "Settings…",
+                t.settings_ellipsis,
                 Some(kb.display(KeyAction::ToggleSettings)),
                 false,
                 true,
@@ -3107,37 +3185,41 @@ impl MdViewApp {
 
     fn render_status_bar(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
+        let locale = self.locale();
+        let t = locale.strings();
         let inner_radii = inner_corner_radii(client_corner_radii(window.window_decorations()));
         let (stats_text, progress_text) = if let Some(path) = &self.unsupported_file {
             let ext_hint = path
                 .extension()
                 .and_then(|e| e.to_str())
-                .map(|e| format!("Unsupported file (.{e})"))
-                .unwrap_or_else(|| "Unsupported file".to_string());
+                .map(|e| locale.fmt_unsupported_file_ext(e))
+                .unwrap_or_else(|| t.unsupported_file.to_string());
             (ext_hint, None)
         } else {
             let stats = &self.document.stats;
             let size_label = format_byte_size(stats.byte_len);
             (
-                format!(
-                    "{} · {} lines · {} words · {} blocks",
-                    size_label, stats.line_count, stats.word_count, stats.block_count
+                locale.fmt_doc_stats(
+                    &size_label,
+                    stats.line_count,
+                    stats.word_count,
+                    stats.block_count,
                 ),
                 self.scroll_progress_percent().map(|pct| format!("{pct}%")),
             )
         };
         let theme_name = match self.config.theme_mode {
-            ThemePreference::Fixed(ThemeMode::Dark) => "GitHub Dark",
-            ThemePreference::Fixed(ThemeMode::Light) => "GitHub Light",
+            ThemePreference::Fixed(ThemeMode::Dark) => t.theme_github_dark,
+            ThemePreference::Fixed(ThemeMode::Light) => t.theme_github_light,
             ThemePreference::System => match self.theme.mode {
-                ThemeMode::Dark => "System Dark",
-                ThemeMode::Light => "System Light",
+                ThemeMode::Dark => t.theme_system_dark,
+                ThemeMode::Light => t.theme_system_light,
             },
         };
         let wrap_label = if self.config.code_wrap {
-            "Wrap"
+            t.wrap_short
         } else {
-            "Scroll"
+            t.scroll_short
         };
         let width_text = format!("{}px", self.config.content_max_width.round() as i32);
         let zoom_text = format!("{}px", self.config.font_size.round() as i32);
@@ -3239,6 +3321,7 @@ impl MdViewApp {
 
     fn render_font_popover(&self, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
+        let t = self.i18n();
         let can_zoom_out = self.config.font_size > MIN_FONT_SIZE + 0.01;
         let can_zoom_in = self.config.font_size < MAX_FONT_SIZE - 0.01;
         let is_default = (self.config.font_size - DEFAULT_FONT_SIZE).abs() < 0.01;
@@ -3336,7 +3419,7 @@ impl MdViewApp {
             ))
             .child(popover_btn(
                 "popover-font-reset",
-                "Reset",
+                t.reset,
                 !is_default,
                 false,
                 Box::new(cx.listener(|this, _, _, cx| {
@@ -3352,7 +3435,7 @@ impl MdViewApp {
             )
             .child(popover_btn(
                 "popover-open-fonts",
-                "Fonts…",
+                t.fonts_ellipsis,
                 true,
                 true,
                 Box::new(cx.listener(|this, _, _, cx| {
@@ -3395,6 +3478,8 @@ impl MdViewApp {
     fn render_document_canvas(&self, cx: &mut Context<Self>) -> AnyElement {
         let chrome = self.theme.chrome;
         let md = self.theme.markdown;
+        let locale = self.locale();
+        let t = locale.strings();
         let doc = Arc::clone(&self.document);
         let app_weak = cx.entity().downgrade();
         let app_for_sel = app_weak.clone();
@@ -3406,6 +3491,7 @@ impl MdViewApp {
 
         let render_ctx = RenderContext {
             theme: self.theme,
+            locale,
             body_font: self.settings.effective_body_font(&self.config),
             mono_font: self.settings.effective_mono_font(&self.config),
             font_size: self.config.font_size,
@@ -3494,10 +3580,8 @@ impl MdViewApp {
                                         .text_size(px(12.5))
                                         .text_color(hsla_from_rgb(chrome.text_muted))
                                         .child(match ext_badge {
-                                            Some(ext) => format!(
-                                                "{ext} files aren't supported — mdview only renders Markdown."
-                                            ),
-                                            None => "This file type isn't supported — mdview only renders Markdown.".to_string(),
+                                            Some(ext) => locale.fmt_unsupported_ext_msg(&ext),
+                                            None => t.unsupported_generic_msg.to_string(),
                                         }),
                                 ),
                         )
@@ -3525,7 +3609,7 @@ impl MdViewApp {
                                     14.,
                                     hsla_from_rgb(Rgb::new(0xFFFFFF)),
                                 ))
-                                .child("Open with Default App"),
+                                .child(t.open_with_default_app),
                         ),
                 )
                 .into_any_element()
@@ -3537,7 +3621,7 @@ impl MdViewApp {
                 .justify_center()
                 .text_size(px(13.5))
                 .text_color(hsla_from_rgb(md.text_muted))
-                .child("Empty Markdown document")
+                .child(t.empty_markdown_doc)
                 .into_any_element()
         } else {
             let list_el = list(self.list_state.clone(), move |ix, _window, cx| {
@@ -3642,7 +3726,7 @@ impl MdViewApp {
                                     this.error_banner = None;
                                     cx.notify();
                                 }))
-                                .child("Dismiss"),
+                                .child(t.dismiss),
                         ),
                 )
             })
@@ -3814,16 +3898,23 @@ impl Render for MdViewApp {
             let on_close = Rc::new(move |_window: &mut Window, cx: &mut App| {
                 let _ = close_entity.update(cx, |view, cx| view.close_help_modal(cx));
             });
+            let locale = self.locale();
             match modal {
                 HelpModal::About => {
                     let on_open_url =
                         Rc::new(|url: &'static str, _window: &mut Window, cx: &mut App| {
                             cx.open_url(url);
                         });
-                    el.child(render_about_modal(self.theme, on_close, on_open_url))
+                    el.child(render_about_modal(
+                        self.theme,
+                        locale,
+                        on_close,
+                        on_open_url,
+                    ))
                 }
                 HelpModal::Shortcuts => el.child(render_shortcuts_modal(
                     self.theme,
+                    locale,
                     &self.config.keybindings,
                     on_close,
                 )),
@@ -4445,19 +4536,33 @@ mod tests {
 
     #[test]
     fn menu_anchor_x_aligns_file_view_options_and_help() {
-        let file = menu_anchor_x(TopMenu::File, false);
-        let view = menu_anchor_x(TopMenu::View, false);
-        let options = menu_anchor_x(TopMenu::Options, false);
-        let help = menu_anchor_x(TopMenu::Help, false);
+        let file = menu_anchor_x(TopMenu::File, false, Locale::En);
+        let view = menu_anchor_x(TopMenu::View, false, Locale::En);
+        let options = menu_anchor_x(TopMenu::Options, false, Locale::En);
+        let help = menu_anchor_x(TopMenu::Help, false, Locale::En);
         assert_eq!(file, 10. + SIDEBAR_TOGGLE_WIDTH + TITLEBAR_GAP);
         assert_eq!(view, file + FILE_MENU_WIDTH + TITLEBAR_GAP);
         assert_eq!(options, view + VIEW_MENU_WIDTH + TITLEBAR_GAP);
         assert_eq!(help, options + OPTIONS_MENU_WIDTH + TITLEBAR_GAP);
 
-        assert_eq!(menu_anchor_x(TopMenu::File, true) - file, 62.);
-        assert_eq!(menu_anchor_x(TopMenu::View, true) - view, 62.);
-        assert_eq!(menu_anchor_x(TopMenu::Options, true) - options, 62.);
-        assert_eq!(menu_anchor_x(TopMenu::Help, true) - help, 62.);
+        assert_eq!(menu_anchor_x(TopMenu::File, true, Locale::En) - file, 62.);
+        assert_eq!(menu_anchor_x(TopMenu::View, true, Locale::En) - view, 62.);
+        assert_eq!(
+            menu_anchor_x(TopMenu::Options, true, Locale::En) - options,
+            62.
+        );
+        assert_eq!(menu_anchor_x(TopMenu::Help, true, Locale::En) - help, 62.);
+
+        let (ja_file_w, ja_view_w, ja_opt_w, _) = top_menu_widths(Locale::Ja);
+        let ja_file = menu_anchor_x(TopMenu::File, false, Locale::Ja);
+        assert_eq!(
+            menu_anchor_x(TopMenu::View, false, Locale::Ja),
+            ja_file + ja_file_w + TITLEBAR_GAP
+        );
+        assert_eq!(
+            menu_anchor_x(TopMenu::Help, false, Locale::Ja),
+            ja_file + ja_file_w + ja_view_w + ja_opt_w + 3. * TITLEBAR_GAP
+        );
     }
 
     #[test]
