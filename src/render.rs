@@ -1843,7 +1843,9 @@ mod tests {
         let new = parse("text", 9);
         let mut runs = Vec::new();
         for (ix, block) in old.blocks.iter().enumerate() {
-            let Block::CodeBlock(data) = block else { panic!() };
+            let Block::CodeBlock(data) = block else {
+                panic!()
+            };
             runs.push(cache.get_or_highlight(ix, &data.code, data.language.as_deref(), theme));
         }
         assert_eq!(cache.len(), 3);

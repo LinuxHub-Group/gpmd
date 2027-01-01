@@ -252,7 +252,7 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 - **Read other files**: open TXT, source code, logs or configs as literal, searchable text. PNG, JPEG, GIF, WebP, BMP and simple self-contained SVG drawings open as still images. Unsupported SVG features fall back to literal source within the text preview limits. These tabs are read-only; use **File → Reload** to refresh them. Other formats such as PDF offer **Open with Default App**.
 - **Browse a folder tree**: use **File → Open Folder…**, drop a directory or run `mdview ./docs`. Click the root to fold it. Unrelated open notes appear above the tree. Hidden and non-Markdown files are shown by default; select **Markdown Only** in **Settings → General** to filter them. Use the heading button on the right or **View → Jump to Heading** for chapters.
 - **Find in document**: press `Ctrl+F` / `Cmd+F`, then `Enter` or `Shift+Enter` to move between highlighted matches. During composition, `Enter` confirms the text and `Esc` cancels just the composition. Press `Esc` again to close Find.
-- **Live reload**: saved notes refresh in place. Switching back to a recent note rechecks the file before reusing parsed content. Up to eight parsed notes can share a fixed memory budget. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. A copy keeps your draft's BOM and line endings. Unsaved text is never silently merged. If sync software blocks a save, check the original and recovery files before trying a regular local copy.
+- **Live reload**: saved notes refresh in place. Switching back to a recent note rechecks the file before reusing parsed content. Open tabs share a fixed parse budget; the cache keeps version details instead of a second copy of the source. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. A copy keeps your draft's BOM and line endings. Unsaved text is never silently merged. If sync software blocks a save, check the original and recovery files before trying a regular local copy.
 - **Virtualized rendering** via GPUI `ListState` with visible Zed-style scrollbars so multi-megabyte documents scroll smoothly.
 - **External editor handoff**: open the active file in your preferred editor via **File → Edit in External Editor** or `Ctrl+E` / `Cmd+E`.
 - **Common HTML labels**: <kbd>Ctrl</kbd> + <kbd>S</kbd>, <mark>important</mark>, V<sub>1</sub> and t<sup>2</sup>. Details and summaries stay expanded so their text is searchable.
@@ -3745,7 +3745,9 @@ impl MdViewApp {
         let md = self.theme.markdown;
         let doc = Arc::clone(&self.document);
         let app_weak = cx.entity().downgrade();
-        let selection = self.text_selection.for_preview(&doc, self.focus_handle.clone());
+        let selection = self
+            .text_selection
+            .for_preview(&doc, self.focus_handle.clone());
         if selection.dragging_preview() && !self.modal() {
             let map = selection.clone();
             let view = app_weak.clone();

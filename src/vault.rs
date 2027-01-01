@@ -59,6 +59,32 @@ fn plain_text(text: &str) -> bool {
         .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
 }
 
+/// Version evidence only. Keeping this in a parse cache neither pins the
+/// source text nor grants a write handle or ownership of a recovery slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteVersion {
+    path: PathBuf,
+    identity: Option<Identity>,
+    digest: [u8; 32],
+    read_only: Option<String>,
+}
+
+impl NoteVersion {
+    pub fn matches(&self, other: &Snapshot) -> bool {
+        other.matches_version(
+            &self.path,
+            self.identity,
+            &self.digest,
+            self.read_only.as_deref(),
+        )
+    }
+
+    /// Owned allocations, excluding the inline fields of the stamp itself.
+    pub fn heap_bytes(&self) -> usize {
+        self.path.capacity() + self.read_only.as_ref().map_or(0, String::capacity)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub text: Arc<str>,
@@ -258,11 +284,35 @@ impl Snapshot {
         updated
     }
 
+    pub fn version(&self) -> NoteVersion {
+        NoteVersion {
+            path: self.path.clone(),
+            identity: self.identity,
+            digest: self.digest,
+            read_only: self.read_only.clone(),
+        }
+    }
+
     pub fn same_version(&self, other: &Self) -> bool {
-        self.digest == other.digest
-            && self.path == other.path
-            && self.identity == other.identity
-            && self.read_only == other.read_only
+        other.matches_version(
+            &self.path,
+            self.identity,
+            &self.digest,
+            self.read_only.as_deref(),
+        )
+    }
+
+    fn matches_version(
+        &self,
+        path: &Path,
+        identity: Option<Identity>,
+        digest: &[u8; 32],
+        read_only: Option<&str>,
+    ) -> bool {
+        &self.digest == digest
+            && self.path == path
+            && self.identity == identity
+            && self.read_only.as_deref() == read_only
     }
 
     pub fn lossy(&self) -> bool {

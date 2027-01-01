@@ -5,30 +5,32 @@ use super::*;
 use mdview::markdown::{TableCell, TextSpan};
 use std::mem::{size_of, size_of_val};
 
-// A three-entry limit repeatedly reparsed small notes interleaved with
-// two large ones even though all five fit the byte budget. See reading-bench.
-const MAX_ENTRIES: usize = 8;
+// Keep at most one entry per tab while the whole working set fits. Smaller
+// counts cause avoidable reparsing in round-robin navigation. See reading-bench.
+const MAX_ENTRIES: usize = MAX_TABS;
 const MAX_BYTES: usize = 48 * 1024 * 1024;
 
 #[derive(Clone)]
 pub(in crate::app) struct Candidate {
-    base: Snapshot,
+    version: vault::NoteVersion,
     parsed: LoadedDocument,
     bytes: usize,
 }
 
 impl Candidate {
     pub(super) fn prepare(base: &Snapshot, parsed: &LoadedDocument) -> Option<Self> {
-        let bytes = weight(base, parsed);
+        let version = base.version();
+        // Account for the version stamp and the path used as a lookup key.
+        let bytes = weight(parsed) + 2 * version.heap_bytes();
         (bytes <= MAX_BYTES).then(|| Self {
-            base: base.clone(),
+            version,
             parsed: parsed.clone(),
             bytes,
         })
     }
 
     pub(super) fn reuse(self, base: &Snapshot, font: f32, width: f32) -> Option<Self> {
-        if !self.base.same_version(base) {
+        if !self.version.matches(base) {
             return None;
         }
         // The layout may have changed while this tab was in the background.
@@ -96,10 +98,9 @@ fn row_bytes(cells: &[TableCell]) -> usize {
     size_of_val(cells) + 16 + cells.iter().map(|cell| spans_bytes(cell)).sum::<usize>()
 }
 
-fn weight(base: &Snapshot, parsed: &LoadedDocument) -> usize {
+fn weight(parsed: &LoadedDocument) -> usize {
     let doc = &parsed.doc;
     let mut bytes = 1024
-        + base.text.len()
         + doc.title.as_ref().map_or(0, String::capacity)
         + doc.blocks.capacity() * size_of::<Block>()
         + parsed.lines.capacity() * size_of::<usize>()
@@ -166,6 +167,10 @@ mod tests {
         let first = Opened::read(&note, 14., 800.).unwrap();
         let cached = first.reuse.clone().unwrap();
         assert!(cached.bytes > first.base.text.len());
+        assert_eq!(Arc::strong_count(&first.base.text), 1);
+        let mut restricted = first.base.clone();
+        restricted.read_only = Some("changed permissions".into());
+        assert!(cached.clone().reuse(&restricted, 14., 800.).is_none());
         let second = Opened::read_with(&note, 22., 410., Some(cached.clone())).unwrap();
         assert!(Arc::ptr_eq(&first.parsed.doc, &second.parsed.doc));
         assert!(Arc::ptr_eq(&first.parsed.lines, &second.parsed.lines));
