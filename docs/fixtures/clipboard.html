@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<title>工作区剪贴板验收 · 离线样例</title>
+<style>
+  :root { color-scheme: light dark; font: 16px/1.6 system-ui, sans-serif }
+  body { max-width: 44rem; margin: 3rem auto; padding: 0 1rem }
+  section { padding: .75rem 1.25rem; border: 1px solid #8888; border-radius: 8px }
+  pre { overflow: auto; tab-size: 4 }
+  table { border-collapse: collapse }
+  td, th { border: 1px solid #8888; padding: .25rem .8rem; text-align: left }
+</style>
+<body>
+<h1>工作区剪贴板验收</h1>
+<p>使用测试笔记。分别选择每个框里的内容，复制后在源码区按 Ctrl+V。再撤销一次并用 Ctrl+Shift+V 对比。无需点击链接。</p>
+<h2>1 · 网页片段</h2>
+<section>
+<!-- prose -->
+<h3>电流采样 🙂</h3>
+<p><strong>配置</strong>：在 <em>中心对齐</em> 模式下读取 <code>ADC_DR</code>。<a href="https://example.invalid/notes">参考笔记</a></p>
+<blockquote>先测零点，再测满量程。</blockquote>
+<ul><li>记录温度</li><li>复核增益</li></ul>
+<pre><code>if (ready &amp;&amp; raw &lt; 4096) {
+	TIM1_CCR4 = raw;
+    sample(raw);
+}</code></pre>
+<!-- /prose -->
+</section>
+<h2>2 · 简单表格（保留空格位与竖线）</h2>
+<section>
+<!-- cells -->
+<table>
+<tr><th>通道</th><th>寄存器</th><th>备注</th></tr>
+<tr><td>CH1</td><td>ADC_DR</td><td>A | B</td></tr>
+<tr><td>CH2</td><td></td><td>保留空列</td></tr>
+</table>
+<!-- /cells -->
+</section>
+<h2>3 · 合并单元格（应回退纯文本）</h2>
+<section>
+<!-- merged -->
+<table>
+<tr><th colspan="2">触发配置</th></tr>
+<tr><td>寄存器</td><td>TIM1_CCR4</td></tr>
+</table>
+<!-- /merged -->
+</section>
+</body>
+</html>

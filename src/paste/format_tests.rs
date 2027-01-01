@@ -244,6 +244,37 @@ fn only_http_links_survive_and_literals_cannot_create_resources() {
 }
 
 #[test]
+fn offline_windows_field_fixture_preserves_code_and_rejects_merged_cells() {
+    let page = include_str!("../../docs/fixtures/clipboard.html");
+    let convert = |name: &str| {
+        let html = page
+            .split_once(&format!("<!-- {name} -->"))
+            .unwrap()
+            .1
+            .split_once(&format!("<!-- /{name} -->"))
+            .unwrap()
+            .0;
+        let text = Text::capture(false, |format, _| match format {
+            Format::Html => Some(cf_html(html)),
+            Format::Utf8 => Some(b"plain fallback".to_vec()),
+            _ => None,
+        });
+        text.resolve().unwrap()
+    };
+    let prose = convert("prose");
+    assert!(prose.contains("### 电流采样 🙂"), "{prose}");
+    assert!(
+        prose.contains("[参考笔记](https://example.invalid/notes)"),
+        "{prose}"
+    );
+    assert!(prose.contains("if (ready && raw < 4096) {\n\tTIM1_CCR4 = raw;\n    sample(raw);\n}"));
+    let cells = convert("cells");
+    assert!(cells.contains(r"A \| B"), "{cells}");
+    assert!(cells.contains("| CH2 |  | 保留空列 |"), "{cells}");
+    assert_eq!(convert("merged"), "plain fallback");
+}
+
+#[test]
 fn excel_sections_empty_cells_and_bare_rows() {
     let head = "<tr><th>产品</th><th>B</th><th></th></tr>";
     let row = "<tr><td rowspan='1'><span>a|b</span></td><td>&nbsp;</td><td>[x](y)</td></tr>";

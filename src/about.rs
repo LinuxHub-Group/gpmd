@@ -125,7 +125,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     keys: vec![format!("{mod_key}+X")],
                 },
                 ShortcutRow {
-                    label: "Paste text or image; Windows converts simple HTML and tables",
+                    label: "Paste text or image; Windows converts simple HTML and unmerged tables",
                     keys: vec![format!("{mod_key}+V")],
                 },
                 ShortcutRow {
