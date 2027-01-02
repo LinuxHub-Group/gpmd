@@ -23,7 +23,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Product description shown beneath the app name and version.
 const APP_DESCRIPTION: &str =
-    "A native local Markdown knowledge base with linked reading and editing panes, expanded HTML summaries, a shared tab cache and read-only previews for text, images and simple SVG drawings.";
+    "A native local Markdown knowledge base with linked reading and editing panes, GitHub-style alerts, expanded HTML summaries, a shared tab cache and read-only previews for text, images and simple SVG drawings.";
 
 /// GPUI version displayed in the About metadata card.
 pub const GPUI_VERSION: &str = "0.3.0";
@@ -160,7 +160,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     keys: Vec::new(),
                 },
                 ShortcutRow {
-                    label: "Jump to a chapter with View → Jump to Heading.",
+                    label: "View → Jump to Heading lists chapters. Find also locates alert titles.",
                     keys: Vec::new(),
                 },
                 action(KeyAction::ToggleTheme),

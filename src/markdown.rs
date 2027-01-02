@@ -9,7 +9,9 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
-use pulldown_cmark::{Alignment, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd};
+use pulldown_cmark::{
+    Alignment, BlockQuoteKind, CodeBlockKind, Event, HeadingLevel, Options, Parser, Tag, TagEnd,
+};
 
 /// Maximum number of body rows kept inside a single [`Block::Table`] before splitting into
 /// continuation chunks (with empty `headers`) so huge tables still virtualize smoothly.
@@ -120,9 +122,11 @@ impl Document {
                     let lines = code.line_count.max(1) as f32;
                     header + pad + margin + lines * code_lh
                 }
-                Block::BlockQuote { spans, .. } => {
+                Block::BlockQuote {
+                    spans, alert_title, ..
+                } => {
                     let lines = estimate_wrapped_lines(spans, (chars_per_line - 4.0).max(18.0));
-                    lines * list_lh + 18.0
+                    lines * list_lh + if *alert_title { 6.0 } else { 18.0 }
                 }
                 Block::ListItem { spans, depth, .. } => {
                     let indent_chars = f32::from(*depth) * 3.0 + 3.0;
@@ -329,6 +333,8 @@ pub enum Block {
     CodeBlock(Box<CodeBlockData>),
     BlockQuote {
         depth: u8,
+        /// A standalone GFM alert marker, kept selectable on its own source line.
+        alert_title: bool,
         spans: Box<[TextSpan]>,
     },
     ListItem {
@@ -478,6 +484,7 @@ fn parse_document(input: &str, with_lines: bool) -> (Document, Vec<usize>) {
         | Options::ENABLE_STRIKETHROUGH
         | Options::ENABLE_TASKLISTS
         | Options::ENABLE_FOOTNOTES
+        | Options::ENABLE_GFM
         | Options::ENABLE_MATH;
 
     let parser = Parser::new_ext(body, options);
@@ -802,6 +809,7 @@ impl DocBuilder {
                 line,
                 Block::BlockQuote {
                     depth: 1,
+                    alert_title: false,
                     spans: spans.into_boxed_slice(),
                 },
             );
@@ -951,9 +959,29 @@ impl DocBuilder {
                 self.blocks.start_line = self.event_line;
                 self.active_heading = Some(heading_level_u8(level));
             }
-            Tag::BlockQuote(_) => {
+            Tag::BlockQuote(kind) => {
                 self.flush_pending_item_if_needed();
                 self.quote_depth = self.quote_depth.saturating_add(1);
+                if let Some(kind) = kind {
+                    // Keep the label independent of the body: a quote may
+                    // begin with a list, code fence or image, or be empty.
+                    let mut label = TextSpan::plain(match kind {
+                        BlockQuoteKind::Note => "Note",
+                        BlockQuoteKind::Tip => "Tip",
+                        BlockQuoteKind::Important => "Important",
+                        BlockQuoteKind::Warning => "Warning",
+                        BlockQuoteKind::Caution => "Caution",
+                    });
+                    label.bold = true;
+                    self.blocks.push_at(
+                        self.event_line,
+                        Block::BlockQuote {
+                            depth: self.quote_depth,
+                            alert_title: true,
+                            spans: Box::new([label]),
+                        },
+                    );
+                }
             }
             Tag::CodeBlock(kind) => {
                 self.flush_pending_item_if_needed();
@@ -1328,6 +1356,7 @@ impl DocBuilder {
             } else if self.quote_depth > 0 {
                 self.blocks.push(Block::BlockQuote {
                     depth: self.quote_depth,
+                    alert_title: false,
                     spans,
                 });
             } else {
@@ -1336,6 +1365,7 @@ impl DocBuilder {
         } else if self.quote_depth > 0 {
             self.blocks.push(Block::BlockQuote {
                 depth: self.quote_depth,
+                alert_title: false,
                 spans,
             });
         } else {
@@ -2705,6 +2735,42 @@ Hello **bold**, *italic*, ~~strike~~, `code`, and [**bold link**](https://exampl
             &doc.blocks[4],
             Block::ListItem { depth: 0, ordered: Some(4), checked: None, .. }
         ));
+    }
+
+    #[test]
+    fn gfm_alerts_keep_selectable_titles_and_independent_body_lines() {
+        for name in ["Note", "Tip", "Important", "Warning", "Caution"] {
+            let source = format!(
+                "> [!{}]\r\n> 采样 `ADC_DR`\r\n\r\n正常",
+                name.to_uppercase()
+            );
+            let (doc, lines) = parse_with_lines(&source);
+            assert_eq!(lines, [1, 2, 4]);
+            assert_eq!(parse(&source).blocks, doc.blocks);
+            assert!(matches!(&doc.blocks[0], Block::BlockQuote {
+                alert_title: true, spans, depth: 1
+            } if spans[0].bold && plain_text(spans) == name));
+            assert!(matches!(&doc.blocks[1], Block::BlockQuote {
+                alert_title: false, spans, depth: 1
+            } if plain_text(spans) == "采样 ADC_DR"));
+        }
+        let source = "> [!tip]\n> ```c\n> int x;\n> ```\n\n> [!NOTE]\n> ![图](a.png)";
+        let (doc, lines) = parse_with_lines(source);
+        assert_eq!(lines, [1, 2, 6, 7]);
+        assert!(matches!(doc.blocks[1], Block::CodeBlock(_)));
+        // Quoted images still use the usual linked alt text.
+        assert!(matches!(&doc.blocks[3], Block::BlockQuote { spans, .. }
+            if plain_text(spans) == "图" && spans[0].link.as_deref() == Some("a.png")));
+    }
+
+    #[test]
+    fn alert_like_text_stays_literal_outside_a_marker_line() {
+        for text in ["[!TIP] inline", "[!TODO]", "[!NOTE", "`[!NOTE]`"] {
+            let doc = parse(&format!("> {text}"));
+            assert!(matches!(&doc.blocks[..], [Block::BlockQuote {
+                alert_title: false, spans, ..
+            }] if plain_text(spans) == text.trim_matches('`')));
+        }
     }
 
     #[test]

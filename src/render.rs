@@ -542,9 +542,11 @@ pub fn render_block(
         }
         Block::Paragraph { spans } => render_paragraph(block_ix, spans, ctx, gpui_cx),
         Block::CodeBlock(data) => render_code_block(block_ix, data, ctx),
-        Block::BlockQuote { depth, spans } => {
-            render_blockquote(block_ix, *depth, spans, ctx, gpui_cx)
-        }
+        Block::BlockQuote {
+            depth,
+            alert_title,
+            spans,
+        } => render_blockquote(block_ix, *depth, *alert_title, spans, ctx, gpui_cx),
         Block::ListItem {
             depth,
             ordered,
@@ -1006,6 +1008,7 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
 fn render_blockquote(
     block_ix: usize,
     depth: u8,
+    alert_title: bool,
     spans: &[TextSpan],
     ctx: &RenderContext,
     gpui_cx: &mut App,
@@ -1018,7 +1021,7 @@ fn render_blockquote(
         .w_full()
         .min_w_0()
         .pl(px(indent))
-        .mb(px(12.))
+        .mb(px(if alert_title { 0. } else { 12. }))
         .child(
             div()
                 .w_full()
@@ -1029,7 +1032,11 @@ fn render_blockquote(
                 .border_color(hsla_from_rgb(md.blockquote_border))
                 .text_size(px(ctx.font_size))
                 .line_height(px(line_height))
-                .text_color(hsla_from_rgb(md.blockquote_text))
+                .text_color(hsla_from_rgb(if alert_title {
+                    md.text
+                } else {
+                    md.blockquote_text
+                }))
                 .child(render_spans(
                     block_ix,
                     selectable_text_id(block_ix, 0),
@@ -1038,7 +1045,7 @@ fn render_blockquote(
                     line_height,
                     ctx,
                     None,
-                    true,
+                    !alert_title,
                     gpui_cx,
                 )),
         )
