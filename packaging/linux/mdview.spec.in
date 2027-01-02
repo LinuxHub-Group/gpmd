@@ -13,7 +13,7 @@ Release:        __RPM_RELEASE__%{?dist}
 Summary:        Lightweight, read-only, Zed-styled Markdown viewer
 
 License:        MIT
-URL:            https://github.com/Xakura/mdview
+URL:            https://github.com/LinuxHub-Group/gpmd
 
 Source0:        mdview
 Source1:        mdview.desktop
@@ -55,6 +55,7 @@ install -D -m 0644 icon.svg %{buildroot}%{_datadir}/icons/hicolor/scalable/apps/
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q %{_datadir}/applications || :
 fi
+touch --no-create %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -q -t -f %{_datadir}/icons/hicolor || :
 fi
@@ -63,6 +64,7 @@ fi
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q %{_datadir}/applications || :
 fi
+touch --no-create %{_datadir}/icons/hicolor >/dev/null 2>&1 || :
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -q -t -f %{_datadir}/icons/hicolor || :
 fi
@@ -76,5 +78,5 @@ fi
 %{_datadir}/icons/hicolor/scalable/apps/mdview.svg
 
 %changelog
-* __CHANGELOG_DATE__ Xakura <https://github.com/Xakura/mdview> - __RPM_VERSION__-__RPM_RELEASE__
+* __CHANGELOG_DATE__ Xakura <https://github.com/LinuxHub-Group/gpmd> - __RPM_VERSION__-__RPM_RELEASE__
 - Packaged mdview __RAW_VERSION__

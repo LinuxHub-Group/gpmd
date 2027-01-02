@@ -7,12 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2027-01-02
+
 ### Added
 - **Multi-language UI (`src/i18n.rs`, `language` config key)**: zero-dependency compile-time localization for all shell UI chrome (menus, context menu, sidebar, Find bar, status bar, Settings, About, and Keyboard Shortcuts) supporting **English**, **简体中文**, **繁體中文**, **日本語**, and **한국어**. Defaults to `Auto` OS locale detection and switches live in **Options → Settings → General → Language**.
 - **Online Markdown images (`src/net.rs`, `src/render.rs`, `src/markdown.rs`, `load_remote_images` config key)**: fetch and render embedded `http://` / `https://` Markdown and HTML `<img>` (including wrapped `<p align="center"><img .../></p>`) images asynchronously via a lean `ureq` (`rustls` + `webpki-roots` + `proxy-from-env`) GPUI `HttpClient` with bounded concurrency (max 8) and a strictly bounded LRU response cache (`64` entries / `16 MB`), plus an **Online Images** toggle under **Settings → General → Network & Updates**.
 - **Automatic & manual update checks (`src/update.rs`, `auto_check_updates` config key)**: one-shot non-blocking GitHub Releases check on startup (with SemVer + prerelease comparison and zero background polling), toggleable via **Settings → General → Network & Updates → Automatically Check for Updates**, alongside manual checks in Settings, **Help → Check for Updates…**, **About mdview**, and a clickable status bar update pill when a newer release is available.
 
+### Changed
+- **Canonical repository URLs (`Cargo.toml`, `README.md`, `src/about.rs`, `packaging/`)**: updated repository, badge, issue tracker, and package homepage links from `Xakura/mdview` to `LinuxHub-Group/gpmd`.
+
 ### Fixed
+- **Linux Wayland & X11 window icon (`src/main.rs`, `src/icons.rs`, `packaging/linux/`)**: set `WindowOptions::app_id = Some("mdview")` so Wayland compositors (`xdg_toplevel::set_app_id`, e.g., KDE Plasma/KWin and GNOME) and X11 window managers (`WM_CLASS`) match `mdview.desktop` instead of falling back to the generic Wayland `W` icon; also pass a cached `128×128` RGBA icon via `WindowOptions::icon` for X11 `_NET_WM_ICON` and refresh `/usr/share/icons/hicolor` mtime in `.deb`/`.rpm` install hooks.
 - **CJK font fallback in code blocks and inline code (`src/settings.rs`, `src/render.rs`, `src/inline_math.rs`, `src/app.rs`)**: configure explicit platform- and locale-aware GPUI `FontFallbacks` chains for monospace code blocks, inline code spans, raw diagram/math source views, and prose containers — preferring installed static CJK monospace fonts (e.g., `Sarasa Mono SC`, `Maple Mono CN`, `Source Han Mono SC`, `LXGW WenKai Mono`), then the active Display Font, then crisp platform CJK sans-serif fonts — preventing Latin-only monospace fonts from falling back to thin variable `Noto Sans CJK` (Linux) or `SimSun` (Windows).
 
 ## [0.5.0] - 2026-12-31
@@ -139,7 +145,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Heading Outline sidebar, `#anchor` jumps, relative `.md` links, drag-and-drop file loading, local image rendering with `[alt]` fallback, and TOML config persistence.
 - Cross-platform release builds for Windows, macOS, and Linux.
 
-[Unreleased]: https://github.com/LinuxHub-Group/gpmd/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/LinuxHub-Group/gpmd/compare/v0.5.1...HEAD
+[0.5.1]: https://github.com/LinuxHub-Group/gpmd/compare/v0.5.0...v0.5.1
 [0.5.0]: https://github.com/LinuxHub-Group/gpmd/compare/v0.4.2...v0.5.0
 [0.4.2]: https://github.com/LinuxHub-Group/gpmd/compare/v0.4.1...v0.4.2
 [0.4.1]: https://github.com/LinuxHub-Group/gpmd/compare/v0.4.0...v0.4.1

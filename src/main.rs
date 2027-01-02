@@ -111,6 +111,11 @@ fn file_url_to_path(url: &str) -> Option<PathBuf> {
     }
 }
 
+/// Desktop application ID matching `packaging/linux/mdview.desktop` (`StartupWMClass=mdview`)
+/// so Wayland compositors (`xdg_toplevel::set_app_id`) and X11 window managers (`WM_CLASS`)
+/// associate windows with the installed desktop entry and icon.
+const APP_ID: &str = "mdview";
+
 fn open_viewer_window(initial_path: Option<PathBuf>, cx: &mut App) {
     let bounds = Bounds::centered(None, size(px(1060.), px(760.)), cx);
     let options = WindowOptions {
@@ -128,7 +133,9 @@ fn open_viewer_window(initial_path: Option<PathBuf>, cx: &mut App) {
                 None
             },
         }),
+        app_id: Some(APP_ID.to_string()),
         window_decorations: Some(WindowDecorations::Client),
+        icon: crate::icons::window_icon(),
         focus: true,
         ..Default::default()
     };

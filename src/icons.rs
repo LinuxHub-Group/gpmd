@@ -5,6 +5,7 @@
 //! without adding any extra Cargo dependencies.
 
 use std::borrow::Cow;
+use std::sync::Arc;
 
 use gpui::{px, svg, AssetSource, Hsla, Result, SharedString, Styled, Svg};
 
@@ -185,10 +186,47 @@ pub fn icon_svg(icon: Icon, size_px: f32, color: Hsla) -> Svg {
         .text_color(color)
 }
 
+/// Decodes the embedded application icon PNG into a square RGBA image of `size × size` pixels.
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+pub fn decode_window_icon_rgba(size: u32) -> Option<image::RgbaImage> {
+    let decoded =
+        image::load_from_memory_with_format(APP_ICON_PNG, image::ImageFormat::Png).ok()?;
+    let rgba = decoded.into_rgba8();
+    if rgba.width() == size && rgba.height() == size {
+        Some(rgba)
+    } else {
+        Some(image::imageops::resize(
+            &rgba,
+            size,
+            size,
+            image::imageops::FilterType::Lanczos3,
+        ))
+    }
+}
+
+/// Returns a cached `128×128` RGBA window icon for Linux/FreeBSD X11 `_NET_WM_ICON`.
+///
+/// Resizing from `512×512` to `128×128` keeps the X11 `ChangeProperty32` payload at ~64 KiB
+/// (well below the 256 KiB baseline X11 request limit) while remaining crisp on 2× HiDPI
+/// taskbars and window switchers. Returns `None` on macOS and Windows where GPUI reads
+/// icons from the app bundle / embedded PE resource instead.
+pub fn window_icon() -> Option<Arc<image::RgbaImage>> {
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    {
+        use std::sync::OnceLock;
+        static CACHED_ICON: OnceLock<Option<Arc<image::RgbaImage>>> = OnceLock::new();
+        CACHED_ICON
+            .get_or_init(|| decode_window_icon_rgba(128).map(Arc::new))
+            .clone()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "freebsd")))]
+    {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
-
     use gpui::SvgRenderer;
 
     use super::*;
@@ -244,5 +282,20 @@ mod tests {
             .list("")
             .unwrap()
             .contains(&SharedString::from(APP_ICON_PATH)));
+    }
+
+    #[test]
+    fn window_icon_decodes_to_128x128_rgba_with_visible_pixels() {
+        let rgba = decode_window_icon_rgba(128).expect("embedded icon.png should decode");
+        assert_eq!(rgba.dimensions(), (128, 128));
+        assert!(rgba.pixels().any(|px| px.0[3] > 0));
+
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        {
+            let first = window_icon().expect("Linux window icon should be Some");
+            let second = window_icon().expect("cached Linux window icon should be Some");
+            assert_eq!(first.dimensions(), (128, 128));
+            assert!(Arc::ptr_eq(&first, &second));
+        }
     }
 }

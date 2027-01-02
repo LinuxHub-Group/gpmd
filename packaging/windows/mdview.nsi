@@ -29,7 +29,7 @@ SetCompressor /SOLID lzma
 !endif
 
 !ifndef APP_URL
-  !define APP_URL "https://github.com/Xakura/mdview"
+  !define APP_URL "https://github.com/LinuxHub-Group/gpmd"
 !endif
 
 !ifndef APP_DESCRIPTION
@@ -37,12 +37,12 @@ SetCompressor /SOLID lzma
 !endif
 
 !ifndef VERSION
-  !define VERSION "0.4.0"
+  !define VERSION "0.5.1"
 !endif
 
 ; Windows PE version info requires strictly numeric X.X.X.X format.
 !ifndef VI_VERSION
-  !define VI_VERSION "0.4.0.0"
+  !define VI_VERSION "0.5.1.0"
 !endif
 
 ; Relative to packaging/windows/ when not overridden with absolute paths.

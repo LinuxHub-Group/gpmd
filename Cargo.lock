@@ -2945,7 +2945,7 @@ dependencies = [
 
 [[package]]
 name = "mdview"
-version = "0.5.1-rc.2"
+version = "0.5.1"
 dependencies = [
  "async-channel",
  "gpui",

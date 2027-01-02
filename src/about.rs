@@ -15,10 +15,10 @@ use crate::icons::{icon_svg, Icon, APP_ICON_PATH};
 use crate::render::hsla_from_rgb;
 
 /// Canonical GitHub repository URL for `mdview`.
-pub const GITHUB_REPO_URL: &str = "https://github.com/Xakura/mdview";
+pub const GITHUB_REPO_URL: &str = "https://github.com/LinuxHub-Group/gpmd";
 
 /// GitHub Issues URL for reporting bugs or requesting features.
-pub const GITHUB_ISSUES_URL: &str = "https://github.com/Xakura/mdview/issues";
+pub const GITHUB_ISSUES_URL: &str = "https://github.com/LinuxHub-Group/gpmd/issues";
 
 /// Package version compiled into the binary.
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -352,7 +352,7 @@ pub fn render_about_modal(
                         .on_click(move |_, window, cx| {
                             on_open_repo(GITHUB_REPO_URL, window, cx);
                         })
-                        .child("github.com/Xakura/mdview")
+                        .child("github.com/LinuxHub-Group/gpmd")
                         .into_any_element(),
                 )),
         )
@@ -881,7 +881,10 @@ mod tests {
     fn metadata_constants_match_package_and_repo() {
         assert_eq!(APP_VERSION, env!("CARGO_PKG_VERSION"));
         assert!(!APP_VERSION.is_empty());
-        assert_eq!(GITHUB_REPO_URL, "https://github.com/Xakura/mdview");
-        assert_eq!(GITHUB_ISSUES_URL, "https://github.com/Xakura/mdview/issues");
+        assert_eq!(GITHUB_REPO_URL, "https://github.com/LinuxHub-Group/gpmd");
+        assert_eq!(
+            GITHUB_ISSUES_URL,
+            "https://github.com/LinuxHub-Group/gpmd/issues"
+        );
     }
 }

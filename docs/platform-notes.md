@@ -24,6 +24,13 @@ Known platform-specific quirks and GPUI `0.3.0` behaviors for `mdview`. Read thi
 - **CJK font fallback**: Do not rely on `".SystemUIFont"` alone on Windows; prefer `Microsoft YaHei UI` for crisp UI rendering and load core Latin + CJK fonts directly into `usvg::fontdb` instead of scanning all fonts in `%SYSTEMROOT%\Fonts`.
 - **External editor launch (`src/editor.rs`)**: Use `CREATE_NO_WINDOW` when spawning CLI wrapper editors (e.g. `code.cmd`, `zed.exe`) to avoid flashing a console window.
 
+## Linux (`gpui_platform_linux 0.3.0`)
+
+- **Window icon & desktop identity (`src/main.rs`, `src/icons.rs`, `packaging/linux/`)**:
+  - `open_viewer_window` sets `WindowOptions::app_id = Some("mdview".to_string())`, which invokes `xdg_toplevel::set_app_id("mdview")` on Wayland and sets `WM_CLASS = ("mdview", "mdview")` on X11 — matching `/usr/share/applications/mdview.desktop` (`StartupWMClass=mdview`, `Icon=mdview`). Without `app_id`, Wayland compositors (such as KDE Plasma/KWin) cannot match the desktop entry and fall back to the generic Wayland `W` icon.
+  - On Linux/FreeBSD, `open_viewer_window` also passes a cached `128×128` RGBA image decoded from embedded `assets/icon.png` via `WindowOptions::icon` (`crate::icons::window_icon`) so X11 windows populate `_NET_WM_ICON` (~64 KiB, well under X11's 256 KiB baseline request limit) even when launched outside a `.deb`/`.rpm` install.
+  - `.deb` / `.rpm` post-install scripts touch `/usr/share/icons/hicolor` in addition to running `gtk-update-icon-cache` so Qt/KDE icon caches also invalidate when GTK tools are absent.
+
 ## Images & Network Support
 
 - `src/main.rs` configures `.with_http_client(Arc::new(MdViewHttpClient::new()))` (`src/net.rs`), backed by `ureq` (`rustls` + `webpki-roots` + `proxy-from-env`), strictly allowing only `http://` / `https://` URLs with max 8 concurrent requests, 32 MiB per-response read cap, and a bounded LRU cache (`64` entries / `16 MB`).

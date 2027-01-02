@@ -126,8 +126,8 @@ Section: utils
 Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
-Maintainer: Xakura <https://github.com/Xakura/mdview>
-Homepage: https://github.com/Xakura/mdview
+Maintainer: Xakura <https://github.com/LinuxHub-Group/gpmd>
+Homepage: https://github.com/LinuxHub-Group/gpmd
 Depends: libc6, libfontconfig1, libxkbcommon0, libxkbcommon-x11-0, libxcb1, libwayland-client0, libvulkan1
 Description: Lightweight, read-only, Zed-styled Markdown viewer
  mdview is a fast, read-only Markdown viewer built with Rust and GPUI.
@@ -143,6 +143,7 @@ if [ "$1" = "configure" ]; then
   if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database -q /usr/share/applications || true
   fi
+  touch --no-create /usr/share/icons/hicolor >/dev/null 2>&1 || true
   if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
   fi
@@ -156,6 +157,7 @@ set -e
 if command -v update-desktop-database >/dev/null 2>&1; then
   update-desktop-database -q /usr/share/applications || true
 fi
+touch --no-create /usr/share/icons/hicolor >/dev/null 2>&1 || true
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
   gtk-update-icon-cache -q -t -f /usr/share/icons/hicolor || true
 fi

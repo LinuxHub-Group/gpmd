@@ -1,7 +1,7 @@
 # <img src="assets/icon.png" alt="mdview icon" width="28" align="absmiddle" /> mdview
 
-[![CI](https://github.com/Xakura/mdview/actions/workflows/ci.yml/badge.svg)](https://github.com/Xakura/mdview/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/Xakura/mdview)](https://github.com/Xakura/mdview/releases/latest)
+[![CI](https://github.com/LinuxHub-Group/gpmd/actions/workflows/ci.yml/badge.svg)](https://github.com/LinuxHub-Group/gpmd/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/LinuxHub-Group/gpmd)](https://github.com/LinuxHub-Group/gpmd/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 A lightweight, read-only, Zed-styled Markdown viewer built with **Rust** and **GPUI**.
@@ -13,7 +13,7 @@ A lightweight, read-only, Zed-styled Markdown viewer built with **Rust** and **G
 
 ## Download
 
-Prebuilt binaries for **Windows (x86_64)**, **macOS (Apple Silicon)**, and **Linux (x86_64)** are available on the [Releases](https://github.com/Xakura/mdview/releases/latest) page.
+Prebuilt binaries for **Windows (x86_64)**, **macOS (Apple Silicon)**, and **Linux (x86_64)** are available on the [Releases](https://github.com/LinuxHub-Group/gpmd/releases/latest) page.
 
 ## Features
 

@@ -1,10 +1,10 @@
 [package]
 name = "mdview"
-version = "0.5.1-rc.2"
+version = "0.5.1"
 edition = "2021"
 description = "Lightweight, read-only, Zed-styled Markdown viewer built with Rust and GPUI"
 license = "MIT"
-repository = "https://github.com/Xakura/mdview"
+repository = "https://github.com/LinuxHub-Group/gpmd"
 readme = "README.md"
 keywords = ["markdown", "viewer", "gpui", "desktop", "reader"]
 categories = ["gui", "text-processing"]
