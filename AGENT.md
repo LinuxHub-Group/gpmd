@@ -53,7 +53,7 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
 
 - **Strict 0% idle CPU/GPU**: rendering is strictly event-driven. Never introduce background polling loops, idle timers, or continuous animations.
 - **Virtualized rendering & compact types**:
-  - Render documents with GPUI `ListState` / `list()` (splitting large GFM tables into 64-row chunks) and long lists (e.g. font pickers) with `uniform_list`.
+  - Render documents with GPUI `ListState` / `list()` (splitting large GFM tables into 32-row chunks) and long lists (e.g. font pickers) with `uniform_list`.
   - Keep `Block` and `TextSpan` compact (`<= 48` bytes each, enforced by unit tests in `src/markdown.rs`).
 - **Strictly bounded LRU caches (entry + memory caps)**:
   - `HighlightCache` (`src/render.rs`): `128` entries / `2 MB` max.
