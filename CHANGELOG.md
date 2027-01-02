@@ -30,6 +30,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explicit version-checked saves, local draft backups with staged images, revision history, conflict actions, close prompts and non-destructive recovery of copies. See README for plaintext storage and limits.
 
 ### Changed
+- Reduce the document tab bar from 41 to 33 px without shrinking filenames or buttons. Trim the padding around loose files in the sidebar to keep the rows aligned.
 - Start opening explicit paths while the native window initializes. Keep file checks, change watching and stale-request cancellation on the same path as in-window navigation.
 - Halve editor index storage on 64-bit systems, release excess capacity after large deletions and speed up long ASCII lines. Keep the 4 MiB editing limit and UTF-16 input semantics.
 - Add an offline clipboard fixture shared by the Windows field checklist and converter tests.

@@ -362,7 +362,7 @@ impl MdViewApp {
             .id("loose-notes")
             .w_full()
             .flex_none()
-            .py(px(5.))
+            .py(px(1.))
             .px(px(5.))
             .max_h(gpui::relative(if root.is_some() { 0.35 } else { 0.65 }))
             .overflow_y_scroll()

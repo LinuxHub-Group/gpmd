@@ -3,8 +3,8 @@
 use super::*;
 use crate::app::folder::controls::{button, segment, tip};
 
-// Align with one loose note in the sidebar: 30px row + 2 × 5px padding + rule.
-pub(super) const BAR_HEIGHT: f32 = 41.;
+// Align with one loose note in the sidebar: 30px row + 2 × 1px padding + rule.
+pub(super) const BAR_HEIGHT: f32 = 33.;
 const LABELED_MODES_WIDTH: f32 = 600.;
 const MIN_TAB_WIDTH: f32 = 104.;
 const TAB_GAP: f32 = 5.;
@@ -119,7 +119,7 @@ impl MdViewApp {
                 .tabs
                 .get(ix + 1)
                 .is_some_and(|next| Some(&next.path) == self.current_path.as_ref());
-            let inset = if active || next_active { 0. } else { 12. };
+            let inset = if active || next_active { 0. } else { 8. };
             let fg = hsla_from_rgb(if active { c.text } else { c.text_muted });
             let group = "note-tab";
             tabs = tabs.child(
