@@ -1,35 +1,41 @@
 //! Selectable rich-text GPUI element with mouse drag selection, double/triple-click,
 //! Shift-click extension, clickable link ranges, and zero idle redraws.
 
+mod document;
+mod pointer;
+
 use crate::search_highlights::SearchHighlights;
-use std::cell::{Cell, RefCell};
+use document::{Position, Selection};
+use mdview::markdown::Document;
+use pointer::PreviewFrame;
+pub(crate) use pointer::{Layout, Target};
+use std::cell::RefCell;
 use std::ops::Range;
 use std::rc::Rc;
+use std::sync::{Arc, Weak};
 
 use gpui::{
-    fill, point, px, size, App, Bounds, CursorStyle, DispatchPhase, Element, ElementId,
-    GlobalElementId, Hitbox, HitboxBehavior, Hsla, InspectorElementId, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString, StyledText,
+    fill, point, px, size, App, Bounds, Element, ElementId, FocusHandle, GlobalElementId, Hitbox,
+    HitboxBehavior, Hsla, InspectorElementId, LayoutId, Pixels, Point, SharedString, StyledText,
     TextLayout, Window,
 };
 
-#[derive(Debug, Default)]
+#[derive(Default)]
 struct SelectionInner {
-    active_id: Option<u64>,
-    text: SharedString,
-    anchor: usize,
-    head: usize,
+    document: Weak<Document>,
+    selection: Option<Selection>,
     dragging: bool,
-    mouse_down_exact_index: Option<usize>,
+    moved: bool,
+    pressed_link: Option<(usize, Point<Pixels>)>,
 }
 
-/// Shared, cheaply cloneable selection controller decoupled from the parent view.
-///
-/// Store one `TextSelection` on the root application state and pass
-/// clones to every [`SelectableText`] element. Only one selectable text block holds an
-/// active selection at a time; starting a new selection in another block clears the old one.
-#[derive(Clone, Debug, Default)]
-pub struct TextSelection(Rc<RefCell<SelectionInner>>);
+/// The app owns only logical endpoints and a weak reference to its immutable document.
+/// `for_preview` additionally supplies a short-lived hit map to this render's elements.
+#[derive(Clone, Default)]
+pub struct TextSelection {
+    inner: Rc<RefCell<SelectionInner>>,
+    frame: Option<Rc<PreviewFrame>>,
+}
 
 impl TextSelection {
     /// Creates an empty text selection state.
@@ -37,161 +43,76 @@ impl TextSelection {
         Self::default()
     }
 
-    /// Returns the currently selected UTF-8 slice if non-empty (for `Ctrl+C` / `Cmd+C`).
+    /// Called once per render, not once per list item. Never retain an obsolete
+    /// document (the host may be dropping a large previous snapshot on a worker).
+    pub fn for_preview(&self, doc: &Arc<Document>, focus: FocusHandle) -> Self {
+        self.bind_document(doc);
+        Self {
+            inner: Rc::clone(&self.inner),
+            frame: Some(Rc::new(PreviewFrame::new(focus))),
+        }
+    }
+
+    fn bind_document(&self, doc: &Arc<Document>) {
+        let document = Arc::downgrade(doc);
+        let mut inner = self.inner.borrow_mut();
+        if !inner.document.ptr_eq(&document) {
+            *inner = SelectionInner {
+                document,
+                ..Default::default()
+            };
+        }
+    }
+
     pub fn selected_text(&self) -> Option<String> {
-        let inner = self.0.borrow();
-        inner.active_id?;
-        let range = normalized_clamped_range(&inner.text, inner.anchor, inner.head);
-        if range.is_empty() {
-            None
-        } else {
-            Some(inner.text[range].to_string())
-        }
+        let inner = self.inner.borrow();
+        inner.selection?.copy(inner.document.upgrade()?.as_ref())
     }
 
-    /// Clears any active selection.
-    ///
-    /// Returns `true` if a visible (non-empty) selection was cleared so callers can
-    /// trigger `cx.notify()` only when visual state actually changed.
     pub fn clear(&self) -> bool {
-        let mut inner = self.0.borrow_mut();
-        let had_visible_selection = inner.active_id.is_some()
-            && !normalized_clamped_range(&inner.text, inner.anchor, inner.head).is_empty();
-        inner.active_id = None;
-        inner.text = SharedString::default();
-        inner.anchor = 0;
-        inner.head = 0;
+        let visible = self.has_selection();
+        let mut inner = self.inner.borrow_mut();
+        inner.selection = None;
         inner.dragging = false;
-        inner.mouse_down_exact_index = None;
-        had_visible_selection
+        inner.moved = false;
+        inner.pressed_link = None;
+        visible
     }
 
-    /// Returns `true` when there is a non-empty text selection.
     pub fn has_selection(&self) -> bool {
-        let inner = self.0.borrow();
-        inner.active_id.is_some()
-            && !normalized_clamped_range(&inner.text, inner.anchor, inner.head).is_empty()
+        self.inner
+            .borrow()
+            .selection
+            .is_some_and(|s| s.anchor != s.head)
     }
 
-    /// Returns the ID of the currently active selectable element, if any.
-    pub fn active_id(&self) -> Option<u64> {
-        self.0.borrow().active_id
+    fn active_id(&self) -> Option<u64> {
+        self.inner.borrow().selection.map(|s| s.anchor.id)
     }
 
-    /// Returns the normalized `start..end` UTF-8 byte range for `id` if it owns a
-    /// non-empty selection.
-    pub fn selection_for(&self, id: u64) -> Option<Range<usize>> {
-        let inner = self.0.borrow();
-        if inner.active_id != Some(id) {
-            return None;
-        }
-        let range = normalized_clamped_range(&inner.text, inner.anchor, inner.head);
-        if range.is_empty() {
-            None
-        } else {
-            Some(range)
-        }
+    pub(crate) fn selection_for(&self, id: u64, len: usize) -> Option<Range<usize>> {
+        self.inner.borrow().selection?.range_for(id, len)
     }
 
-    /// Returns `true` while a left-mouse drag is actively in progress for `id`.
-    pub fn is_dragging(&self, id: u64) -> bool {
-        let inner = self.0.borrow();
-        inner.dragging && inner.active_id == Some(id)
-    }
-
-    /// Starts a drag selection on `id` with initial `anchor` and `head` byte offsets.
-    #[allow(dead_code)]
-    pub fn begin_drag(&self, id: u64, full_text: SharedString, anchor: usize, head: usize) {
-        self.begin_drag_internal(id, full_text, anchor, head, None);
-    }
-
-    fn begin_drag_internal(
-        &self,
-        id: u64,
-        full_text: SharedString,
-        anchor: usize,
-        head: usize,
-        mouse_down_exact_index: Option<usize>,
-    ) {
-        let anchor = clamp_to_char_boundary(&full_text, anchor);
-        let head = clamp_to_char_boundary(&full_text, head);
-        let mut inner = self.0.borrow_mut();
-        inner.active_id = Some(id);
-        inner.text = full_text;
-        inner.anchor = anchor;
-        inner.head = head;
-        inner.dragging = true;
-        inner.mouse_down_exact_index = mouse_down_exact_index;
-    }
-
-    /// Sets a completed (non-dragging) selection on `id`, returning `true` if the
-    /// active element or byte range changed.
-    pub fn set_selection(
-        &self,
-        id: u64,
-        full_text: SharedString,
-        anchor: usize,
-        head: usize,
-    ) -> bool {
-        let anchor = clamp_to_char_boundary(&full_text, anchor);
-        let head = clamp_to_char_boundary(&full_text, head);
-        let mut inner = self.0.borrow_mut();
-        let changed = inner.active_id != Some(id)
-            || inner.anchor != anchor
-            || inner.head != head
-            || inner.dragging;
-        inner.active_id = Some(id);
-        inner.text = full_text;
-        inner.anchor = anchor;
-        inner.head = head;
-        inner.dragging = false;
-        inner.mouse_down_exact_index = None;
-        changed
-    }
-
-    /// Extends an existing selection on `id` (e.g. via Shift+click), preserving the
-    /// original anchor and entering drag mode so Shift+drag also works smoothly.
-    pub fn extend_from_anchor(&self, id: u64, head: usize) -> bool {
-        let mut inner = self.0.borrow_mut();
-        if inner.active_id != Some(id) {
+    fn move_head(&self, head: Position) -> bool {
+        let mut inner = self.inner.borrow_mut();
+        let Some(selection) = inner.selection.as_mut() else {
+            return false;
+        };
+        if selection.head == head {
             return false;
         }
-        let clamped = clamp_to_char_boundary(&inner.text, head);
-        let changed = inner.head != clamped;
-        inner.head = clamped;
-        inner.dragging = true;
-        inner.mouse_down_exact_index = None;
-        changed
-    }
-
-    /// Updates the drag head for `id`, returning `true` if the clamped byte offset changed.
-    pub fn update_drag(&self, id: u64, head: usize) -> bool {
-        let mut inner = self.0.borrow_mut();
-        if !inner.dragging || inner.active_id != Some(id) {
-            return false;
-        }
-        let clamped = clamp_to_char_boundary(&inner.text, head);
-        if inner.head == clamped {
-            return false;
-        }
-        inner.head = clamped;
+        selection.head = head;
+        // A drag that happens to return to its start is not a link click.
+        inner.pressed_link = None;
         true
     }
 
-    /// Ends any active drag gesture while keeping the resulting selection highlighted.
     pub fn end_drag(&self) {
-        let mut inner = self.0.borrow_mut();
+        let mut inner = self.inner.borrow_mut();
         inner.dragging = false;
-        inner.mouse_down_exact_index = None;
-    }
-
-    fn mouse_down_exact_index(&self, id: u64) -> Option<usize> {
-        let inner = self.0.borrow();
-        if inner.active_id == Some(id) {
-            inner.mouse_down_exact_index
-        } else {
-            None
-        }
+        inner.moved = false;
+        inner.pressed_link = None;
     }
 }
 
@@ -202,16 +123,6 @@ pub fn clamp_to_char_boundary(text: &str, idx: usize) -> usize {
         pos -= 1;
     }
     pos
-}
-
-fn normalized_clamped_range(text: &str, anchor: usize, head: usize) -> Range<usize> {
-    let a = clamp_to_char_boundary(text, anchor);
-    let b = clamp_to_char_boundary(text, head);
-    if a <= b {
-        a..b
-    } else {
-        b..a
-    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -291,12 +202,7 @@ pub fn word_range_at(text: &str, byte_idx: usize) -> Range<usize> {
     start..end
 }
 
-#[derive(Default)]
-struct SelectableTextState {
-    hovering_link: Rc<Cell<bool>>,
-}
-
-type LinkClickHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
+pub(crate) type LinkClickHandler = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 /// Shared callback invoked when a [`SelectableText`] selection starts, updates, or clears.
 pub type SelectionChangeHandler = Rc<dyn Fn(&mut Window, &mut App)>;
 
@@ -385,7 +291,7 @@ fn closest_index_for_position(layout: &TextLayout, position: Point<Pixels>) -> u
 
     for line in &lines {
         let line_bottom = line_origin.y + line.size(line_height).height;
-        if position.y > line_bottom {
+        if position.y >= line_bottom {
             line_origin.y = line_bottom;
             line_start_ix += line.len() + 1;
         } else {
@@ -554,7 +460,7 @@ impl Element for SelectableText {
 
     fn paint(
         &mut self,
-        global_id: Option<&GlobalElementId>,
+        _global_id: Option<&GlobalElementId>,
         _inspector_id: Option<&InspectorElementId>,
         _bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
@@ -573,7 +479,7 @@ impl Element for SelectableText {
                 search.paint(rect, active, window, cx);
             });
         }
-        if let Some(range) = self.selection.selection_for(self.id) {
+        if let Some(range) = self.selection.selection_for(self.id, layout.len()) {
             paint_selection_quads(&layout, std::iter::once((range, false)), |rect, _| {
                 window.paint_quad(fill(rect, self.selection_color));
             });
@@ -582,182 +488,15 @@ impl Element for SelectableText {
         // 3. Paint foreground glyphs and decorations.
         let _ = layout.paint_foreground(window, cx);
 
-        // 4. Cursor style: PointingHand over clickable links, IBeam over text.
-        let mouse_pos = window.mouse_position();
-        let hovering_link_now = !self.link_ranges.is_empty()
-            && !self.selection.is_dragging(self.id)
-            && hitbox.is_hovered(window)
-            && layout
-                .index_for_position(mouse_pos)
-                .ok()
-                .is_some_and(|ix| find_link_range_index(&self.link_ranges, ix).is_some());
-
-        window.set_cursor_style(
-            if hovering_link_now {
-                CursorStyle::PointingHand
-            } else {
-                CursorStyle::IBeam
-            },
+        let target = Target::new(
+            self.id,
+            Layout::Text(layout),
             hitbox,
+            std::mem::take(&mut self.link_ranges),
+            self.on_link_click.take(),
         );
-
-        let hovering_link_cell = if let Some(global_id) = global_id {
-            window.with_element_state::<SelectableTextState, _>(global_id, |state, _| {
-                let state = state.unwrap_or_default();
-                state.hovering_link.set(hovering_link_now);
-                (state.hovering_link.clone(), state)
-            })
-        } else {
-            Rc::new(Cell::new(hovering_link_now))
-        };
-
-        let id = self.id;
-        let is_dragging_now = self.selection.is_dragging(id);
-        let has_links = !self.link_ranges.is_empty();
-        let selection = self.selection.clone();
-        let on_selection_change = self.on_selection_change.clone();
-        let link_ranges = if has_links {
-            Some(Rc::new(std::mem::take(&mut self.link_ranges)))
-        } else {
-            None
-        };
-        let on_link_click = self.on_link_click.take();
-
-        // 5a. MouseDown: single click (drag / Shift-extend), double click (word), triple click (block).
-        {
-            let layout = layout.clone();
-            let hitbox = hitbox.clone();
-            let selection = selection.clone();
-            let on_selection_change = on_selection_change.clone();
-            window.on_mouse_event(
-                move |ev: &MouseDownEvent, phase, window: &mut Window, cx: &mut App| {
-                    if phase != DispatchPhase::Bubble
-                        || ev.button != MouseButton::Left
-                        || !hitbox.is_hovered(window)
-                    {
-                        return;
-                    }
-
-                    let full_text: SharedString = layout.text().into();
-                    let raw_idx = closest_index_for_position(&layout, ev.position);
-                    let idx = clamp_to_char_boundary(&full_text, raw_idx);
-
-                    let mut started_drag = false;
-                    let should_notify = if ev.click_count >= 3 {
-                        selection.set_selection(id, full_text.clone(), 0, full_text.len())
-                    } else if ev.click_count == 2 {
-                        let range = word_range_at(&full_text, idx);
-                        selection.set_selection(id, full_text, range.start, range.end)
-                    } else if ev.modifiers.shift && selection.active_id() == Some(id) {
-                        started_drag = true;
-                        selection.extend_from_anchor(id, idx)
-                    } else {
-                        let had_prev = selection.has_selection();
-                        let exact_idx = layout.index_for_position(ev.position).ok();
-                        selection.begin_drag_internal(id, full_text, idx, idx, exact_idx);
-                        started_drag = true;
-                        had_prev
-                    };
-
-                    cx.stop_propagation();
-
-                    if should_notify {
-                        if let Some(cb) = on_selection_change.as_ref() {
-                            cb(window, cx);
-                        } else {
-                            window.refresh();
-                        }
-                    } else if started_drag {
-                        // Refresh once on drag start so the next frame attaches the active
-                        // MouseMove/MouseUp handlers while idle text elements register none.
-                        window.refresh();
-                    }
-                },
-            );
-        }
-
-        // 5b. MouseMove: attach ONLY while actively dragging this element OR when links exist.
-        // Idle plain-text paragraphs, code blocks, and table cells register zero MouseMove listeners.
-        if is_dragging_now || has_links {
-            let layout = layout.clone();
-            let hitbox = hitbox.clone();
-            let selection = selection.clone();
-            let on_selection_change = on_selection_change.clone();
-            let link_ranges = link_ranges.clone();
-            window.on_mouse_event(
-                move |ev: &MouseMoveEvent, phase, window: &mut Window, cx: &mut App| {
-                    if phase != DispatchPhase::Bubble {
-                        return;
-                    }
-
-                    if selection.is_dragging(id) {
-                        if ev.pressed_button == Some(MouseButton::Left) {
-                            let idx = closest_index_for_position(&layout, ev.position);
-                            if selection.update_drag(id, idx) {
-                                if let Some(cb) = on_selection_change.as_ref() {
-                                    cb(window, cx);
-                                } else {
-                                    window.refresh();
-                                }
-                            }
-                        } else {
-                            // Button released outside window.
-                            selection.end_drag();
-                        }
-                        return;
-                    }
-
-                    if let Some(link_ranges) = link_ranges.as_ref() {
-                        let now_hovering = hitbox.is_hovered(window)
-                            && layout
-                                .index_for_position(ev.position)
-                                .ok()
-                                .is_some_and(|ix| find_link_range_index(link_ranges, ix).is_some());
-                        if now_hovering != hovering_link_cell.get() {
-                            hovering_link_cell.set(now_hovering);
-                            window.refresh();
-                        }
-                    }
-                },
-            );
-        }
-
-        // 5c. MouseUp: attach ONLY while dragging or when clickable links are present.
-        if is_dragging_now || has_links {
-            let layout = layout.clone();
-            let hitbox = hitbox.clone();
-            let selection = selection.clone();
-            window.on_mouse_event(
-                move |ev: &MouseUpEvent, phase, window: &mut Window, cx: &mut App| {
-                    if phase != DispatchPhase::Bubble
-                        || ev.button != MouseButton::Left
-                        || !selection.is_dragging(id)
-                    {
-                        return;
-                    }
-
-                    let was_plain_click = !selection.has_selection();
-                    let down_exact = selection.mouse_down_exact_index(id);
-                    selection.end_drag();
-
-                    if was_plain_click && hitbox.is_hovered(window) {
-                        if let (Some(handler), Some(ranges), Some(up_idx)) = (
-                            on_link_click.as_ref(),
-                            link_ranges.as_ref(),
-                            layout.index_for_position(ev.position).ok(),
-                        ) {
-                            if let Some(up_range_ix) = find_link_range_index(ranges, up_idx) {
-                                let down_matches = down_exact
-                                    .is_none_or(|down_idx| ranges[up_range_ix].contains(&down_idx));
-                                if down_matches {
-                                    handler(up_range_ix, window, cx);
-                                }
-                            }
-                        }
-                    }
-                },
-            );
-        }
+        self.selection
+            .register(target, self.on_selection_change.take(), window);
     }
 }
 
@@ -821,24 +560,36 @@ mod tests {
         assert_eq!(sel.selected_text(), None);
         assert!(!sel.clear());
 
-        let sample: SharedString = "Hi 🦀 世界".into();
-        // Reverse drag from end to byte 4 (mid-emoji -> clamps to 3)
-        sel.begin_drag(42, sample.clone(), sample.len(), 4);
-        assert!(sel.is_dragging(42));
-        assert!(!sel.is_dragging(99));
+        let sample = "Hi 🦀 世界";
+        let doc = Arc::new(mdview::markdown::parse(sample));
+        sel.bind_document(&doc);
+        let id = crate::render::selectable_text_id(0, 0);
+        let pos = |byte| Position { id, byte };
+        let anchor = pos(sample.len());
+        sel.press(
+            Selection {
+                anchor,
+                head: anchor,
+            },
+            false,
+            true,
+            None,
+        );
+        assert!(sel.move_head(pos(3)));
         assert!(sel.has_selection());
-        assert_eq!(sel.selection_for(42), Some(3..sample.len()));
-        assert_eq!(sel.selection_for(99), None);
+        assert_eq!(sel.selection_for(id, sample.len()), Some(3..sample.len()));
+        assert_eq!(sel.selection_for(id + 1, sample.len()), None);
         assert_eq!(sel.selected_text().as_deref(), Some("🦀 世界"));
 
-        // Updating drag to same clamped offset returns false (no redundant redraw)
-        assert!(!sel.update_drag(42, 4));
-        // Updating drag to 0 returns true
-        assert!(sel.update_drag(42, 0));
-        assert_eq!(sel.selected_text().as_deref(), Some("Hi 🦀 世界"));
+        assert!(!sel.move_head(pos(3)));
+        // Even a stale mid-emoji endpoint must clamp safely on copy.
+        assert!(sel.move_head(pos(4)));
+        assert_eq!(sel.selected_text().as_deref(), Some("🦀 世界"));
+        assert!(sel.move_head(pos(0)));
+        assert_eq!(sel.selected_text().as_deref(), Some(sample));
 
         sel.end_drag();
-        assert!(!sel.is_dragging(42));
+        assert!(!sel.inner.borrow().dragging);
         assert!(sel.has_selection());
 
         // Clear returns true once, then false

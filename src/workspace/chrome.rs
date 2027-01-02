@@ -3,13 +3,13 @@
 use super::*;
 use crate::app::folder::controls::{button, segment, tip};
 
-// Align with one loose note in the sidebar: 30px row + 2 × 5px padding + rule.
-const BAR_HEIGHT: f32 = 41.;
+// Align with one loose note in the sidebar: 30px row + 2 × 1px padding + rule.
+pub(super) const BAR_HEIGHT: f32 = 33.;
 const LABELED_MODES_WIDTH: f32 = 600.;
 const MIN_TAB_WIDTH: f32 = 104.;
 const TAB_GAP: f32 = 5.;
-// Three compact buttons, their insets and the right margin take 117px.
-const THREE_MODES_WIDTH: f32 = MIN_TAB_WIDTH + 117.;
+// Reserve room for the file switcher as well as the compact modes.
+const THREE_MODES_WIDTH: f32 = MIN_TAB_WIDTH + 117. + 31.;
 
 impl MdViewApp {
     pub(in crate::app) fn source_focused(&self, window: &Window, cx: &App) -> bool {
@@ -24,13 +24,14 @@ impl MdViewApp {
             if let Some(editor) = &tab.input {
                 let font = self.settings.effective_mono_font(&self.config);
                 let locked = tab.read_only().is_some()
-                    || self.workspace.busy
+                    || (self.workspace.busy && self.workspace.saving.is_none())
                     || self.loading
                     || self.modal()
                     || self.show_settings
                     || self.active_help_modal.is_some();
                 editor.update(cx, |input, _| {
-                    input.set_style(self.theme, font, self.config.font_size, tab.wrap, locked)
+                    input.set_style(self.theme, font, self.config.font_size, tab.wrap, locked);
+                    input.set_line_numbers(self.config.source_line_numbers);
                 });
             }
         }
@@ -39,6 +40,12 @@ impl MdViewApp {
     pub(in crate::app) fn unsaved(&self) -> bool {
         self.tab().is_some_and(|t| t.dirty)
     }
+    pub(in crate::app) fn source_stats(&self, cx: &App) -> Option<(usize, usize)> {
+        let tab = self.tab().filter(|t| t.mode == View::Source)?;
+        let input = tab.input.as_ref()?.read(cx);
+        Some((input.line_count(), input.text().len()))
+    }
+
     pub(in crate::app) fn writing(&self) -> bool {
         self.view_mode() != View::Preview
     }
@@ -49,8 +56,12 @@ impl MdViewApp {
     }
 
     pub(in crate::app) fn show_headings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.outline.is_empty() {
+        if self.workspace.preview_stale {
+            self.refresh_preview(drafts::PreviewDemand::Headings, window, cx);
+        } else if !self.outline.is_empty() {
             self.present(dialogs::Dialog::Headings, window, cx);
+        } else {
+            self.set_transient_notice("No headings in this note", cx);
         }
     }
 
@@ -108,7 +119,7 @@ impl MdViewApp {
                 .tabs
                 .get(ix + 1)
                 .is_some_and(|next| Some(&next.path) == self.current_path.as_ref());
-            let inset = if active || next_active { 0. } else { 12. };
+            let inset = if active || next_active { 0. } else { 8. };
             let fg = hsla_from_rgb(if active { c.text } else { c.text_muted });
             let group = "note-tab";
             tabs = tabs.child(
@@ -197,7 +208,7 @@ impl MdViewApp {
                         div()
                             .id("close-tab")
                             .role(gpui::Role::Button)
-                            .aria_label("Close note")
+                            .aria_label("Close file")
                             .size(px(22.))
                             .flex_none()
                             .rounded(px(4.))
@@ -220,7 +231,24 @@ impl MdViewApp {
                     ),
             );
         }
-        tabs.into_any_element()
+        if self.workspace.tabs.len() < 2 {
+            return tabs.into_any_element();
+        }
+        div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .items_center()
+            .child(tabs)
+            .child(
+                button(self.theme, "open-files", Icon::ChevronDown, "Switch files")
+                    .size(px(28.))
+                    .on_click(cx.listener(|this, event: &gpui::ClickEvent, window, cx| {
+                        this.open_switcher(event.position().x, window, cx);
+                    })),
+            )
+            .into_any_element()
     }
 
     fn view_switch(&self, width: f32, cx: &mut Context<Self>) -> AnyElement {
@@ -300,13 +328,7 @@ impl MdViewApp {
                     .h(px(1.))
                     .bg(hsla_from_rgb(c.border_subtle)),
             );
-        if tab.is_none() {
-            let title = self
-                .current_path
-                .as_ref()
-                .and_then(|p| p.file_name())
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "Welcome guide".into());
+        if self.current_path.is_none() {
             bar = bar
                 .when(!self.workspace.tabs.is_empty(), |el| {
                     el.child(self.tabs(width, cx))
@@ -319,7 +341,7 @@ impl MdViewApp {
                         .truncate()
                         .text_size(px(13.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(title),
+                        .child("Welcome guide"),
                 )
                 .child(
                     tool("close-document", Icon::WindowClose, "Close").on_click(
@@ -329,7 +351,7 @@ impl MdViewApp {
             return bar.into_any_element();
         }
         bar = bar.child(self.tabs(width, cx));
-        if width >= 480. {
+        if tab.is_some() && width >= 480. {
             bar = bar.child(
                 tool(
                     "pin-current",
@@ -344,7 +366,7 @@ impl MdViewApp {
                 .on_click(cx.listener(|this, _, _, cx| this.toggle_pin(cx))),
             );
         }
-        if width >= 390. && !self.outline.is_empty() {
+        if width >= 390. && (!self.outline.is_empty() || self.workspace.preview_stale) {
             bar = bar.child(
                 tool("tools-outline", Icon::List, "Jump to heading")
                     .on_click(cx.listener(|this, _, window, cx| this.show_headings(window, cx))),
@@ -369,8 +391,13 @@ impl MdViewApp {
             .gap(px(3.))
             .when(tab.read_only().is_none(), |el| {
                 el.child(
-                    button(self.theme, "source-image", Icon::Image, "Attach an image")
-                        .on_click(cx.listener(|this, _, window, cx| this.pick_image(window, cx))),
+                    button(
+                        self.theme,
+                        "source-image",
+                        Icon::Image,
+                        "Attach an image or PDF",
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| this.pick_attachment(window, cx))),
                 )
                 .child(
                     button(
@@ -420,7 +447,11 @@ impl MdViewApp {
             .or_else(|| tab.and_then(|t| t.backup_error.as_deref()))
             .or_else(|| {
                 if conflict {
-                    Some("The file changed on disk. Your draft is still open.")
+                    Some(if tab.is_some_and(|t| t.dirty) {
+                        "The file changed on disk. Your draft is still open."
+                    } else {
+                        "The file changed or is unavailable. This tab still shows the last version."
+                    })
                 } else if recovered {
                     Some("An earlier draft is available.")
                 } else {
@@ -484,21 +515,23 @@ impl MdViewApp {
                             self.theme,
                             "Hide this reminder without deleting the draft",
                         ))
-                        .on_click(cx.listener(|this, _, _, cx| {
+                        .on_click(cx.listener(|this, _, window, cx| {
                             if let Some(tab) = this.tab_mut() {
                                 tab.draft_notice_dismissed = true;
+                                this.restore_workspace_focus(window, cx);
                                 cx.notify();
                             }
                         })),
                 )
             })
             .when(self.error_banner.is_some(), |el| {
-                el.child(
-                    action("hide-error", "Dismiss").on_click(cx.listener(|this, _, _, cx| {
+                el.child(action("hide-error", "Dismiss").on_click(cx.listener(
+                    |this, _, window, cx| {
                         this.error_banner = None;
+                        this.restore_workspace_focus(window, cx);
                         cx.notify();
-                    })),
-                )
+                    },
+                )))
             })
             .into_any_element()
     }
@@ -554,7 +587,7 @@ impl MdViewApp {
                     .flex()
                     .when(vertical, |el| el.flex_col())
                     .when(mode != View::Source, |el| {
-                        el.child(self.render_document_canvas(cx))
+                        el.child(self.render_document_canvas(window, cx))
                     })
                     .when(mode == View::Split, |el| {
                         el.child(

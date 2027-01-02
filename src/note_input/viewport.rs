@@ -1,6 +1,6 @@
 //! Byte-anchored viewport. Only shape visible parts and the destinations of
 //! navigation commands. A wrap, resize or font change never reflows the file.
-use super::{buffer::Buffer, Style};
+use super::{buffer::Buffer, ReadingTop, Style};
 use gpui::{
     fill, font, point, px, rgb, size, App, Bounds, ContentMask, Pixels, Point, TextAlign, TextRun,
     Window, WindowTextSystem, WrappedLine,
@@ -324,6 +324,10 @@ impl Bar {
 #[derive(Default)]
 pub(super) struct Viewport {
     top: usize,
+    numbered: bool,
+    gutter_anchor: Option<usize>,
+    following: Option<ReadingTop>,
+    scrolled: bool,
     x: Pixels,
     width: Pixels,
     remainder: Pixels,
@@ -339,12 +343,64 @@ pub(super) struct Viewport {
 }
 
 impl Viewport {
+    pub fn reading_top(&self, doc: &Buffer) -> ReadingTop {
+        if let Some(top) = self.following {
+            return top;
+        }
+        let byte = self.top.min(doc.text.len());
+        if byte > 0
+            && self
+                .rows
+                .last()
+                .is_some_and(|row| row.end() == doc.text.len())
+        {
+            return ReadingTop::End;
+        }
+        let line = doc.line(doc.part(byte));
+        let range = doc.line_range(byte);
+        ReadingTop::Line(
+            line + 1,
+            (byte - range.start) as f32 / range.len().max(1) as f32,
+        )
+    }
+
+    /// Leave text, selection, horizontal position and IME state alone. Defer
+    /// resolving the byte until layout knows the new pane width and wrap mode.
+    pub fn follow(&mut self, doc: &Buffer, top: ReadingTop) {
+        self.top = match top {
+            ReadingTop::End => doc.text.len(),
+            ReadingTop::Line(line, fraction) => {
+                let line = line.saturating_sub(1).min(doc.line(doc.count() - 1));
+                let start = doc.start(doc.first(line));
+                let len = doc.start(doc.first(line + 1)) - start;
+                let offset = ((fraction * len as f32).round() as usize).min(len.saturating_sub(1));
+                doc.text.floor_char_boundary(start + offset)
+            }
+        };
+        self.following = Some(top);
+        self.scrolled = false;
+        self.pending = 0;
+        self.remainder = px(0.);
+        self.reveal = false;
+    }
+
+    pub fn take_scroll(&mut self) -> bool {
+        std::mem::take(&mut self.scrolled)
+    }
+
+    pub fn request_reveal(&mut self) {
+        self.following = None;
+        self.reveal = true;
+    }
+
     pub fn restyle(&mut self, doc: &Buffer) {
         // Changing the wrap setting while reading far from the caret must not
         // jump back to the insertion point. Keep the top source byte anchored.
         let reveal = self.reveal || self.rows.iter().any(|r| r.contains(self.caret(doc)));
+        let following = self.following;
         self.invalidate();
-        self.reveal = reveal;
+        self.following = following;
+        self.reveal = reveal && following.is_none();
     }
     pub fn invalidate(&mut self) {
         self.rows.clear();
@@ -352,7 +408,7 @@ impl Viewport {
         self.width = px(0.);
         self.upstream = false;
         self.goal = None;
-        self.reveal = true;
+        self.request_reveal();
     }
     pub fn caret(&self, doc: &Buffer) -> Caret {
         Caret {
@@ -399,6 +455,9 @@ impl Viewport {
         self.reveal = false;
         self.x = (self.x - delta.x).max(px(0.));
         self.remainder -= delta.y;
+        if delta.y != px(0.) {
+            self.following = None;
+        }
         let rows = (self.remainder / self.height.max(px(1.))).trunc() as isize;
         self.pending = self
             .pending
@@ -425,6 +484,8 @@ impl Viewport {
         self.reveal = false;
         let fraction = bar.fraction(pt, grab);
         if bar.vertical {
+            self.following = None;
+            self.scrolled = true;
             let layout = Layout {
                 doc,
                 style,
@@ -444,8 +505,11 @@ impl Viewport {
             self.x = (self.width - self.area.size.width).max(px(0.)) * fraction;
         }
     }
+    pub fn contains(&self, pt: Point<Pixels>) -> bool {
+        self.bounds.contains(&pt)
+    }
     pub fn native_hit(&self, pt: Point<Pixels>, doc: &Buffer) -> Option<usize> {
-        if !self.bounds.contains(&pt) {
+        if !self.contains(pt) {
             return None;
         }
         self.hit(pt, doc).map(|caret| doc.utf16(caret.byte))
@@ -461,7 +525,7 @@ impl Viewport {
         Some(row.hit(pt.x - self.area.left() + self.x, doc))
     }
     pub fn in_gutter(&self, pt: Point<Pixels>) -> bool {
-        pt.x < self.area.left() - px(4.)
+        self.numbered && pt.x < self.area.left() - px(4.)
     }
     pub fn outside(&self, pt: Point<Pixels>) -> Point<Pixels> {
         let x = pt.x - pt.x.clamp(self.area.left(), self.area.right());
@@ -528,7 +592,12 @@ impl Viewport {
     ) {
         let bounds = bounds.unwrap_or(self.bounds);
         if !bounds.is_empty()
-            && (self.reveal || self.rows.is_empty() || self.pending != 0 || self.bounds != bounds)
+            && (self.reveal
+                || self.following.is_some()
+                || self.rows.is_empty()
+                || self.pending != 0
+                || self.numbered != style.line_numbers
+                || self.bounds != bounds)
         {
             self.layout(bounds, doc, style, system);
         }
@@ -581,19 +650,21 @@ impl Viewport {
         style: &Style,
         system: &WindowTextSystem,
     ) {
-        let line_count = doc.line(doc.count() - 1) + 1;
-        let (gutter, padding, edge) = if style.multiline {
-            let digits = line_count.ilog10() + 1;
-            (
-                px(24. + style.size * 0.7 * digits.max(2) as f32),
-                px(8.),
-                px(10.),
-            )
+        let gutter_changed = self.numbered != style.line_numbers && !self.rows.is_empty();
+        self.numbered = style.line_numbers;
+        let (inset, padding, edge) = if style.multiline {
+            let inset = if self.numbered {
+                let digits = (doc.line(doc.count() - 1) + 1).ilog10() + 1;
+                px(24. + style.size * 0.7 * digits.max(2) as f32)
+            } else {
+                px(8.)
+            };
+            (inset, px(8.), px(10.))
         } else {
             (px(2.), px(0.), px(2.))
         };
         self.height = px((style.size * 1.55).ceil());
-        let width = (bounds.size.width - gutter - edge).max(px(1.));
+        let width = (bounds.size.width - inset - edge).max(px(1.));
         let available = (bounds.size.height - padding * 2.).max(px(1.));
         let count = if style.multiline {
             ((available / self.height) as usize).clamp(1, MAX_ROWS)
@@ -606,12 +677,26 @@ impl Viewport {
             (bounds.size.height - self.height) / 2.
         };
         self.area = Bounds::new(
-            bounds.origin + point(gutter, y),
+            bounds.origin + point(inset, y),
             size(width, self.height * count),
         );
-        if self.bounds != bounds {
+        let following = self.following.take().is_some();
+        let report_scroll = !following && (self.pending != 0 || self.reveal);
+        if self.bounds != bounds && !following && !gutter_changed {
             self.reveal |=
                 self.rows.is_empty() || self.rows.iter().any(|row| row.contains(self.caret(doc)));
+        }
+        // Rewrap around the original top byte, not the caret. Keep that byte
+        // across repeated toggles so rounding to row starts cannot drift up.
+        if following
+            || report_scroll
+            || self.scrolled
+            || self.rows.is_empty()
+            || self.bounds != bounds
+        {
+            self.gutter_anchor = None;
+        } else if gutter_changed {
+            self.gutter_anchor.get_or_insert(self.top);
         }
         self.bounds = bounds;
         let layout = Layout {
@@ -620,7 +705,7 @@ impl Viewport {
             system,
             width,
         };
-        let top = layout.locate(Caret::new(self.top));
+        let top = layout.locate(Caret::new(self.gutter_anchor.unwrap_or(self.top)));
         let top = layout.walk(top, std::mem::take(&mut self.pending));
         self.rows = layout.visible(top, count);
         let caret = self.caret(doc);
@@ -633,6 +718,7 @@ impl Viewport {
             };
             self.rows = layout.visible(top, count);
         }
+        self.scrolled |= report_scroll && self.top != self.rows[0].start();
         self.top = self.rows[0].start();
         if style.wrap {
             self.width = width;
@@ -687,7 +773,7 @@ impl Viewport {
         cx: &mut App,
     ) {
         let chrome = style.theme.chrome;
-        if style.multiline {
+        if self.numbered {
             for (i, row) in self.rows.iter().enumerate() {
                 let id = row.part.id;
                 if row.soft_start() {
@@ -854,6 +940,69 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
+    fn source_line_numbers_reclaim_width_and_preserve_the_wrapped_top() {
+        use super::super::buffer::Selection;
+        let system = WindowTextSystem::new(std::sync::Arc::new(gpui::TextSystem::new(
+            gpui_platform::current_platform(true).text_system(),
+        )));
+        let mut style = Style {
+            theme: mdview::theme::Theme::light(),
+            font: ".SystemUIFont".into(),
+            size: 14.,
+            multiline: true,
+            line_numbers: true,
+            wrap: true,
+            read_only: false,
+        };
+        let mut doc = Buffer::new(format!(
+            "{}{}",
+            "row\n".repeat(120),
+            "中文 🙂 source text ".repeat(100)
+        ));
+        let selection = Selection { anchor: 3, head: 0 };
+        doc.select(selection);
+        let mut view = Viewport::default();
+        let bounds = Bounds::new(point(px(15.), px(20.)), size(px(240.), px(120.)));
+        view.follow(&doc, ReadingTop::Line(121, 0.5));
+        view.layout(bounds, &doc, &style, &system);
+        let numbered = view.area;
+        let margin = point(bounds.left() + px(1.), numbered.top() + px(1.));
+        let anchor = view.top;
+        assert!(view.rows[0].soft_start());
+        assert!(view.in_gutter(margin));
+
+        // Native IME queries may arrive before the next paint.
+        style.line_numbers = false;
+        view.ensure_layout(None, &doc, &style, &system);
+        assert_eq!(view.area.left(), bounds.left() + px(8.));
+        assert!(view.area.size.width > numbered.size.width);
+        assert!(!view.in_gutter(margin));
+        assert_eq!(view.native_hit(margin, &doc), Some(doc.utf16(view.top)));
+        assert!(view.rows[0].contains(Caret::new(anchor)));
+        view.layout(bounds, &doc, &style, &system);
+        style.line_numbers = true;
+        view.ensure_layout(None, &doc, &style, &system);
+        assert_eq!(view.area, numbered);
+        assert!(view.in_gutter(margin));
+        assert_eq!(view.top, anchor);
+        assert_eq!(doc.sel, selection);
+        assert!(!view.take_scroll());
+
+        // A real scroll replaces the old anchor, even with the caret visible.
+        view.scroll(point(px(0.), -view.height));
+        view.layout(bounds, &doc, &style, &system);
+        assert!(view.take_scroll());
+        let scrolled = view.top;
+        assert!(scrolled > anchor);
+        doc.select(Selection::caret(view.rows.last().unwrap().start()));
+        style.line_numbers = false;
+        view.layout(bounds, &doc, &style, &system);
+        assert!(view.rows[0].contains(Caret::new(scrolled)));
+        assert!(!view.take_scroll());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
     fn candidate_tracks_utf16_preedit_wrap_scroll_and_resize_before_paint() {
         let system = WindowTextSystem::new(std::sync::Arc::new(gpui::TextSystem::new(
             gpui_platform::current_platform(true).text_system(),
@@ -863,6 +1012,7 @@ mod tests {
             font: ".SystemUIFont".into(),
             size: 14.,
             multiline: true,
+            line_numbers: true,
             wrap: true,
             read_only: false,
         };
@@ -919,6 +1069,7 @@ mod tests {
             font: ".SystemUIFont".into(),
             size: 14.,
             multiline: true,
+            line_numbers: true,
             wrap: true,
             read_only: false,
         };
@@ -957,6 +1108,8 @@ mod tests {
         assert_eq!(view.rows.last().unwrap().start(), doc.text.len());
         assert_eq!(view.x, px(0.));
         assert_eq!(view.rectangles(doc.sel.range()).len(), 1);
+        assert_eq!(view.reading_top(&doc), ReadingTop::End);
+        assert!(view.take_scroll());
         let top = view.top;
         view.scroll(point(px(0.), view.height));
         view.layout(bounds, &doc, &style, &system);
@@ -966,6 +1119,20 @@ mod tests {
         style.wrap = true;
         view.layout(bounds, &doc, &style, &system);
         assert_eq!(view.top, top);
+        let selection = doc.sel.range();
+        view.follow(&doc, ReadingTop::Line(12_345, 0.));
+        let mut resized = bounds;
+        resized.size.width = px(310.);
+        view.layout(resized, &doc, &style, &system);
+        assert_eq!(view.reading_top(&doc), ReadingTop::Line(12_345, 0.));
+        assert!(!view.take_scroll());
+        assert_eq!(doc.sel.range(), selection);
+        view.follow(&doc, ReadingTop::Line(1, 0.5));
+        view.layout(bounds, &doc, &style, &system);
+        assert!(matches!(view.reading_top(&doc), ReadingTop::Line(1, f) if f > 0.35 && f <= 0.51));
+        view.follow(&doc, ReadingTop::End);
+        view.layout(bounds, &doc, &style, &system);
+        assert_eq!(view.reading_top(&doc), ReadingTop::End);
         assert_eq!(
             view.native_hit(bounds.origin - point(px(5.), px(0.)), &doc),
             None

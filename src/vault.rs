@@ -30,6 +30,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::NamedTempFile;
 
+/// Images and PDFs share one attachment budget per draft.
+pub const MAX_ATTACHMENTS: usize = 32;
+pub const MAX_ATTACHMENT_BYTES: usize = 16 * 1024 * 1024;
 const MAX_NOTE: usize = 32 * 1024 * 1024;
 const BOM: &[u8] = b"\xef\xbb\xbf";
 const CONFLICT: &str = "Note changed on disk. Keep your draft and reload or save a copy.";
@@ -56,6 +59,32 @@ fn plain_text(text: &str) -> bool {
         .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
 }
 
+/// Version evidence only. Keeping this in a parse cache neither pins the
+/// source text nor grants a write handle or ownership of a recovery slot.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct NoteVersion {
+    path: PathBuf,
+    identity: Option<Identity>,
+    digest: [u8; 32],
+    read_only: Option<String>,
+}
+
+impl NoteVersion {
+    pub fn matches(&self, other: &Snapshot) -> bool {
+        other.matches_version(
+            &self.path,
+            self.identity,
+            &self.digest,
+            self.read_only.as_deref(),
+        )
+    }
+
+    /// Owned allocations, excluding the inline fields of the stamp itself.
+    pub fn heap_bytes(&self) -> usize {
+        self.path.capacity() + self.read_only.as_ref().map_or(0, String::capacity)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Snapshot {
     pub text: Arc<str>,
@@ -75,27 +104,90 @@ pub struct Snapshot {
 /// Preview remains available for read-only files, hard links and non-editable
 /// encodings. No metadata directory is created. Regular disk I/O can block.
 pub fn read(path: &Path) -> Result<Snapshot> {
+    read_guarded(path, ReadMode::Note, |path, bytes, file, editable| {
+        Snapshot::decode(path, bytes, |_| {
+            editable?;
+            fsutil::identity(file, true)
+        })
+    })
+}
+
+/// Read a regular, single-link file on a worker without probing write access.
+/// Returns the original bytes or `FileTooLarge` above `min(limit, 32 MiB)`.
+pub fn read_preview_bytes(path: &Path, limit: usize) -> Result<Vec<u8>> {
+    read_guarded(path, ReadMode::Preview(limit), |_, bytes, _, _| bytes)
+}
+
+/// Check the envelope only. Never interpret or render the PDF body. Require a
+/// standard header line and a final EOF line within the last KiB, including
+/// for recovery payloads whose checksum is valid.
+pub fn validate_pdf(bytes: &[u8]) -> Result<()> {
+    let header = bytes.strip_prefix(b"%PDF-").is_some_and(|version| {
+        matches!(
+            version,
+            [b'1', b'.', b'0'..=b'7', b'\r' | b'\n', ..] | [b'2', b'.', b'0', b'\r' | b'\n', ..]
+        )
+    });
+    let tail = &bytes[bytes.len().saturating_sub(1024)..];
+    let eof = tail
+        .trim_ascii_end()
+        .strip_suffix(b"%%EOF")
+        .is_some_and(|body| matches!(body.last(), Some(b'\r' | b'\n')));
+    require(
+        bytes.len() <= MAX_ATTACHMENT_BYTES && header && eof,
+        "Expected a PDF with a valid header and end marker, at most 16 MiB",
+    )
+}
+
+enum ReadMode {
+    Note,
+    Preview(usize),
+}
+
+fn read_guarded<T>(
+    path: &Path,
+    mode: ReadMode,
+    finish: impl FnOnce(&Path, Vec<u8>, &File, Result<()>) -> T,
+) -> Result<T> {
     let path = absolute(path)?;
     let dir = Dir::open(dir_of(&path)?)?;
     let entry = dir.child(&path)?;
-    let editable = markdown(&path).and_then(|()| dir.writable());
+    let editable = match mode {
+        ReadMode::Note => markdown(&path).and_then(|()| dir.writable()),
+        // An error tells open_preview to skip the write open entirely.
+        ReadMode::Preview(_) => Err(io::ErrorKind::PermissionDenied.into()),
+    };
     let (mut file, editable) = fsutil::open_preview(&entry, editable)?;
     let before = file.metadata()?;
-    let limit = MAX_NOTE as u64;
-    const TOO_LARGE: &str = "Note exceeds the 32 MiB reading limit";
-    require(before.len() <= limit, TOO_LARGE)?;
+    let limit = match mode {
+        ReadMode::Note => MAX_NOTE,
+        ReadMode::Preview(limit) => {
+            fsutil::identity(&file, false)?;
+            limit.min(MAX_NOTE)
+        }
+    } as u64;
+    let too_large = || match mode {
+        ReadMode::Note => io::Error::other("Note exceeds the 32 MiB reading limit"),
+        ReadMode::Preview(_) => io::ErrorKind::FileTooLarge.into(),
+    };
+    if before.len() > limit {
+        return Err(too_large());
+    }
     let mut bytes = Vec::with_capacity(before.len() as usize);
     Read::by_ref(&mut file)
         .take(limit)
         .read_to_end(&mut bytes)?;
-    require(file.read(&mut [0])? == 0, TOO_LARGE)?;
+    if file.read(&mut [0])? != 0 {
+        return Err(too_large());
+    }
     require(bytes.len() as u64 == before.len(), CONFLICT)?;
-    fsutil::check_read(&entry, &before, &file.metadata()?)?;
+    let after = file.metadata()?;
+    if matches!(mode, ReadMode::Preview(_)) && after.len() > limit {
+        return Err(too_large());
+    }
+    fsutil::check_read(&entry, &before, &after)?;
     dir.check()?;
-    Ok(Snapshot::decode(&path, bytes, |_| {
-        editable?;
-        fsutil::identity(&file, true)
-    }))
+    Ok(finish(&path, bytes, &file, editable))
 }
 
 impl Snapshot {
@@ -165,13 +257,19 @@ impl Snapshot {
         }
     }
 
+    /// Keep the same guarded file identity and encoding, but reserve a draft
+    /// that cannot be retired by a concurrent Save of the previous revision.
+    pub fn independent_draft(&self) -> Self {
+        Self {
+            slot: recovery::unique(),
+            ..self.clone()
+        }
+    }
+
     /// Rebind after a successful exclusive rename, without I/O. Keep the old
     /// identity and digest so a later external replacement still conflicts.
     pub fn renamed(&self, new_path: &Path) -> Self {
-        let mut updated = Self {
-            slot: recovery::unique(),
-            ..self.clone()
-        };
+        let mut updated = self.independent_draft();
         match absolute(new_path).and_then(|p| {
             markdown(&p)?;
             Ok(p)
@@ -186,11 +284,35 @@ impl Snapshot {
         updated
     }
 
+    pub fn version(&self) -> NoteVersion {
+        NoteVersion {
+            path: self.path.clone(),
+            identity: self.identity,
+            digest: self.digest,
+            read_only: self.read_only.clone(),
+        }
+    }
+
     pub fn same_version(&self, other: &Self) -> bool {
-        self.digest == other.digest
-            && self.path == other.path
-            && self.identity == other.identity
-            && self.read_only == other.read_only
+        other.matches_version(
+            &self.path,
+            self.identity,
+            &self.digest,
+            self.read_only.as_deref(),
+        )
+    }
+
+    fn matches_version(
+        &self,
+        path: &Path,
+        identity: Option<Identity>,
+        digest: &[u8; 32],
+        read_only: Option<&str>,
+    ) -> bool {
+        &self.digest == digest
+            && self.path == path
+            && self.identity == identity
+            && self.read_only.as_deref() == read_only
     }
 
     pub fn lossy(&self) -> bool {
@@ -252,6 +374,15 @@ fn staged(dir: &Dir, data: &[u8]) -> Result<NamedTempFile> {
 }
 
 fn create_file(dir: &Dir, dest: &Path, data: &[u8]) -> Result<()> {
+    create_file_with(dir, dest, data, || Ok(()))
+}
+
+fn create_file_with(
+    dir: &Dir,
+    dest: &Path,
+    data: &[u8],
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<()> {
     let path = dir.child(dest)?;
     // Avoid repeatedly staging a large payload when choosing a free name.
     // persist_noclobber, not this fast path, enforces exclusivity.
@@ -263,6 +394,12 @@ fn create_file(dir: &Dir, dest: &Path, data: &[u8]) -> Result<()> {
     let mut tmp = staged(dir, data)?;
     fsutil::check_stage(&mut tmp)?;
     dir.check()?;
+    let published = publish();
+    // Also validate before cleanup on error. Never remove a substituted
+    // stage. The final noclobber must still win a race with another writer.
+    fsutil::check_stage(&mut tmp)?;
+    dir.check()?;
+    published?;
     tmp.persist_noclobber(path).map_err(|e| e.error)?;
     dir.sync()
 }
@@ -498,6 +635,54 @@ pub fn create_note(root: &Path, dir: &Path, title: &str, text: &str) -> Result<P
     let parent = inside(root, dir)?;
     let dest = parent.join(note_name(title)?);
     create_file(&Dir::open(&parent)?, &dest, &encode(text, false, false)?)?;
+    Ok(dest)
+}
+
+/// Publish a conflict copy beside the original, using the draft's own
+/// encoding even if another window changed or removed the disk version.
+/// Never write back to the old name or replace an existing destination.
+pub fn save_copy(
+    root: &Path,
+    path: &Path,
+    title: &str,
+    base: &Snapshot,
+    text: &str,
+) -> Result<PathBuf> {
+    save_copy_with(root, path, title, base, text, || Ok(()))
+}
+
+/// Preflight and stage before publishing attachments. As with `save_with`,
+/// a late race can leave published attachments but cannot replace a note.
+pub fn save_copy_with(
+    root: &Path,
+    path: &Path,
+    title: &str,
+    base: &Snapshot,
+    text: &str,
+    publish: impl FnOnce() -> Result<()>,
+) -> Result<PathBuf> {
+    let path = absolute(path)?;
+    // Authorize the common parent, not the vanished entry: a directory may
+    // now occupy the old filename, including the selected root itself.
+    let parent = inside(root, dir_of(&path)?)?;
+    require(base.path == path, "Wrong snapshot for this copy")?;
+    let dest = parent.join(note_name(title)?);
+    require(
+        dest != path
+            && !(cfg!(any(windows, target_os = "macos"))
+                && dest.as_os_str().eq_ignore_ascii_case(path.as_os_str())),
+        "Choose a different name for the copy",
+    )?;
+    let bytes = base.encode(text)?;
+    if base.read_only.is_some() {
+        // Rescue a missing read-only note only if we still have its exact
+        // bytes. Never silently export lossy decoding or mixed line endings.
+        require(
+            !base.lossy && <[u8; 32]>::from(Sha256::digest(&bytes)) == base.digest,
+            "Cannot reconstruct this read-only file exactly. Copy the visible text manually.",
+        )?;
+    }
+    create_file_with(&Dir::open(&parent)?, &dest, &bytes, publish)?;
     Ok(dest)
 }
 

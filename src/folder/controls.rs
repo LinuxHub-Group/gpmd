@@ -191,6 +191,7 @@ pub(in crate::app) fn save_mark(
                 if !matches!(event, gpui::ClickEvent::Mouse(_)) {
                     view.focus_handle.focus(window, cx);
                 }
+                view.dismiss_switcher(window, cx);
                 view.save_path(&path, window, cx);
             });
         })
@@ -314,7 +315,7 @@ fn links_round_trip_cross_folder_and_reserved_characters() {
     let link = markdown_link(from, target).unwrap();
     assert!(link.starts_with(r"[FOC \[1\] (#2)%](../"));
     let (_, url) = link.split_once("](").unwrap();
-    let LinkTarget::LocalMarkdown { path, anchor: None } =
+    let LinkTarget::LocalFile { path, anchor: None } =
         classify_link(url.trim_end_matches(')'), from.parent())
     else {
         panic!("invalid link")

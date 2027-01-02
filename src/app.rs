@@ -47,10 +47,13 @@ use crate::settings::{
 };
 use crate::watch::FileWatch;
 use mdview::vault::{self, Snapshot};
+#[path = "preview/mod.rs"]
+mod preview;
+use preview::Kind as Preview;
 #[path = "workspace/mod.rs"]
 mod workspace;
-pub(crate) use workspace::Session;
-use workspace::{Navigation, Workspace};
+use workspace::{Navigation, OpenOutcome, Workspace};
+pub(crate) use workspace::{PendingOpen, Session};
 
 #[path = "folder.rs"]
 mod folder;
@@ -229,14 +232,14 @@ pub const WELCOME_MARKDOWN: &str = r#"# mdview
 
 Your Markdown folder is your **personal knowledge base**. No import, server or proprietary notebook format.
 
-Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or press `Ctrl+N` / `Cmd+N` to start writing. **Shelf** lists pinned and recent paths on this device. Launch without a path to reopen the last window. Only the selected note loads immediately. Turn this off under **Settings → General → Restore Session**.
+Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or press `Ctrl+N` / `Cmd+N` to start writing. **Shelf** lists pinned and recent paths on this device. Launch without a path to reopen the last window. An explicit file takes priority and starts loading while the window opens. If opening fails, **Dismiss** returns control to Home. Closing the empty window keeps your previous session. Only the selected file loads immediately. Turn this off under **Settings → General → Restore Session**.
 
 ## Working with notes
 
-- **Read · Split · Source**: a single standalone note opens without a tab bar. The top line marks the current tab. Use the switch on the right to change views; in very narrow panes, click the single view icon to cycle. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Unsaved notes show **M** in the sidebar and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note.
-- **Find connections**: click the magnifier beside **+** on the root folder to search file names and paths. Choose **View → Find in Files** to search the saved text of Markdown notes across the folder. The inline menu also offers Tags and Backlinks. An empty Name or Text field keeps the folder tree visible. In **Text**, turn off **Aa** to ignore case. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with **View → Back / Forward** or `Alt+Left` and `Alt+Right`.
-- **Collect material**: paste text into a writable `.md` note. Open its folder as a library to paste screenshots or drop local images. Only referenced images go into `assets/` on save. Use the bottom-left table button in Split or Source for copied TSV cells.
-- **Recovery**: **File → Recovery** opens local drafts, revisions and Trash. **Dismiss** hides the earlier-draft reminder for this tab without deleting anything. Restore a copy to compare it with the original. These backups contain plaintext, not encrypted data.
+- **Read · Split · Source**: a single standalone note opens without a tab bar. In the compact tab bar, a line above the filename marks the current tab. With more than one file open, click the down arrow beside the tabs to switch files or save or close another note. Use the switch on the right to change views; in very narrow panes, click the single view icon to cycle. Choose **Split** for preview on the left and source on the right (preview above on narrow windows). Scroll either pane to guide the other. Split briefly waits for a pause in typing before refreshing the preview. Switching views or using Back and Forward keeps your reading position without moving an existing selection. Session restore remembers the top line in Source and Split. If you were at the end, a new editor starts typing after the last character. Source shows live lines and size; open the heading picker or return to Split or Read to refresh the preview. Unsaved notes show **M** in the sidebar and on tabs. Hover and click it to save that note without switching. **File → Save** or `Ctrl+S` / `Cmd+S` saves the current note, even while its preview is updating. You can keep typing during the write. If **M** remains after the save, save again to include those newer edits.
+- **Find connections**: searches scan saved notes on demand without building a separate index. Click the magnifier beside **+** on the root folder to search file names and paths. Choose **View → Find in Files** to search the saved text of Markdown notes across the folder. The inline menu also offers Tags and Backlinks. An empty Name or Text field keeps the folder tree visible. In **Text**, turn off **Aa** to find `TIM1_CCR4` and `tim1_ccr4` together. Matches still show the original spelling. Use **Copy Markdown Link** in a file's menu to link it from the active note. Navigate with **View → Back / Forward** or `Alt+Left` and `Alt+Right`.
+- **Collect material**: paste text into a writable `.md` note. On Windows, `Ctrl+V` converts supported web selections and spreadsheet tables to Markdown. Merged table cells fall back to plain text. Use `Ctrl+Shift+V` to skip conversion. Open its folder as a library to paste screenshots or drop local images. Drag a PDF into the source pane to insert a link. Only referenced attachments go into `assets/` on save. Open a saved PDF in the default reader from its file tab. Use the bottom-left table button in Split or Source for copied TSV cells (up to 10,000 cells and 1 MiB before and after conversion).
+- **Recovery**: draft backups are queued after a 600 ms pause or 2 seconds of continuous input. Only Save updates the note. Backup timing for further edits restarts after Save finishes. **File → Recovery** groups Drafts, History and Trash by path. Expand a note for older copies. History shows pre-save versions, with times in UTC and changes in note size. **Dismiss** hides the earlier-draft reminder for this tab without deleting anything. Restore a copy to compare it with the original. On shutdown, the app tries to back up edits made during a save separately. These backups contain plaintext, not encrypted data.
 
 [Keyboard Shortcuts](#keyboard-shortcuts) · [Syntax Highlighting](#syntax-highlighting) · [Tables & Lists](#tables--lists)
 
@@ -246,13 +249,17 @@ Choose **Open Folder** on Home or drop a folder here. Pick a note to read, or pr
 
 - **Light, Dark or System**: select **System** under **Options → Settings → Appearance** to follow your desktop. Toggling the theme manually pins a fixed palette.
 - **Text antialiasing**: on Windows and Linux, compare **Auto**, **Grayscale** and **Subpixel** in **Settings → Appearance → Text Rendering**. The sample and open windows update immediately. Auto follows the platform; unsupported subpixel rendering falls back to grayscale. macOS uses native smoothing.
+- **Read other files**: open TXT, source code, logs or configs as literal, searchable text. PNG, JPEG, GIF, WebP, BMP and simple self-contained SVG drawings open as still images. Unsupported SVG features fall back to literal source within the text preview limits. These tabs are read-only; use **File → Reload** to refresh them. Other formats such as PDF offer **Open with Default App**.
 - **Browse a folder tree**: use **File → Open Folder…**, drop a directory or run `mdview ./docs`. Click the root to fold it. Unrelated open notes appear above the tree. Hidden and non-Markdown files are shown by default; select **Markdown Only** in **Settings → General** to filter them. Use the heading button on the right or **View → Jump to Heading** for chapters.
-- **Find in document**: press `Ctrl+F` / `Cmd+F`, then `Enter` or `Shift+Enter` to move between highlighted matches. Press `Esc` to close Find.
-- **Live reload**: saved notes refresh in place. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. Unsaved text is never silently merged. If sync software blocks a save, check the original and recovery files before trying a regular local copy.
+- **Find in document**: press `Ctrl+F` / `Cmd+F`, then `Enter` or `Shift+Enter` to move between highlighted matches. Click inside the underlined text to reposition the caret. During composition, `Enter` confirms the text and `Esc` cancels just the composition. Press `Esc` again to close Find.
+- **Live reload**: saved notes refresh in place. Switching back to a recent note rechecks the file before reusing parsed content. Open tabs share a fixed parse budget; the cache keeps version details instead of a second copy of the source. If the disk version changes while you are writing, inspect it and save a copy or explicitly reload. A copy keeps your draft's BOM and line endings and requires a new name in the same folder. Unsaved text is never silently merged. If sync software blocks a save, check the original and recovery files before trying a regular local copy.
 - **Virtualized rendering** via GPUI `ListState` with visible Zed-style scrollbars so multi-megabyte documents scroll smoothly.
 - **External editor handoff**: open the active file in your preferred editor via **File → Edit in External Editor** or `Ctrl+E` / `Cmd+E`.
-- **Real text selection & copy**: drag to select, double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
-- **On-demand syntax highlighting** with horizontal scrolling and per-block or global soft-wrap (`Alt+Z`).
+- **Quote alerts**: put `> [!NOTE]`, `> [!TIP]`, `> [!IMPORTANT]`, `> [!WARNING]` or `> [!CAUTION]` on its own line before quoted text. Find and copy use the displayed title.
+- **Common HTML labels**: <kbd>Ctrl</kbd> + <kbd>S</kbd>, <mark>important</mark>, V<sub>1</sub> and t<sup>2</sup>. Details and summaries stay expanded so their text is searchable.
+- **Real text selection & copy**: drag across paragraphs, inline formulas, code and table cells, or Shift-click to extend. Double-click an inline equation to copy its Markdown math source. Hold near the top or bottom to scroll. Double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
+- **Source line numbers**: show or hide them in Settings → General → Rendering for both Split and Source. Both use a compact line index for notes up to 4 MiB.
+- **On-demand syntax highlighting** reuses unchanged code when a note refreshes. Use horizontal scrolling and per-block or global soft-wrap (`Alt+Z`).
 - **Custom typography, reading width & shortcuts**: configure fonts, theme, external editor, and custom keybindings in **Options → Settings** (`Ctrl+,` / `Cmd+,`).
 - **0% idle CPU/GPU**: strictly event-driven rendering with background async file loading.
 
@@ -297,7 +304,7 @@ Inline styles support **bold**, *italic*, ~~strikethrough~~, `inline_code()`, an
 
 | Action | Linux / Windows | macOS |
 | :--- | :---: | ---: |
-| Open Markdown file | `Ctrl+O` | `Cmd+O` |
+| Open file | `Ctrl+O` | `Cmd+O` |
 | New note / folder | `Ctrl+N` / `Ctrl+Shift+N` | `Cmd+N` / `Cmd+Shift+N` |
 | Save / Close tab | `Ctrl+S` / `Ctrl+W` | `Cmd+S` / `Cmd+W` |
 | Back / Forward | `Alt+Left` / `Alt+Right` | `Alt+Left` / `Alt+Right` |
@@ -346,7 +353,7 @@ pub struct OutlineEntry {
 pub enum LinkTarget {
     Anchor(String),
     External(String),
-    LocalMarkdown {
+    LocalFile {
         path: PathBuf,
         anchor: Option<String>,
     },
@@ -718,10 +725,11 @@ pub struct MdViewApp {
     theme: Theme,
     system_mode: ThemeMode,
     document: Arc<Document>,
+    document_generation: u64,
     current_path: Option<PathBuf>,
     workspace: Workspace,
     outline: Arc<Vec<OutlineEntry>>,
-    heading_anchors: HashMap<String, usize>,
+    heading_anchors: Arc<HashMap<String, usize>>,
     list_state: ListState,
     estimated_item_height: f32,
     outline_scroll: UniformListScrollHandle,
@@ -742,7 +750,7 @@ pub struct MdViewApp {
     active_help_modal: Option<HelpModal>,
     show_sidebar: bool,
     folder: Option<FolderBrowser>,
-    unsupported_file: Option<PathBuf>,
+    preview: Option<Preview>,
     show_settings: bool,
     loading: bool,
     load_generation: u64,
@@ -759,12 +767,13 @@ pub struct MdViewApp {
     _copy_feedback_task: Option<Task<()>>,
 }
 
+#[derive(Clone)]
 struct LoadedDocument {
-    doc: Document,
-    outline: Vec<OutlineEntry>,
-    heading_anchors: HashMap<String, usize>,
+    doc: Arc<Document>,
+    outline: Arc<Vec<OutlineEntry>>,
+    heading_anchors: Arc<HashMap<String, usize>>,
     estimated_item_height: f32,
-    lines: Vec<usize>,
+    lines: Arc<Vec<usize>>,
 }
 
 impl LoadedDocument {
@@ -779,11 +788,11 @@ impl LoadedDocument {
         let (outline, heading_anchors) = build_outline(&doc);
         let estimated_item_height = doc.estimate_mean_block_height(font_size, max_width);
         Self {
-            doc,
-            outline,
-            heading_anchors,
+            doc: Arc::new(doc),
+            outline: Arc::new(outline),
+            heading_anchors: Arc::new(heading_anchors),
             estimated_item_height,
-            lines,
+            lines: Arc::new(lines),
         }
     }
 }
@@ -809,7 +818,7 @@ impl MdViewApp {
     /// Creates the root viewer entity, caching installed system fonts once and loading
     /// an explicit path, the last session or the library home.
     pub(crate) fn new(
-        initial_path: Option<PathBuf>,
+        initial: Option<PendingOpen>,
         mut config: AppConfig,
         session: Option<Session>,
         window: &mut Window,
@@ -860,6 +869,7 @@ impl MdViewApp {
         let (outline, heading_anchors) = build_outline(&initial_doc);
         let list_state = ListState::new(initial_doc.blocks.len(), ListAlignment::Top, px(480.))
             .with_uniform_item_height(px(estimated_item_height));
+        list_state.set_scroll_handler(cx.listener(|this, _, _, cx| this.preview_scrolled(cx)));
         let focus_handle = cx.focus_handle();
         focus_handle.focus(window, cx);
 
@@ -868,10 +878,11 @@ impl MdViewApp {
             theme,
             system_mode,
             document: Arc::new(initial_doc),
+            document_generation: 0,
             current_path: None,
             workspace: Workspace::default(),
             outline: Arc::new(outline),
-            heading_anchors,
+            heading_anchors: Arc::new(heading_anchors),
             list_state,
             estimated_item_height,
             outline_scroll: UniformListScrollHandle::new(),
@@ -892,7 +903,7 @@ impl MdViewApp {
             active_help_modal: None,
             show_sidebar: false,
             folder: None,
-            unsupported_file: None,
+            preview: None,
             show_settings: false,
             loading: false,
             load_generation: 0,
@@ -913,8 +924,9 @@ impl MdViewApp {
         app.guard_window_close(window, cx);
         app.update_window_title(window);
 
-        if let Some(path) = initial_path {
-            app.open_path(path, None, window, cx);
+        if let Some(pending) = initial {
+            app.workspace.unfulfilled_launch = true;
+            app.await_open(pending, Navigation::Open(None), window, cx);
         } else if let Some(session) = session {
             app.resume_session(session, window, cx);
         }
@@ -927,8 +939,7 @@ impl MdViewApp {
         self.current_path.is_none() && self.folder.is_none() && !self.loading
     }
 
-    /// Opens, parses, and builds the heading outline of a Markdown file entirely on the
-    /// background executor without blocking the UI thread.
+    /// Load a note or read-only file preview on the background executor.
     pub fn open_path(
         &mut self,
         path: PathBuf,
@@ -951,6 +962,23 @@ impl MdViewApp {
         }
         let path = workspace::note_path(path);
         let draft = self.draft_for(&path, cx);
+        let cached = if draft.is_some() || matches!(navigation, Navigation::Reload) {
+            None
+        } else {
+            self.cached_parse(&path)
+        };
+        let pending = PendingOpen::queue(path, &self.config, draft, cached, cx);
+        self.await_open(pending, navigation, window, cx);
+    }
+
+    fn await_open(
+        &mut self,
+        pending: PendingOpen,
+        navigation: Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let PendingOpen { path, task: open } = pending;
         self.load_generation = self.load_generation.wrapping_add(1);
         let gen = self.load_generation;
         self.loading = true;
@@ -966,43 +994,9 @@ impl MdViewApp {
         ));
         cx.notify();
 
-        let path_for_bg = path.clone();
-        let font_size = self.config.font_size;
-        let max_width = self.config.content_max_width;
+        // The window task owns the worker and rejects superseded requests.
         let task = cx.spawn_in(window, async move |this, cx| {
-            enum OpenOutcome {
-                Folder,
-                Unsupported,
-                Markdown(Box<workspace::Opened>),
-            }
-
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    if let Some(draft) = draft {
-                        return Ok(OpenOutcome::Markdown(Box::new(draft.reopen(
-                            &path_for_bg,
-                            font_size,
-                            max_width,
-                        ))));
-                    }
-                    let metadata = std::fs::metadata(&path_for_bg)?;
-                    if metadata.is_dir() {
-                        return Ok(OpenOutcome::Folder);
-                    }
-                    if !metadata.is_file() {
-                        return Err(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            "Not a regular file",
-                        ));
-                    }
-                    if !folder::is_markdown(&path_for_bg) {
-                        return Ok(OpenOutcome::Unsupported);
-                    }
-                    workspace::Opened::read(&path_for_bg, font_size, max_width)
-                        .map(|opened| OpenOutcome::Markdown(Box::new(opened)))
-                })
-                .await;
+            let result = open.await;
 
             let _ = this.update_in(cx, |view, window, cx| {
                 if view.load_generation != gen {
@@ -1018,11 +1012,8 @@ impl MdViewApp {
                         view.status_notice = None;
                         view.open_folder(path, cx);
                     }
-                    Ok(OpenOutcome::Unsupported) => {
-                        view.show_unsupported_file(path, window, cx);
-                    }
-                    Ok(OpenOutcome::Markdown(opened)) => {
-                        view.finish_navigation(path, *opened, navigation, window, cx);
+                    Ok(OpenOutcome::File(opened)) => {
+                        view.finish_file(path, opened, navigation, window, cx);
                     }
                     Err(err) => {
                         view.error_banner =
@@ -1108,30 +1099,13 @@ impl MdViewApp {
         })
     }
 
-    fn show_unsupported_file(
-        &mut self,
-        path: PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.remember_jump(cx);
-        self.focus_handle.focus(window, cx);
-        self.watch_task = None;
-        self.text_selection.clear();
-        self.search = search::SearchState::default();
-        self.error_banner = None;
-        self.status_notice = None;
-        self.outline = Arc::new(Vec::new());
-        self.heading_anchors.clear();
-        self.current_path = Some(path.clone());
-        self.unsupported_file = Some(path);
-        self.library_file_changed(cx);
-        self.update_window_title(window);
-        cx.notify();
-    }
-
-    fn open_unsupported_externally(&mut self, cx: &mut Context<Self>) {
-        let Some(path) = self.unsupported_file.clone() else {
+    fn open_preview_externally(&mut self, cx: &mut Context<Self>) {
+        self.dismiss_menus();
+        let Some(path) = self
+            .current_path
+            .clone()
+            .filter(|_| !self.has_text_canvas())
+        else {
             return;
         };
         let label = path
@@ -1165,11 +1139,16 @@ impl MdViewApp {
     ) {
         let block_count = loaded.doc.blocks.len();
         let estimated_h = loaded.estimated_item_height;
-        let same_doc =
-            path.is_some() && path == self.current_path && self.unsupported_file.is_none();
+        let same_doc = path.is_some() && path == self.current_path && self.has_text_canvas();
         let previous_scroll = same_doc.then(|| self.list_state.logical_scroll_top());
 
-        self.highlight_cache.borrow_mut().clear();
+        if same_doc {
+            self.highlight_cache
+                .borrow_mut()
+                .retain_unchanged(&self.document.blocks, &loaded.doc.blocks);
+        } else {
+            self.highlight_cache.borrow_mut().clear();
+        }
         self.inline_cache.borrow_mut().clear();
         self.text_selection.clear();
         self.code_scroll_handles.borrow_mut().clear();
@@ -1189,14 +1168,18 @@ impl MdViewApp {
         self.copied_code_group = None;
         self.copied_rich_block = None;
         self.error_banner = None;
-        self.unsupported_file = None;
+        self.preview = None;
         self.current_path = path;
+        self.workspace.reading = Default::default();
+        self.workspace.preview_stale = false;
+        self.workspace.preview_pending = None;
         self.workspace.lines = loaded.lines;
         self.estimated_item_height = estimated_h;
 
-        let old_outline = std::mem::replace(&mut self.outline, Arc::new(loaded.outline));
+        let old_outline = std::mem::replace(&mut self.outline, loaded.outline);
         let old_anchors = std::mem::replace(&mut self.heading_anchors, loaded.heading_anchors);
-        let old_doc = std::mem::replace(&mut self.document, Arc::new(loaded.doc));
+        self.document_generation = self.document_generation.wrapping_add(1);
+        let old_doc = std::mem::replace(&mut self.document, loaded.doc);
 
         // Drop previous large document structures off the UI thread so switching files stays instant.
         if old_doc.blocks.len() > 256 || old_outline.len() > 256 {
@@ -1269,14 +1252,14 @@ impl MdViewApp {
         window.set_window_title(&title);
     }
 
-    /// Opens the native OS file picker and loads the chosen Markdown file.
+    /// Opens the native OS file picker and loads the selected file.
     pub fn prompt_open_file(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_menus();
         let receiver = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Open Markdown File".into()),
+            prompt: Some("Open File".into()),
         });
 
         cx.spawn_in(window, async move |this, cx| {
@@ -1321,7 +1304,7 @@ impl MdViewApp {
         }
     }
 
-    /// Handles clicks on Markdown links (`#anchor`, external URLs, and relative `.md` files).
+    /// Handles clicks on Markdown links (`#anchor`, external URLs and local files).
     pub fn handle_link(&mut self, raw_url: &str, window: &mut Window, cx: &mut Context<Self>) {
         let base_dir = self
             .current_path
@@ -1334,6 +1317,7 @@ impl MdViewApp {
             LinkTarget::Anchor(anchor) => {
                 self.remember_jump(cx);
                 if self.scroll_to_anchor(&anchor) {
+                    self.preview_scrolled(cx);
                     self.set_transient_notice(format!("Jumped to #{anchor}"), cx);
                 } else {
                     self.set_transient_notice(format!("Heading #{anchor} not found"), cx);
@@ -1343,7 +1327,11 @@ impl MdViewApp {
             LinkTarget::External(url) => {
                 cx.open_url(&url);
             }
-            LinkTarget::LocalMarkdown { path, anchor } => {
+            LinkTarget::LocalFile { path, anchor } => {
+                if self.pending_pdf(&path) {
+                    self.set_transient_notice("Save the note before opening this PDF", cx);
+                    return;
+                }
                 self.open_path(path, anchor, window, cx);
             }
             LinkTarget::Ignored => {}
@@ -1361,6 +1349,7 @@ impl MdViewApp {
             item_ix: block_ix.min(self.document.blocks.len()),
             offset_in_item: px(0.),
         });
+        self.preview_scrolled(cx);
         cx.notify();
     }
 
@@ -1454,7 +1443,9 @@ impl MdViewApp {
         font_size: f32,
         cx: &mut Context<Self>,
     ) {
-        let document = Arc::downgrade(&self.document);
+        // A → B → A may return the very same cached Arc. A result belongs
+        // to the specific application of the document that requested it.
+        let generation = self.document_generation;
         let theme = self.theme;
         let kind = key.kind;
 
@@ -1467,7 +1458,7 @@ impl MdViewApp {
                 .await;
 
             let _ = this.update(cx, |view, cx| {
-                if !document.ptr_eq(&Arc::downgrade(&view.document)) {
+                if generation != view.document_generation {
                     return;
                 }
                 match result.and_then(|raster| raster.into_render_image()) {
@@ -1778,8 +1769,8 @@ impl MdViewApp {
     /// Launches the currently open file in the configured (or Auto) external text editor.
     pub fn edit_current_file(&mut self, cx: &mut Context<Self>) {
         self.dismiss_menus();
-        let Some(path) = self.current_path.clone() else {
-            self.set_transient_notice("Open a local Markdown file to edit externally", cx);
+        let Some(path) = self.current_path.clone().filter(|_| self.has_text_canvas()) else {
+            self.set_transient_notice("Open a text file to edit externally", cx);
             cx.notify();
             return;
         };
@@ -2040,18 +2031,21 @@ impl MdViewApp {
             item_ix: 0,
             offset_in_item: px(0.),
         });
+        self.preview_scrolled(cx);
         cx.notify();
     }
 
     pub fn scroll_to_bottom(&mut self, cx: &mut Context<Self>) {
         self.dismiss_menus();
         self.list_state.scroll_to_end();
+        self.preview_scrolled(cx);
         cx.notify();
     }
 
     fn scroll_by_px(&mut self, delta_px: f32, cx: &mut Context<Self>) {
         self.dismiss_menus();
         self.list_state.scroll_by(px(delta_px));
+        self.preview_scrolled(cx);
         cx.notify();
     }
 
@@ -2068,7 +2062,12 @@ impl MdViewApp {
     }
 
     fn handle_drop(&mut self, paths: &ExternalPaths, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal() || self.workspace.busy {
+        if self.modal()
+            || self.workspace.busy
+            || self.loading
+            || self.show_settings
+            || self.active_help_modal.is_some()
+        {
             return;
         }
         if self.writing()
@@ -2077,9 +2076,10 @@ impl MdViewApp {
                 ["png", "jpg", "jpeg", "gif", "webp"]
                     .iter()
                     .any(|s| ext.eq_ignore_ascii_case(s))
+                    || (ext.eq_ignore_ascii_case("pdf") && self.over_source(window, cx))
             })
         {
-            self.stage_image(None, Some(paths.paths()[0].clone()), window, cx);
+            self.stage_attachment(None, Some(paths.paths()[0].clone()), window, cx);
             return;
         }
         if let Some(chosen) = pick_dropped_markdown_path(paths.paths()) {
@@ -2102,6 +2102,7 @@ impl MdViewApp {
         let e_body_font = entity.clone();
         let e_mono_font = entity.clone();
         let e_code_wrap = entity.clone();
+        let e_source_line_numbers = entity.clone();
         let e_render_math = entity.clone();
         let e_render_mermaid = entity.clone();
         let e_restore_session = entity.clone();
@@ -2172,6 +2173,15 @@ impl MdViewApp {
             }),
             on_toggle_code_wrap: Rc::new(move |wrap, _window, cx| {
                 let _ = e_code_wrap.update(cx, |view, cx| view.set_code_wrap(wrap, cx));
+            }),
+            on_toggle_source_line_numbers: Rc::new(move |enabled, _window, cx| {
+                let _ = e_source_line_numbers.update(cx, |view, cx| {
+                    if view.config.source_line_numbers != enabled {
+                        view.config.source_line_numbers = enabled;
+                        view.persist_config();
+                        cx.notify();
+                    }
+                });
             }),
             on_toggle_render_math: Rc::new(move |enabled, _window, cx| {
                 let _ = e_render_math.update(cx, |view, cx| view.set_render_math(enabled, cx));
@@ -2508,16 +2518,19 @@ impl MdViewApp {
                         .on_click(cx.listener(|this, _, window, cx| this.open_shelf(window, cx))),
                     )
                 })
-                .when(has_file && (wide || reader.is_some()), |el| {
-                    el.child(
-                        action(
-                            "titlebar-edit-btn",
-                            Icon::ExternalLink,
-                            "Edit on-disk file in external editor",
+                .when(
+                    has_file && self.has_text_canvas() && (wide || reader.is_some()),
+                    |el| {
+                        el.child(
+                            action(
+                                "titlebar-edit-btn",
+                                Icon::ExternalLink,
+                                "Edit on-disk file in external editor",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.edit_current_file(cx))),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| this.edit_current_file(cx))),
-                    )
-                }),
+                    },
+                ),
         );
 
         if show_window_controls {
@@ -2569,6 +2582,30 @@ impl MdViewApp {
             .child(drag_region)
             .child(right_controls)
             .into_any_element()
+    }
+
+    fn external_file_item(&self, id: &'static str, cx: &Context<Self>) -> AnyElement {
+        // Never turn the text-editor shortcut into a system file launch.
+        let text = self.has_text_canvas();
+        menu_item(
+            id,
+            if text {
+                "Edit in External Editor"
+            } else {
+                "Open with Default App"
+            },
+            text.then(|| self.config.keybindings.display(KeyAction::EditFile)),
+            false,
+            self.current_path.is_some(),
+            self.theme,
+            cx.listener(move |this, _, _, cx| {
+                if text {
+                    this.edit_current_file(cx);
+                } else {
+                    this.open_preview_externally(cx);
+                }
+            }),
+        )
     }
 
     fn render_menu_dropdown(
@@ -2683,7 +2720,11 @@ impl MdViewApp {
                     ))
                     .child(menu_item(
                         "file-close-note",
-                        "Close Note",
+                        if self.preview.is_some() {
+                            "Close File"
+                        } else {
+                            "Close Note"
+                        },
                         Some(kb.display(KeyAction::CloseNote)),
                         false,
                         !self.home_visible(),
@@ -2699,23 +2740,13 @@ impl MdViewApp {
                         self.theme,
                         cx.listener(|this, _, window, cx| this.show_recovery(window, cx)),
                     ))
-                    .child(menu_item(
-                        "menu-file-edit",
-                        "Edit in External Editor",
-                        Some(kb.display(KeyAction::EditFile)),
-                        false,
-                        has_file,
-                        self.theme,
-                        cx.listener(|this, _, _, cx| {
-                            this.edit_current_file(cx);
-                        }),
-                    ))
+                    .child(self.external_file_item("menu-file-edit", cx))
                     .child(menu_item(
                         "menu-file-reload",
                         "Reload",
                         Some(kb.display(KeyAction::ReloadFile)),
                         false,
-                        has_file && self.unsupported_file.is_none(),
+                        has_file,
                         self.theme,
                         cx.listener(|this, _, window, cx| {
                             this.reload_current_file(window, cx);
@@ -2736,14 +2767,14 @@ impl MdViewApp {
                     ));
             }
             TopMenu::View => {
-                let is_md = self.unsupported_file.is_none() && !self.home_visible();
+                let has_text = self.has_text_canvas() && !self.home_visible();
                 panel = panel
                     .child(menu_item(
                         "menu-view-find",
                         "Find in Document…",
                         Some(kb.display(KeyAction::Find)),
                         false,
-                        is_md,
+                        has_text,
                         self.theme,
                         cx.listener(|this, _, window, cx| this.find_in_note(window, cx)),
                     ))
@@ -2781,7 +2812,7 @@ impl MdViewApp {
                         "Jump to Heading…",
                         None,
                         false,
-                        !self.outline.is_empty(),
+                        !self.outline.is_empty() || self.workspace.preview_stale,
                         self.theme,
                         cx.listener(|this, _, window, cx| this.show_headings(window, cx)),
                     ))
@@ -2790,7 +2821,7 @@ impl MdViewApp {
                         "Backlinks",
                         None,
                         false,
-                        is_md
+                        self.preview.is_none()
                             && self.current_path.as_deref().is_some_and(|p| {
                                 self.library_root().is_some_and(|r| p.starts_with(r))
                             }),
@@ -2814,7 +2845,7 @@ impl MdViewApp {
                         "Wrap Code Lines",
                         Some(kb.display(KeyAction::ToggleCodeWrap)),
                         self.config.code_wrap,
-                        true,
+                        self.has_text_canvas(),
                         self.theme,
                         cx.listener(|this, _, _, cx| {
                             this.toggle_code_wrap(cx);
@@ -2826,7 +2857,7 @@ impl MdViewApp {
                         "Zoom In",
                         Some(kb.display(KeyAction::ZoomIn)),
                         false,
-                        true,
+                        self.has_text_canvas(),
                         self.theme,
                         cx.listener(|this, _, _, cx| {
                             this.zoom_in(cx);
@@ -2837,7 +2868,7 @@ impl MdViewApp {
                         "Zoom Out",
                         Some(kb.display(KeyAction::ZoomOut)),
                         false,
-                        true,
+                        self.has_text_canvas(),
                         self.theme,
                         cx.listener(|this, _, _, cx| {
                             this.zoom_out(cx);
@@ -2848,7 +2879,7 @@ impl MdViewApp {
                         "Reset Zoom",
                         Some(kb.display(KeyAction::ResetZoom)),
                         false,
-                        true,
+                        self.has_text_canvas(),
                         self.theme,
                         cx.listener(|this, _, _, cx| {
                             this.reset_zoom(cx);
@@ -2859,7 +2890,7 @@ impl MdViewApp {
                         "Scroll to Top",
                         Some(kb.display(KeyAction::ScrollToTop)),
                         false,
-                        is_md,
+                        has_text,
                         self.theme,
                         cx.listener(|this, _, _, cx| {
                             this.scroll_to_top(cx);
@@ -3087,17 +3118,7 @@ impl MdViewApp {
                     this.prompt_open_file(window, cx);
                 }),
             ))
-            .child(menu_item(
-                "ctx-edit-file",
-                "Edit in External Editor",
-                Some(kb.display(KeyAction::EditFile)),
-                false,
-                has_file,
-                self.theme,
-                cx.listener(|this, _, _, cx| {
-                    this.edit_current_file(cx);
-                }),
-            ))
+            .child(self.external_file_item("ctx-edit-file", cx))
             .child(menu_item(
                 "ctx-reload",
                 "Reload",
@@ -3126,7 +3147,7 @@ impl MdViewApp {
                 "Wrap Code Lines",
                 Some(kb.display(KeyAction::ToggleCodeWrap)),
                 self.config.code_wrap,
-                true,
+                self.has_text_canvas(),
                 self.theme,
                 cx.listener(|this, _, _, cx| {
                     this.toggle_code_wrap(cx);
@@ -3149,7 +3170,7 @@ impl MdViewApp {
                 "Scroll to Top",
                 Some(kb.display(KeyAction::ScrollToTop)),
                 false,
-                true,
+                self.has_text_canvas(),
                 self.theme,
                 cx.listener(|this, _, _, cx| {
                     this.scroll_to_top(cx);
@@ -3374,13 +3395,23 @@ impl MdViewApp {
         let width = f32::from(window.viewport_size().width);
         let (stats_text, progress_text) = if home {
             (String::new(), None)
-        } else if let Some(path) = &self.unsupported_file {
-            let ext_hint = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!("Unsupported file (.{e})"))
-                .unwrap_or_else(|| "Unsupported file".to_string());
-            (ext_hint, None)
+        } else if let Some(preview) = &self.preview {
+            match preview {
+                Preview::Text(language) => (
+                    format!(
+                        "Read-only · {language} · {} lines",
+                        self.document.stats.line_count
+                    ),
+                    self.scroll_progress_percent().map(|pct| format!("{pct}%")),
+                ),
+                Preview::Image(image) => (
+                    format!("Read-only · {} × {} px", image.width, image.height),
+                    None,
+                ),
+                Preview::Unsupported(_) => ("Preview unavailable".into(), None),
+            }
+        } else if let Some((lines, bytes)) = self.source_stats(cx) {
+            (format!("{lines} lines · {}", format_byte_size(bytes)), None)
         } else {
             let stats = &self.document.stats;
             let size_label = format_byte_size(stats.byte_len);
@@ -3501,7 +3532,7 @@ impl MdViewApp {
                         })
                     })
                     .when(
-                        !home && !editing && self.unsupported_file.is_none() && width >= 600.,
+                        !home && !editing && self.has_text_canvas() && width >= 600.,
                         |el| {
                             el.child(
                                 wrap_btn.tooltip(folder::controls::tip(
@@ -3517,7 +3548,7 @@ impl MdViewApp {
                             )
                         },
                     )
-                    .when(!home, |el| {
+                    .when(!home && self.has_text_canvas(), |el| {
                         el.child(font_btn.tooltip(folder::controls::tip(self.theme, "Font size")))
                     })
                     .child(theme_btn),
@@ -3680,11 +3711,41 @@ impl MdViewApp {
             .into_any_element()
     }
 
-    fn render_document_canvas(&self, cx: &mut Context<Self>) -> AnyElement {
+    fn render_document_canvas(&self, window: &Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.workspace.preview_pending.is_some() {
+            return div()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .bg(hsla_from_rgb(self.theme.markdown.canvas_bg))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(13.))
+                .text_color(hsla_from_rgb(self.theme.markdown.text_muted))
+                .child("Updating preview…")
+                .into_any_element();
+        }
         let chrome = self.theme.chrome;
         let md = self.theme.markdown;
         let doc = Arc::clone(&self.document);
         let app_weak = cx.entity().downgrade();
+        let selection = self
+            .text_selection
+            .for_preview(&doc, self.focus_handle.clone());
+        if selection.dragging_preview() && !self.modal() {
+            let map = selection.clone();
+            let view = app_weak.clone();
+            window.on_next_frame(move |window, cx| {
+                let _ = view.update(cx, |view, cx| {
+                    if let Some(delta) = map.edge_scroll(window, &view.list_state) {
+                        view.list_state.scroll_by(delta);
+                        view.preview_scrolled(cx);
+                        cx.notify();
+                    }
+                });
+            });
+        }
         let app_for_sel = app_weak.clone();
         let on_selection_change: SelectionChangeHandler = Rc::new(move |_window, cx| {
             let _ = app_for_sel.update(cx, |_view, cx| {
@@ -3693,6 +3754,7 @@ impl MdViewApp {
         });
 
         let render_ctx = RenderContext {
+            literal: matches!(self.preview, Some(Preview::Text(_))),
             theme: self.theme,
             body_font: self.settings.effective_body_font(&self.config),
             mono_font: self.settings.effective_mono_font(&self.config),
@@ -3711,7 +3773,7 @@ impl MdViewApp {
             total_blocks: doc.blocks.len(),
             highlight_cache: Rc::clone(&self.highlight_cache),
             inline_cache: Rc::clone(&self.inline_cache),
-            text_selection: self.text_selection.clone(),
+            text_selection: selection,
             search: self.search.highlights(self.theme.mode, app_weak.clone()),
             pending_images: self.preview_images(),
             on_selection_change,
@@ -3738,15 +3800,16 @@ impl MdViewApp {
             }),
         };
 
-        let viewport: AnyElement = if let Some(path) = self.unsupported_file.as_ref() {
-            let file_name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| path.to_string_lossy().into_owned());
-            let ext_badge = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| format!(".{}", e.to_ascii_lowercase()));
+        let viewport: AnyElement = if let Some(Preview::Image(image)) = &self.preview {
+            preview::image_view(image.image.clone())
+        } else if let Some(Preview::Unsupported(reason)) = &self.preview {
+            let file_name = self
+                .current_path
+                .as_deref()
+                .and_then(Path::file_name)
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned();
             div()
                 .size_full()
                 .flex()
@@ -3797,12 +3860,7 @@ impl MdViewApp {
                                     div()
                                         .text_size(px(12.5))
                                         .text_color(hsla_from_rgb(chrome.text_muted))
-                                        .child(match ext_badge {
-                                            Some(ext) => format!(
-                                                "{ext} files aren't supported — mdview only renders Markdown."
-                                            ),
-                                            None => "This file type isn't supported — mdview only renders Markdown.".to_string(),
-                                        }),
+                                        .child(*reason),
                                 ),
                         )
                         .child(
@@ -3822,7 +3880,7 @@ impl MdViewApp {
                                 .cursor_pointer()
                                 .hover(|s| s.opacity(0.9))
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    this.open_unsupported_externally(cx);
+                                    this.open_preview_externally(cx);
                                 }))
                                 .child(icon_svg(
                                     Icon::ExternalLink,
@@ -3841,7 +3899,11 @@ impl MdViewApp {
                 .justify_center()
                 .text_size(px(13.5))
                 .text_color(hsla_from_rgb(md.text_muted))
-                .child("Empty Markdown document")
+                .child(if self.preview.is_some() {
+                    "Empty text file"
+                } else {
+                    "Empty Markdown document"
+                })
                 .into_any_element()
         } else {
             let list_el = list(self.list_state.clone(), move |ix, _window, cx| {
@@ -3871,6 +3933,12 @@ impl MdViewApp {
                             "doc-vertical-scrollbar",
                             self.list_state.clone(),
                             ScrollbarPalette::from_chrome(&chrome),
+                            {
+                                let view = cx.weak_entity();
+                                move |cx| {
+                                    let _ = view.update(cx, |view, cx| view.preview_scrolled(cx));
+                                }
+                            },
                         )),
                 )
                 .into_any_element()
@@ -3912,7 +3980,7 @@ impl MdViewApp {
                     cx.notify();
                 }
             }))
-            .when(self.search.open && self.unsupported_file.is_none(), |el| {
+            .when(self.search.open && self.has_text_canvas(), |el| {
                 el.child(self.render_search(cx))
             })
             .child(div().flex_1().min_h_0().w_full().child(viewport))
@@ -3949,12 +4017,11 @@ impl Render for MdViewApp {
         let ui_font = self.settings.effective_body_font(&self.config);
         let inner_radii = inner_corner_radii(client_corner_radii(window.window_decorations()));
 
-        let reader =
-            if self.show_sidebar || self.folder.is_some() || self.unsupported_file.is_some() {
-                None
-            } else {
-                self.workspace.reader_title(self.current_path.as_deref())
-            };
+        let reader = if self.show_sidebar || self.folder.is_some() {
+            None
+        } else {
+            self.workspace.reader_title(self.current_path.as_deref())
+        };
         let root = with_corner_radii(
             div()
                 .id("mdview-root")
@@ -3974,6 +4041,8 @@ impl Render for MdViewApp {
             if this.modal() {
                 if event.keystroke.key == "escape" {
                     this.dismiss_dialog(window, cx);
+                } else {
+                    this.switcher_key(&event.keystroke.key, window, cx);
                 }
                 return;
             }
@@ -4068,7 +4137,9 @@ impl Render for MdViewApp {
             this.copy_selection(cx);
         }))
         .on_action(cx.listener(|this, _: &ToggleCodeWrap, _, cx| {
-            this.toggle_code_wrap(cx);
+            if this.has_text_canvas() {
+                this.toggle_code_wrap(cx);
+            }
         }))
         .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
             this.toggle_theme(cx);
@@ -4081,13 +4152,19 @@ impl Render for MdViewApp {
             this.toggle_outline(cx);
         }))
         .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
-            this.zoom_in(cx);
+            if this.has_text_canvas() {
+                this.zoom_in(cx);
+            }
         }))
         .on_action(cx.listener(|this, _: &ZoomOut, _, cx| {
-            this.zoom_out(cx);
+            if this.has_text_canvas() {
+                this.zoom_out(cx);
+            }
         }))
         .on_action(cx.listener(|this, _: &ResetZoom, _, cx| {
-            this.reset_zoom(cx);
+            if this.has_text_canvas() {
+                this.reset_zoom(cx);
+            }
         }))
         .on_action(cx.listener(|this, _: &ScrollToTop, _, cx| {
             this.scroll_to_top(cx);
@@ -4666,7 +4743,7 @@ pub fn build_outline(doc: &Document) -> (Vec<OutlineEntry>, HashMap<String, usiz
     (entries, anchors)
 }
 
-/// Classifies a Markdown link URL into an internal anchor, external URL, or relative `.md` file.
+/// Classify a link without probing the filesystem or launching file handlers.
 pub fn classify_link(raw_url: &str, base_dir: Option<&Path>) -> LinkTarget {
     let url = raw_url.trim();
     if url.is_empty() {
@@ -4692,15 +4769,11 @@ pub fn classify_link(raw_url: &str, base_dir: Option<&Path>) -> LinkTarget {
     };
 
     let clean_path = path_part.split('?').next().unwrap_or(path_part);
-    let lower = clean_path.to_ascii_lowercase();
-    if [".md", ".markdown", ".mdx", ".mkd", ".mdown"]
-        .iter()
-        .any(|suffix| lower.ends_with(suffix))
-    {
-        let Ok(decoded) = percent_encoding::percent_decode_str(clean_path).decode_utf8() else {
-            return LinkTarget::Ignored;
-        };
-        let candidate = Path::new(decoded.as_ref());
+    let Ok(decoded) = percent_encoding::percent_decode_str(clean_path).decode_utf8() else {
+        return LinkTarget::Ignored;
+    };
+    let candidate = Path::new(decoded.as_ref());
+    if folder::is_markdown(candidate) {
         let resolved = if candidate.is_absolute() {
             candidate.to_path_buf()
         } else if let Some(dir) = base_dir {
@@ -4708,7 +4781,7 @@ pub fn classify_link(raw_url: &str, base_dir: Option<&Path>) -> LinkTarget {
         } else {
             candidate.to_path_buf()
         };
-        return LinkTarget::LocalMarkdown {
+        return LinkTarget::LocalFile {
             path: resolved,
             anchor: anchor_part.map(|s| {
                 percent_encoding::percent_decode_str(&s)
@@ -4718,6 +4791,20 @@ pub fn classify_link(raw_url: &str, base_dir: Option<&Path>) -> LinkTarget {
         };
     }
 
+    // Non-note links are for explicit clicks on relative local attachments,
+    // never a URL, device or UNC path. Do not dispatch to the OS handler.
+    if let Some(dir) = base_dir {
+        if !decoded.contains([':', '\\', '\0'])
+            && !decoded.starts_with('/')
+            && !decoded.ends_with('/')
+            && candidate.file_name().is_some()
+        {
+            return LinkTarget::LocalFile {
+                path: dir.join(candidate),
+                anchor: None,
+            };
+        }
+    }
     LinkTarget::Ignored
 }
 
@@ -4778,15 +4865,29 @@ mod tests {
         );
         assert_eq!(
             classify_link("../README.md#install", Some(base)),
-            LinkTarget::LocalMarkdown {
+            LinkTarget::LocalFile {
                 path: PathBuf::from("/workspace/docs/../README.md"),
                 anchor: Some("install".into()),
             }
         );
-        assert_eq!(
-            classify_link("diagram.png", Some(base)),
-            LinkTarget::Ignored
-        );
+        for name in ["diagram.png", "source.c", "readme.txt"] {
+            assert_eq!(
+                classify_link(&format!("my%20files/{name}"), Some(base)),
+                LinkTarget::LocalFile {
+                    path: base.join("my files").join(name),
+                    anchor: None
+                }
+            );
+        }
+        for blocked in [
+            "//host/a.png",
+            "file:///a.txt",
+            "%5C%5Chost/a.c",
+            "data:text/plain,x",
+            "/etc/passwd",
+        ] {
+            assert_eq!(classify_link(blocked, Some(base)), LinkTarget::Ignored);
+        }
     }
 
     #[test]

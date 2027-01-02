@@ -23,11 +23,23 @@ pub enum InputEvent {
     Rejected(&'static str),
 }
 
+/// Source coordinate shared with the preview. The fraction is progress through
+/// a single (possibly soft-wrapped) one-based line, not a document percentage.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum ReadingTop {
+    Line(usize, f32),
+    End,
+}
+
+pub(crate) struct Scrolled;
+impl EventEmitter<Scrolled> for NoteInput {}
+
 struct Style {
     theme: Theme,
     font: SharedString,
     size: f32,
     multiline: bool,
+    line_numbers: bool,
     wrap: bool,
     read_only: bool,
 }
@@ -42,6 +54,7 @@ pub struct NoteInput {
     focus: FocusHandle,
     blur: Option<gpui::Subscription>,
     doc: Buffer,
+    content_revision: u64,
     style: Style,
     view: Viewport,
     drag: Option<Drag>,
@@ -69,11 +82,13 @@ impl NoteInput {
             focus: cx.focus_handle().tab_stop(true),
             blur: None,
             doc: Buffer::new(if multiline { text } else { clean(&text, false) }),
+            content_revision: 0,
             style: Style {
                 theme: Theme::light(),
                 font: ".SystemUIFont".into(),
                 size: 14.,
                 multiline,
+                line_numbers: multiline,
                 wrap: multiline,
                 read_only: false,
             },
@@ -86,7 +101,12 @@ impl NoteInput {
     pub fn text(&self) -> &str {
         &self.doc.text
     }
+    /// Changes only with the editor text, never with draft bookkeeping or Save.
+    pub fn content_revision(&self) -> u64 {
+        self.content_revision
+    }
     pub fn set_text(&mut self, text: String, cx: &mut Context<Self>) {
+        self.content_revision = self.content_revision.wrapping_add(1);
         self.doc = Buffer::new(if self.style.multiline {
             text
         } else {
@@ -120,8 +140,11 @@ impl NoteInput {
             size,
             wrap,
             read_only,
-            multiline: self.style.multiline,
+            ..self.style
         };
+    }
+    pub fn set_line_numbers(&mut self, enabled: bool) {
+        self.style.line_numbers = self.style.multiline && enabled;
     }
     pub fn select_all(&mut self, cx: &mut Context<Self>) {
         self.doc.select(Selection {
@@ -131,13 +154,28 @@ impl NoteInput {
         self.selection_changed(Caret::new(self.doc.sel.head), cx);
     }
     pub fn insert(&mut self, text: &str, cx: &mut Context<Self>) {
+        self.try_insert(text, cx);
+    }
+    pub fn try_insert(&mut self, text: &str, cx: &mut Context<Self>) -> bool {
         if self.style.read_only {
-            return;
+            return false;
         }
         let text = clean(text, self.style.multiline);
         let changed = self.doc.insert(self.doc.target(None), &text, false);
         self.edited(changed, cx);
+        changed
     }
+    pub fn contains(&self, pt: Point<Pixels>) -> bool {
+        self.view.contains(pt)
+    }
+    /// Only for a newly created editor: a resumed view has no prior selection.
+    pub fn place_initial_caret(&mut self, top: ReadingTop, cx: &mut Context<Self>) {
+        match top {
+            ReadingTop::Line(line, _) => self.go_to_line(line, cx),
+            ReadingTop::End => self.move_to(Caret::new(self.text().len()), false, cx),
+        }
+    }
+
     pub fn go_to_line(&mut self, one_based: usize, cx: &mut Context<Self>) {
         let line = one_based
             .saturating_sub(1)
@@ -148,6 +186,17 @@ impl NoteInput {
     pub fn line(&self) -> usize {
         1 + self.doc.line(self.doc.part(self.doc.sel.head))
     }
+    pub fn line_count(&self) -> usize {
+        self.doc.line(self.doc.count() - 1) + 1
+            - usize::from(self.text().ends_with('\n') || self.text().is_empty())
+    }
+    pub fn reading_top(&self) -> ReadingTop {
+        self.view.reading_top(&self.doc)
+    }
+    pub fn scroll_to_top(&mut self, top: ReadingTop, cx: &mut Context<Self>) {
+        self.view.follow(&self.doc, top);
+        cx.notify();
+    }
 
     fn edited(&mut self, changed: bool, cx: &mut Context<Self>) {
         if let Some(reason) = self.doc.rejected.take() {
@@ -156,13 +205,14 @@ impl NoteInput {
         self.view.invalidate();
         self.native_change = Some(NativeChange::Content);
         if changed {
+            self.content_revision = self.content_revision.wrapping_add(1);
             cx.emit(InputEvent::Changed);
         }
         cx.notify();
     }
     fn selection_changed(&mut self, caret: Caret, cx: &mut Context<Self>) {
         self.view.upstream = caret.upstream;
-        self.view.reveal = true;
+        self.view.request_reveal();
         self.view.goal = None;
         self.native_change.get_or_insert(NativeChange::Selection);
         cx.notify();
@@ -186,12 +236,17 @@ impl NoteInput {
             None => (),
         }
     }
-    fn paste_item(&mut self, item: ClipboardItem, plain: bool, cx: &mut Context<Self>) {
+    fn paste_item(&mut self, item: Option<ClipboardItem>, plain: bool, cx: &mut Context<Self>) {
         if self.style.read_only {
             return;
         }
-        use crate::paste::{clipboard, Paste};
-        match clipboard(item, plain || !self.style.multiline) {
+        use crate::paste::{self, Paste};
+        let plain = plain || !self.style.multiline;
+        let value = match item {
+            Some(item) => paste::clipboard(item, plain),
+            None => paste::read_clipboard(cx, plain),
+        };
+        match value {
             Some(Paste::Text(text)) => self.insert(&text, cx),
             Some(Paste::Image(image)) => cx.emit(InputEvent::PasteImage(image)),
             None => (),
@@ -243,13 +298,7 @@ impl NoteInput {
                     }
                 }
             }
-            "v" if primary => {
-                if writable {
-                    if let Some(item) = cx.read_from_clipboard() {
-                        self.paste_item(item, mods.shift, cx);
-                    }
-                }
-            }
+            "v" if primary => self.paste_item(None, mods.shift, cx),
             "z" | "y" if primary => {
                 if writable && self.doc.undo(mods.shift || key == "y") {
                     self.edited(true, cx);
@@ -490,7 +539,7 @@ impl EntityInputHandler for NoteInput {
         cx.notify();
     }
     fn paste(&mut self, item: ClipboardItem, window: &mut Window, cx: &mut Context<Self>) {
-        self.paste_item(item, false, cx);
+        self.paste_item(Some(item), false, cx);
         self.notify_platform(window);
     }
     fn replace_text_in_range(
@@ -594,6 +643,9 @@ impl Render for NoteInput {
                     input
                         .view
                         .layout(bounds, &input.doc, &input.style, window.text_system());
+                    if input.style.multiline && input.view.take_scroll() {
+                        cx.emit(Scrolled);
+                    }
                     input.view.paint(
                         &input.doc,
                         &input.style,

@@ -4,8 +4,8 @@ use super::drafts::Write;
 use super::*;
 
 impl MdViewApp {
-    /// Serialize explicit writes in a window. Keep navigation, editor input and
-    /// window close guarded until the commit result is back on the UI thread.
+    /// Serialize explicit writes in a window. Guard navigation and window
+    /// close until completion. Only a snapshot save allows continued typing.
     pub(super) fn work<R: Send + 'static>(
         &mut self,
         label: &'static str,
@@ -60,7 +60,7 @@ impl MdViewApp {
         self.present(Dialog::Shelf, window, cx);
     }
 
-    pub(super) fn pick_image(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn pick_attachment(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.tab().and_then(|t| t.input.clone()) else {
             return;
         };
@@ -68,13 +68,13 @@ impl MdViewApp {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Attach PNG, JPEG, GIF or WebP".into()),
+            prompt: Some("Attach an image or PDF".into()),
         });
         cx.spawn_in(window, async move |this, cx| {
             if let Ok(Ok(Some(paths))) = dialog.await {
                 let _ = this.update_in(cx, |view, window, cx| {
                     if view.tab().and_then(|t| t.input.as_ref()) == Some(&target) {
-                        view.stage_image(None, paths.into_iter().next(), window, cx);
+                        view.stage_attachment(None, paths.into_iter().next(), window, cx);
                     }
                 });
             }
@@ -253,18 +253,31 @@ impl MdViewApp {
             Intent::Copy => {
                 let Some(tab) = self.tab() else { return };
                 let write = Write::now(tab, cx);
+                let library = self.library_root().map(Path::to_owned);
                 self.work(
                     "Saving a copy…",
                     window,
                     cx,
                     move || {
-                        if dir.join(vault::note_name(&title)?).try_exists()? {
+                        if write.path != path || path.parent() != Some(dir.as_path()) {
                             return Err(io::Error::other(
-                                "The copy already exists. Choose another name.",
+                                "The active note changed. Save a copy again.",
                             ));
                         }
-                        paste::materialize(&path, &write.text, &write.pending)?;
-                        vault::create_note(&root, &dir, &title, &write.text)
+                        write.check_publication(library.as_deref())?;
+                        vault::save_copy_with(
+                            &root,
+                            &path,
+                            &title,
+                            &write.base,
+                            &write.text,
+                            || {
+                                if write.pending.is_empty() {
+                                    return Ok(());
+                                }
+                                paste::materialize(&path, &write.text, &write.pending)
+                            },
+                        )
                     },
                     |this, created, window, cx| {
                         this.refresh_library(cx);
@@ -286,7 +299,7 @@ impl MdViewApp {
                         this.workspace.history.forget(&old);
                         if let Some(tab) = this.tab_mut() {
                             tab.path = new.clone();
-                            tab.base = Some(tab.base().renamed(&new));
+                            tab.replace_base(tab.base().renamed(&new));
                         }
                         this.current_path = Some(new.clone());
                         this.rename_shelf(&old, Some(&new), cx);
@@ -325,11 +338,10 @@ impl MdViewApp {
     }
 
     pub(in crate::app) fn request_reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tab() else { return };
-        if tab.dirty {
+        if self.unsaved() {
             self.present(Dialog::Reload, window, cx);
-        } else {
-            self.navigate(tab.path.clone(), Navigation::Reload, window, cx);
+        } else if let Some(path) = self.current_path.clone() {
+            self.navigate(path, Navigation::Reload, window, cx);
         }
     }
 
@@ -376,10 +388,10 @@ impl MdViewApp {
         if self.loading || !self.can_navigate(cx) || self.home_visible() {
             return;
         }
-        if let Some(tab) = self.tab() {
-            self.request_close(tab.path.clone(), window, cx);
+        if let Some(path) = self.current_path.clone() {
+            self.request_close(path, window, cx);
         } else {
-            // Guide and unsupported-file previews are not editable tabs.
+            // The Welcome Guide is not a tab.
             self.show_home(window, cx);
             if let Some(next) = self.workspace.tabs.last() {
                 self.navigate(next.path.clone(), Navigation::AfterClose, window, cx);
@@ -451,6 +463,7 @@ impl MdViewApp {
             return;
         };
         self.workspace.tabs.remove(ix);
+        self.workspace.recent.update(path, None, cx);
         if self.current_path.as_deref() == Some(path) {
             // A failed read of the next note must not leave the closed note editable.
             self.workspace.preview_task = None;
@@ -509,6 +522,16 @@ impl MdViewApp {
         cx: &mut Context<Self>,
     ) {
         self.dismiss_dialog(window, cx);
+        if record.has_pdf()
+            && !self
+                .library_root()
+                .is_some_and(|dir| dir == root && record.path.starts_with(dir))
+        {
+            self.error_banner =
+                Some("Open this note's folder as a library to restore PDF attachments.".into());
+            cx.notify();
+            return;
+        }
         self.work(
             "Restoring a copy…",
             window,
@@ -559,12 +582,19 @@ impl MdViewApp {
                 .tabs
                 .iter()
                 .filter(|t| t.dirty)
-                .map(|t| Write::now(t, cx))
+                .map(|t| {
+                    let newer = this
+                        .workspace
+                        .saving
+                        .as_ref()
+                        .is_some_and(|save| save.has_newer_edits(t, cx));
+                    (Write::now(t, cx), newer)
+                })
                 .collect();
-            writes.sort_by_key(|w| Some(&w.path) != this.current_path.as_ref());
+            writes.sort_by_key(|(w, _)| Some(&w.path) != this.current_path.as_ref());
             cx.background_executor().spawn(async move {
-                for write in writes {
-                    if let Err(err) = write.backup() {
+                for (write, newer) in writes {
+                    if let Err(err) = write.shutdown_backup(newer) {
                         eprintln!(
                             "Could not back up {} at shutdown: {err}",
                             write.path.display()

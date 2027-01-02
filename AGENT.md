@@ -32,6 +32,7 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
   - `src/workspace/` — tabs, shelf, navigation, toolbars, dialogs, preview updates, guarded file operations and draft lifecycle. Never auto-evict a dirty tab. Only explicit saves can publish edits, and must target the selected note's own path and draft gate.
   - `src/workspace/session.rs` — bounded per-profile last-window metadata, no note contents. Explicit launches win; only load the active tab. Deferred tabs have no base snapshot until activation.
   - `src/note_input.rs`, `src/note_input/` — native source and prompt input, UTF-16 IME, edit buffer and virtual viewport.
+  - `src/preview/` — guarded worker-only text and raster decoding, native still-image canvas. Non-Markdown tabs never have a note snapshot or editor; retain preview content only while active.
   - `src/paste.rs`, `src/paste/` — text, TSV, bounded image staging and publication.
   - `src/search.rs` — background streaming KMP in-document search, `EntityInputHandler` IME input, and host-side reveal handling.
   - `src/search_highlights.rs` — shared hit ranges, highlight painting and reveal callback. Keep rendering independent of `MdViewApp`; `RenderAction` effects are dispatched in `src/app.rs`.
@@ -52,7 +53,7 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
 
 - **Strict 0% idle CPU/GPU**: rendering is strictly event-driven. Never introduce background polling loops, idle timers, or continuous animations.
 - **Virtualized rendering & compact types**:
-  - Render documents with GPUI `ListState` / `list()` (splitting large GFM tables into 64-row chunks) and long lists (e.g. font pickers) with `uniform_list`.
+  - Render documents with GPUI `ListState` / `list()` (splitting large GFM tables into 32-row chunks) and long lists (e.g. font pickers) with `uniform_list`.
   - Keep `Block` and `TextSpan` compact (`<= 48` bytes each, enforced by unit tests in `src/markdown.rs`).
 - **Strictly bounded LRU caches (entry + memory caps)**:
   - `HighlightCache` (`src/render.rs`): `128` entries / `2 MB` max.

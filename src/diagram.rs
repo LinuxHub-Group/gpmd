@@ -636,13 +636,24 @@ pub fn render_mermaid_to_raster(
         }
     };
 
-    let usvg_opts = usvg::Options {
-        fontdb: mermaid_fontdb(),
-        ..usvg::Options::default()
-    };
-    let tree =
-        usvg::Tree::from_str(&svg, &usvg_opts).map_err(|err| format!("SVG parse error: {err}"))?;
+    let tree = usvg::Tree::from_str(&svg, &offline_svg_options())
+        .map_err(|err| format!("SVG parse error: {err}"))?;
+    rasterize_svg(&tree, dpr)
+}
 
+/// Don't let generated diagrams or file previews load external or embedded images.
+pub(crate) fn offline_svg_options() -> usvg::Options<'static> {
+    usvg::Options {
+        fontdb: mermaid_fontdb(),
+        image_href_resolver: usvg::ImageHrefResolver {
+            resolve_data: Box::new(|_, _, _| None),
+            resolve_string: Box::new(|_, _| None),
+        },
+        ..usvg::Options::default()
+    }
+}
+
+pub(crate) fn rasterize_svg(tree: &usvg::Tree, dpr: f32) -> Result<RenderedRaster, String> {
     let svg_w = tree.size().width().max(1.0);
     let svg_h = tree.size().height().max(1.0);
     let effective_dpr = dpr.clamp(1.0, 3.0);
@@ -650,7 +661,7 @@ pub fn render_mermaid_to_raster(
     // Clamp raster pixel dimensions to MAX_RASTER_DIM to guard against runaway memory usage.
     let max_scale_w = MAX_RASTER_DIM as f32 / svg_w;
     let max_scale_h = MAX_RASTER_DIM as f32 / svg_h;
-    let raster_scale = effective_dpr.min(max_scale_w).min(max_scale_h).max(0.1);
+    let raster_scale = effective_dpr.min(max_scale_w).min(max_scale_h);
 
     let width = ((svg_w * raster_scale).ceil() as u32).clamp(1, MAX_RASTER_DIM);
     let height = ((svg_h * raster_scale).ceil() as u32).clamp(1, MAX_RASTER_DIM);
@@ -659,7 +670,7 @@ pub fn render_mermaid_to_raster(
         .ok_or_else(|| format!("Failed to allocate {width}x{height} diagram surface"))?;
 
     resvg::render(
-        &tree,
+        tree,
         tiny_skia::Transform::from_scale(raster_scale, raster_scale),
         &mut pixmap.as_mut(),
     );

@@ -23,7 +23,7 @@ pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 /// Product description shown beneath the app name and version.
 const APP_DESCRIPTION: &str =
-    "A native local Markdown knowledge base with light editing and optional session restore.";
+    "A native local Markdown knowledge base with compact file tabs, linked reading and editing panes, GitHub-style alerts, expanded HTML summaries, a shared tab cache and read-only previews for text, images and simple SVG drawings.";
 
 /// GPUI version displayed in the About metadata card.
 pub const GPUI_VERSION: &str = "0.3.0";
@@ -75,9 +75,21 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::NewNote),
                 action(KeyAction::NewFolder),
                 action(KeyAction::OpenFile),
+                ShortcutRow {
+                    label: "A launch path takes priority. If it fails, close Home to keep the last session.",
+                    keys: Vec::new(),
+                },
                 action(KeyAction::SaveNote),
                 ShortcutRow {
-                    label: "The top line marks the active tab. Click M on any tab or sidebar note to save it.",
+                    label: "Save again if M remains. Shutdown backups of newer edits are best effort.",
+                    keys: Vec::new(),
+                },
+                ShortcutRow {
+                    label: "Drafts: queued after 600 ms idle or 2 seconds of continuous typing.",
+                    keys: Vec::new(),
+                },
+                ShortcutRow {
+                    label: "A line above the filename marks the active tab. Click M on a tab, in the sidebar or in the file switcher to save.",
                     keys: Vec::new(),
                 },
                 action(KeyAction::CloseNote),
@@ -85,7 +97,11 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                 action(KeyAction::Forward),
                 action(KeyAction::Recovery),
                 ShortcutRow {
-                    label: "Dismiss hides the reminder. The draft stays in Recovery.",
+                    label: "Recovery: expand a path for older copies. Dismiss keeps the draft and restores focus.",
+                    keys: Vec::new(),
+                },
+                ShortcutRow {
+                    label: "Save copy uses a new name and keeps the BOM and line endings.",
                     keys: Vec::new(),
                 },
                 action(KeyAction::EditFile),
@@ -97,7 +113,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             rows: vec![
                 action(KeyAction::CycleView),
                 ShortcutRow {
-                    label: "Split: preview first, source on the right or below.",
+                    label: "Split: scroll either pane. Preview waits for a short pause; Save does not.",
                     keys: Vec::new(),
                 },
                 ShortcutRow {
@@ -121,7 +137,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     keys: vec![format!("{mod_key}+X")],
                 },
                 ShortcutRow {
-                    label: "Paste text or a library image",
+                    label: "Paste text or image; Windows converts simple HTML and unmerged tables",
                     keys: vec![format!("{mod_key}+V")],
                 },
                 ShortcutRow {
@@ -129,7 +145,7 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     keys: vec![format!("{mod_key}+Shift+V")],
                 },
                 ShortcutRow {
-                    label: "Paste table: use the bottom-left table button in Split or Source.",
+                    label: "Paste table: bottom-left, up to 10,000 cells / 1 MiB. Attach images or PDFs beside it.",
                     keys: Vec::new(),
                 },
             ],
@@ -144,11 +160,15 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
                     keys: Vec::new(),
                 },
                 ShortcutRow {
-                    label: "Jump to a chapter with View → Jump to Heading.",
+                    label: "View → Jump to Heading lists chapters. Find also locates alert titles.",
                     keys: Vec::new(),
                 },
                 action(KeyAction::ToggleTheme),
                 action(KeyAction::ToggleCodeWrap),
+                ShortcutRow {
+                    label: "Preview refreshes reuse highlighting for unchanged code blocks.",
+                    keys: Vec::new(),
+                },
                 with_alias(KeyAction::ZoomIn, zoom_plus, &format!("{mod_key}++")),
                 action(KeyAction::ZoomOut),
                 action(KeyAction::ResetZoom),
@@ -168,9 +188,25 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
             title: "FIND & SELECTION",
             rows: vec![
                 action(KeyAction::Find),
+                ShortcutRow {
+                    label: "Find: click within IME text to move, Enter to confirm, Esc to cancel.",
+                    keys: Vec::new(),
+                },
+                ShortcutRow {
+                    label: "Extend a preview selection across paragraphs, inline equations, code and tables",
+                    keys: vec!["Shift+Click".to_string()],
+                },
+                ShortcutRow {
+                    label: "Back and Forward remember the visible block or source line, not the caret.",
+                    keys: Vec::new(),
+                },
                 action(KeyAction::SearchLibrary),
                 ShortcutRow {
-                    label: "Find in Files searches saved Markdown text. The folder magnifier searches names.",
+                    label: "Find in Files scans saved notes. Turn off Aa to ignore case.",
+                    keys: Vec::new(),
+                },
+                ShortcutRow {
+                    label: "Find works in text and code previews. Find in Files searches saved Markdown only.",
                     keys: Vec::new(),
                 },
                 ShortcutRow {
@@ -186,7 +222,15 @@ pub fn shortcut_groups(keybindings: &Keybindings, is_macos: bool) -> Vec<Shortcu
         ShortcutGroup {
             title: "APP",
             rows: vec![
+                ShortcutRow {
+                    label: "File switcher: choose a file, open it or cancel",
+                    keys: vec!["↑ / ↓".into(), "Enter".into(), "Esc".into()],
+                },
                 action(KeyAction::ToggleSettings),
+                ShortcutRow {
+                    label: "Settings → General → Rendering: toggle line numbers. Source editing supports notes up to 4 MiB.",
+                    keys: vec![],
+                },
                 ShortcutRow {
                     label: "Settings → Shortcuts: scroll or drag the scrollbar, then click a key combination to change it.",
                     keys: Vec::new(),

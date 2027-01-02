@@ -354,12 +354,6 @@ impl MdViewApp {
         let mut files = self
             .workspace
             .open_notes()
-            .chain(
-                self.current_path
-                    .as_deref()
-                    .filter(|p| !is_markdown(p))
-                    .map(|p| (p, false)),
-            )
             .filter(|(path, _)| !in_library(path, root))
             .peekable();
         files.peek()?;
@@ -368,7 +362,7 @@ impl MdViewApp {
             .id("loose-notes")
             .w_full()
             .flex_none()
-            .py(px(5.))
+            .py(px(1.))
             .px(px(5.))
             .max_h(gpui::relative(if root.is_some() { 0.35 } else { 0.65 }))
             .overflow_y_scroll()

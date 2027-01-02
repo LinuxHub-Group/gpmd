@@ -167,6 +167,8 @@ fn stage_drops_without_reusing_filenames_or_touching_disk() {
         assert_eq!(asset.bytes(), bytes);
         assert_eq!(asset.len(), bytes.len());
         assert!(asset.url().starts_with("assets/image-"));
+        assert!(!asset.is_pdf());
+        assert_eq!(asset.markdown(), format!("![image]({})", asset.url()));
         assert!(!asset.markdown().contains('屏'));
         assert_eq!(asset.clone().bytes().as_ptr(), asset.bytes().as_ptr());
     }
@@ -200,6 +202,120 @@ fn clipboard_bitmap_becomes_png_and_invalid_images_are_refused() {
         .unwrap();
     assert!(from_file(&path).is_err());
     assert!(from_file(&tmp.path().join("x.pdf")).is_err());
+}
+
+const PDF: &[u8] = b"%PDF-1.7\r\n%\xff\xfe\x00\n1 0 obj\n<<>>\nendobj\n%%EOF\r\n";
+
+#[test]
+fn pdf_import_requires_a_local_single_link_pdf_with_bounded_bytes() {
+    for path in [
+        "https://host/report.pdf",
+        "smb://host/report.pdf",
+        "file://host/report.pdf",
+        "data:report.pdf",
+        "//host/share/report.pdf",
+        r"\\host\share\report.pdf",
+        r"\\?\UNC\host\share\report.pdf",
+        r"\\.\pipe\report.pdf",
+        r"\\?\GLOBALROOT\Device\report.pdf",
+    ] {
+        assert!(!local_pdf_path(Path::new(path)), "{path}");
+    }
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let other = root.join("bad.pdf.txt");
+    fs::write(&other, PDF).unwrap();
+    assert!(from_pdf_file(&other).is_err());
+    let file = root.join("bad.pdf");
+    for bytes in [&b""[..], image().bytes(), b"%PDF-1.7\n", b"%PDF-1.8\n%%EOF"] {
+        fs::write(&file, bytes).unwrap();
+        assert!(from_pdf_file(&file).is_err());
+    }
+    fs::write(&file, PDF).unwrap();
+    assert!(from_file(&file).is_err());
+    #[cfg(unix)]
+    {
+        let link = root.join("link.pdf");
+        std::os::unix::fs::symlink(&file, &link).unwrap();
+        assert!(from_pdf_file(&link).is_err());
+    }
+    let alias = root.join("alias.pdf");
+    fs::hard_link(&file, &alias).unwrap();
+    assert!(from_pdf_file(&file).is_err());
+    fs::remove_file(alias).unwrap();
+    fs::File::create(&file)
+        .unwrap()
+        .set_len(MAX_BYTES as u64 + 1)
+        .unwrap();
+    assert_eq!(
+        from_pdf_file(&file).unwrap_err().kind(),
+        io::ErrorKind::FileTooLarge
+    );
+}
+
+#[test]
+fn pdf_only_publishes_for_ordinary_links_and_never_clobbers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let file = root.join("电机 )[x].PdF");
+    fs::write(&file, PDF).unwrap();
+    let pending = [from_pdf_file(&file).unwrap(), from_pdf_file(&file).unwrap()];
+    fs::remove_file(&file).unwrap();
+    let [first, removed] = &pending;
+    let url = first.url();
+    assert!(first.is_pdf());
+    assert_eq!(first.bytes(), PDF);
+    assert_ne!(url, removed.url());
+    let id = url
+        .strip_prefix("assets/pdf-")
+        .unwrap()
+        .strip_suffix(".pdf")
+        .unwrap();
+    assert_eq!(id.len(), 32);
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+    assert_eq!(first.markdown(), format!("[PDF]({url})"));
+    assert_eq!(referenced(&first.markdown(), &pending).len(), 1);
+    let note = root.join("n.md");
+    let ignored = format!(
+        "---\n[PDF]({url})\n---\n\n{url}\n\n`[PDF]({url})`\n\n```\n[PDF]({url})\n```\n\n\
+         [remote](https://host/{url})\n\n![PDF]({url})\n\n![[PDF]({url})](other.png)\n\n\
+         <a href=\"{url}\">PDF</a>\n\n[unused]: {url}\n"
+    );
+    assert!(referenced(&ignored, &pending).is_empty());
+    materialize(&note, &ignored, &pending).unwrap();
+    assert!(!root.join("assets").exists());
+    let edited = format!("{ignored}\n[数据手册][doc]\n\n[doc]: ./{url}#page=3 \"Title\"\n");
+    assert_eq!(referenced(&edited, &pending).len(), 1);
+    for _ in 0..2 {
+        materialize(&note, &edited, &pending).unwrap();
+    }
+    let dest = root.join(url);
+    assert_eq!(fs::read(&dest).unwrap(), PDF);
+    assert!(!root.join(removed.url()).exists());
+    fs::write(&dest, b"other").unwrap();
+    assert!(materialize(&note, &edited, &pending).is_err());
+    assert_eq!(fs::read(&dest).unwrap(), b"other");
+    assert!(!note.exists());
+}
+
+#[test]
+fn mixed_publication_limits_count_referenced_files_only() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().canonicalize().unwrap();
+    let note = root.join("n.md");
+    let mut pending = vec![image()];
+    pending
+        .extend((0..vault::MAX_ATTACHMENTS).map(|_| Attachment::new("pdf", "pdf", PDF.to_vec())));
+    let all = pending
+        .iter()
+        .map(Attachment::markdown)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(materialize(&note, &all, &pending).is_err());
+    assert!(!root.join("assets").exists());
+    let kept = format!("{}\n{}", pending[0].markdown(), pending[1].markdown());
+    materialize(&note, &kept, &pending).unwrap();
+    assert_eq!(fs::read_dir(root.join("assets")).unwrap().count(), 2);
 }
 
 #[test]

@@ -63,6 +63,17 @@ pub const fn selectable_text_id(block_ix: usize, sub_ix: u32) -> u64 {
     ((block_ix as u64) << 24) | ((sub_ix as u64) & 0x00FF_FFFF)
 }
 
+/// IDs sort in document order, including row-major table cells. Keep decoding here
+/// so clipboard traversal and rendering cannot diverge on the bit layout.
+pub(crate) const fn selectable_block_index(id: u64) -> usize {
+    (id >> 24) as usize
+}
+
+/// Row zero is reserved for the header even in headerless continuation chunks.
+pub(crate) fn table_cell_id(block_ix: usize, row: usize, col: usize, width: usize) -> u64 {
+    selectable_text_id(block_ix, (row * width + col) as u32)
+}
+
 /// Cached syntax-highlighted code runs for a single rendered code chunk.
 ///
 /// Precomputes non-plain GPUI [`HighlightStyle`] runs once per `(block_ix, theme_mode)` so
@@ -103,6 +114,19 @@ impl HighlightCache {
         self.entries.clear();
         self.lru.clear();
         self.total_bytes = 0;
+    }
+
+    /// A preview reparse can insert, remove or replace blocks. Check only the
+    /// cached indices, never walk the entire document on the UI thread. The
+    /// tokenizer depends on the code chunk and its language, not its neighbors.
+    pub fn retain_unchanged(&mut self, previous: &[Block], next: &[Block]) {
+        self.entries.retain(|&ix, _| {
+            matches!((previous.get(ix), next.get(ix)),
+                (Some(Block::CodeBlock(a)), Some(Block::CodeBlock(b)))
+                if a.language == b.language && a.code == b.code)
+        });
+        self.lru.retain(|ix| self.entries.contains_key(ix));
+        self.total_bytes = self.entries.values().map(|entry| entry.approx_bytes).sum();
     }
 
     fn touch_lru(&mut self, block_ix: usize) {
@@ -172,6 +196,11 @@ impl HighlightCache {
             .max(64);
         let highlights: Arc<[(Range<usize>, HighlightStyle)]> = runs.into();
 
+        // One dense code chunk can exceed the budget by itself. Return its
+        // runs to this frame without flushing or overfilling the cache.
+        if approx_bytes > HIGHLIGHT_CACHE_MAX_BYTES {
+            return highlights;
+        }
         self.evict_if_needed(approx_bytes);
         self.total_bytes = self.total_bytes.saturating_add(approx_bytes);
         self.entries.insert(
@@ -451,6 +480,8 @@ pub type RenderActionHandler = Rc<dyn Fn(RenderAction<'_>, &mut App)>;
 /// Shared rendering parameters cloned cheaply into GPUI's virtualized `list()` closure.
 #[derive(Clone)]
 pub struct RenderContext {
+    /// A standalone source file, rather than a code fence embedded in prose.
+    pub literal: bool,
     pub theme: Theme,
     pub body_font: SharedString,
     pub mono_font: SharedString,
@@ -465,6 +496,8 @@ pub struct RenderContext {
     pub total_blocks: usize,
     pub highlight_cache: Rc<RefCell<HighlightCache>>,
     pub inline_cache: Rc<RefCell<InlineRenderCache>>,
+    /// Use `TextSelection::for_preview` once per list render to share one hit map
+    /// across the visible blocks without keeping their layouts on the app.
     pub text_selection: TextSelection,
     pub(crate) search: Option<SearchHighlights>,
     pub on_selection_change: SelectionChangeHandler,
@@ -509,9 +542,11 @@ pub fn render_block(
         }
         Block::Paragraph { spans } => render_paragraph(block_ix, spans, ctx, gpui_cx),
         Block::CodeBlock(data) => render_code_block(block_ix, data, ctx),
-        Block::BlockQuote { depth, spans } => {
-            render_blockquote(block_ix, *depth, spans, ctx, gpui_cx)
-        }
+        Block::BlockQuote {
+            depth,
+            alert_title,
+            spans,
+        } => render_blockquote(block_ix, *depth, *alert_title, spans, ctx, gpui_cx),
         Block::ListItem {
             depth,
             ordered,
@@ -539,7 +574,11 @@ pub fn render_block(
         ),
     };
 
-    let top_pad = if block_ix == 0 { px(28.) } else { px(0.) };
+    let top_pad = if block_ix == 0 && !ctx.literal {
+        px(28.)
+    } else {
+        px(0.)
+    };
     let bottom_pad = if block_ix + 1 == ctx.total_blocks {
         px(56.)
     } else {
@@ -558,7 +597,7 @@ pub fn render_block(
                 .w_full()
                 .min_w_0()
                 .max_w(px(ctx.content_max_width))
-                .px(px(36.))
+                .px(px(if ctx.literal { 4. } else { 36. }))
                 .font_family(ctx.body_font.clone())
                 .text_color(hsla_from_rgb(ctx.theme.markdown.text))
                 .child(inner),
@@ -797,7 +836,11 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
         .into_any_element()
     };
 
-    let code_size = (ctx.font_size * 0.88).clamp(11., 24.);
+    let code_size = if ctx.literal {
+        ctx.font_size
+    } else {
+        (ctx.font_size * 0.88).clamp(11., 24.)
+    };
     let code_line_height = (code_size * 1.54).round();
 
     let pt_px = if data.chunk.is_first() { 14. } else { 0. };
@@ -881,7 +924,7 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
         .group(group_name.clone())
         .w_full()
         .min_w_0()
-        .bg(hsla_from_rgb(md.code_block_bg))
+        .when(!ctx.literal, |el| el.bg(hsla_from_rgb(md.code_block_bg)))
         .overflow_hidden()
         .flex()
         .flex_col();
@@ -901,7 +944,7 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
         let code_for_copy: SharedString = Arc::clone(data.copy_text()).into();
 
         // Subtle muted language badge at top-right that gently yields to hover controls.
-        if lang_label != "Text" && !is_copied {
+        if !ctx.literal && lang_label != "Text" && !is_copied {
             card = card.child(
                 div()
                     .absolute()
@@ -965,6 +1008,7 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
 fn render_blockquote(
     block_ix: usize,
     depth: u8,
+    alert_title: bool,
     spans: &[TextSpan],
     ctx: &RenderContext,
     gpui_cx: &mut App,
@@ -977,7 +1021,7 @@ fn render_blockquote(
         .w_full()
         .min_w_0()
         .pl(px(indent))
-        .mb(px(12.))
+        .mb(px(if alert_title { 0. } else { 12. }))
         .child(
             div()
                 .w_full()
@@ -988,7 +1032,11 @@ fn render_blockquote(
                 .border_color(hsla_from_rgb(md.blockquote_border))
                 .text_size(px(ctx.font_size))
                 .line_height(px(line_height))
-                .text_color(hsla_from_rgb(md.blockquote_text))
+                .text_color(hsla_from_rgb(if alert_title {
+                    md.text
+                } else {
+                    md.blockquote_text
+                }))
                 .child(render_spans(
                     block_ix,
                     selectable_text_id(block_ix, 0),
@@ -997,7 +1045,7 @@ fn render_blockquote(
                     line_height,
                     ctx,
                     None,
-                    true,
+                    !alert_title,
                     gpui_cx,
                 )),
         )
@@ -1182,7 +1230,7 @@ fn render_table(
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(div().w_full().min_w_0().child(render_spans(
                         block_ix,
-                        selectable_text_id(block_ix, col_ix as u32),
+                        table_cell_id(block_ix, 0, col_ix, col_count),
                         cell_spans,
                         cell_font_size,
                         cell_line_height,
@@ -1220,7 +1268,6 @@ fn render_table(
         for col_ix in 0..col_count {
             let cell_spans = row.get(col_ix).map(Box::as_ref).unwrap_or(&[]);
             let align = alignments.get(col_ix).copied().unwrap_or(TableAlign::None);
-            let sub_ix = ((row_ix + 1).saturating_mul(col_count) + col_ix) as u32;
             let mut cell = style_cell(
                 col_ix,
                 div()
@@ -1231,7 +1278,7 @@ fn render_table(
                     .line_height(px(cell_line_height))
                     .child(div().w_full().min_w_0().child(render_spans(
                         block_ix,
-                        selectable_text_id(block_ix, sub_ix),
+                        table_cell_id(block_ix, row_ix + 1, col_ix, col_count),
                         cell_spans,
                         cell_font_size,
                         cell_line_height,
@@ -1788,6 +1835,50 @@ mod tests {
         cache.clear();
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn only_identical_code_and_language_survive_a_reparse() {
+        let mut cache = HighlightCache::new();
+        let theme = Theme::dark();
+        let parse = |lang: &str, x: usize| {
+            mdview::markdown::parse(&format!(
+                "```rust\nlet x = {x};\n```\n\n```{lang}\nlet y = 2;\n```\n\n```rust\nlet z = 3;\n```"
+            ))
+        };
+        let old = parse("rust", 1);
+        let new = parse("text", 9);
+        let mut runs = Vec::new();
+        for (ix, block) in old.blocks.iter().enumerate() {
+            let Block::CodeBlock(data) = block else {
+                panic!()
+            };
+            runs.push(cache.get_or_highlight(ix, &data.code, data.language.as_deref(), theme));
+        }
+        assert_eq!(cache.len(), 3);
+        cache.retain_unchanged(&old.blocks, &new.blocks);
+        assert_eq!(cache.len(), 1);
+        assert!(Arc::ptr_eq(&runs[2], &cache.entries[&2].highlights));
+        assert_eq!(cache.total_bytes(), cache.entries[&2].approx_bytes);
+        assert_eq!(cache.lru, [2]);
+        cache.retain_unchanged(&new.blocks, &[]);
+        assert_eq!(cache.total_bytes(), 0);
+        assert!(cache.lru.is_empty());
+    }
+
+    #[test]
+    fn oversized_runs_bypass_the_cache_without_evicting_other_blocks() {
+        let mut cache = HighlightCache::new();
+        let theme = Theme::light();
+        cache.get_or_highlight(0, "let x = 1;", Some("rust"), theme);
+        let bytes = cache.total_bytes();
+        // Stay below the tokenizer's 256 KiB / minified-line guards.
+        let code = format!("{}\n", "1;".repeat(500)).repeat(110);
+        let runs = cache.get_or_highlight(1, &code, Some("rust"), theme);
+        assert!(std::mem::size_of_val(&*runs) > HIGHLIGHT_CACHE_MAX_BYTES);
+        assert_eq!(cache.len(), 1);
+        assert_eq!(cache.total_bytes(), bytes);
+        assert_eq!(cache.lru, [0]);
     }
 
     #[test]

@@ -308,7 +308,7 @@ pub fn open_in_external_editor(editor_command: &str, file_path: &Path) -> Result
 
 /// Launches a non-Markdown file non-blockingly using the OS default application.
 ///
-/// Only call this for unsupported (non-Markdown) files so `mdview` can never self-launch
+/// Only call this explicitly for non-Markdown files so `mdview` can never self-launch
 /// into an infinite loop when registered as the default `.md` handler.
 pub fn open_with_system_app(file_path: &Path) -> Result<(), String> {
     #[cfg(target_os = "macos")]

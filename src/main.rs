@@ -27,7 +27,7 @@ use gpui::{
 use gpui_platform::application;
 use mdview::config::{AppConfig, StorageProfile};
 
-use crate::app::{MdViewApp, Session};
+use crate::app::{MdViewApp, PendingOpen, Session};
 use crate::icons::Icons;
 
 /// Coordinates macOS `application:openURLs:` events across cold launch (before `run` fires)
@@ -55,7 +55,7 @@ fn parse_cli_arg() -> Option<PathBuf> {
             "-h" | "--help" => {
                 println!(
                     "mdview {} — Local Markdown knowledge base\n\n\
-                     USAGE:\n    mdview [--legacy-profile] [FILE.md | FOLDER]\n\n\
+                     USAGE:\n    mdview [--legacy-profile] [FILE | FOLDER]\n\n\
                      OPTIONS:\n    --legacy-profile  Use the original mdview settings, shelf and drafts instead of mdview-workspace\n    -h, --help        Show this help message\n    -V, --version     Show version",
                     env!("CARGO_PKG_VERSION")
                 );
@@ -179,8 +179,11 @@ fn create_window(
         ..Default::default()
     };
 
+    // Explicit files can be read while GPUI initializes the native window.
+    // No-path launches still validate and restore only the saved active tab.
+    let pending = initial_path.map(|path| PendingOpen::initial(path, &config, cx));
     cx.open_window(options, move |window, cx| {
-        cx.new(|cx| MdViewApp::new(initial_path, config, session, window, cx))
+        cx.new(|cx| MdViewApp::new(pending, config, session, window, cx))
     })
     .detach_and_log_err(cx);
 }

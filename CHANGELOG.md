@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- Render GitHub-style quote alerts as native, searchable titles while keeping the original marker in Source.
+- Attach a local PDF using the source pane or attachment picker. The note gets a relative link. Referenced PDFs share the staged image budget and are published only by Save, Save Copy or confirmed recovery inside an open library. PDF viewing remains external.
+- Windows keyboard paste reads explicitly offered Markdown, web selections and simple spreadsheet tables without a browser. Unsupported HTML falls back to plain text when available. Ctrl+Shift+V stays plain, and the manual TSV button remains available.
+- Drag across preview paragraphs, code and table cells, including offscreen content. Hold near the edge to scroll or Shift-click to extend. Copy joins virtual chunks and preserves table columns as tabs.
+- Browse Drafts, History and Trash separately in Recovery. Expand older versions by path, compare note sizes and confirm the exact version before restoring or discarding a draft.
+- Developer tooling: generate four offline reading fixtures and measure the Markdown parser, heading index, height estimate and editor buffer independently of GPUI.
+- Keep your reading position when switching Read / Split / Source. Scrolling either Split pane now guides the other using source lines and measured block heights, without selecting text or moving the caret.
+- Open TXT, source files, logs and other plain text in read-only tabs with literal rendering, syntax highlighting for known languages, selection, copy, wrapping and Find. UTF-8 and BOM-marked UTF-16 are supported.
+- View PNG, JPEG, GIF, WebP and BMP as fitted still images. File previews support relative links, navigation, manual reload and lazy session restore, without enabling note editing or adding files to full-text scans. Unsupported content offers an explicit external-open action.
 - Windows and Linux: Settings → Appearance → Text Rendering now offers Auto, Grayscale and Subpixel text antialiasing, a live prose/code preview and immediate updates across windows. `text_antialiasing` defaults to `"auto"`; macOS keeps native smoothing.
 - **Dismiss** beside **Open recovery** hides the earlier-draft reminder for the current tab without removing the draft or suppressing conflict warnings.
 - Optional last-window restoration on launch without a path. `session-v1.json` stores paths and layout, not text. Background tabs load on demand. Settings → General → Restore Session opts out.
@@ -21,6 +30,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Explicit version-checked saves, local draft backups with staged images, revision history, conflict actions, close prompts and non-destructive recovery of copies. See README for plaintext storage and limits.
 
 ### Changed
+- Reduce the document tab bar from 41 to 33 px without shrinking filenames or buttons. Trim the padding around loose files in the sidebar to keep the rows aligned.
+- Start opening explicit paths while the native window initializes. Keep file checks, change watching and stale-request cancellation on the same path as in-window navigation.
+- Halve editor index storage on 64-bit systems, release excess capacity after large deletions and speed up long ASCII lines. Keep the 4 MiB editing limit and UTF-16 input semantics.
+- Add an offline clipboard fixture shared by the Windows field checklist and converter tests.
+- Preserve exact preview offsets and blank source lines on repeated navigation. Place the caret at EOF when resuming the end of a note without a trailing newline.
+- On OS quit during Save, isolate newer edits from the older save’s draft cleanup. Keep input errors raised during the write visible.
+- Let selections start or end in paragraphs with inline math. Copy complete formulas as Markdown math, including across table cells, and keep search and selection positions stable as formula images arrive.
+- Keep disclosure summaries and body text visible in Markdown. Style short `kbd` and `mark` labels and display supported superscripts and subscripts without a browser.
+- Render simple self-contained SVG files in read-only tabs, with a literal source fallback. Disable nested image loading for this preview and Mermaid diagrams. Scale very large diagrams to the raster budget instead of clipping their edges.
+- Accept typing in the focused source editor while a manual save is in progress. Save only the requested snapshot; keep newer edits dirty and restart draft backup against the resulting file version.
+- Reuse syntax highlighting for unchanged code chunks on preview refresh. Results larger than the entire 2 MiB cache budget no longer evict other entries or exceed the cache limit.
+- Restore the visible reading position rather than an off-screen caret on Back, Forward, tab changes and session restore. Keep the source selection when returning to an unchanged tab.
+- Skip unlikely files in batches for exact and case-insensitive ASCII queries in Find in Files. Preserve Unicode lowercase matching, original snippets and on-demand scanning without an index.
+- List open files and their folders beside the tab strip. Switch with the mouse or arrow keys, or save and close background tabs directly. The unsaved-close prompt now shows the full path.
+- Show or hide line numbers in Source and Split under Settings → General → Rendering. The default stays on; hiding them gives the space back to your text.
+- Reuse clean Markdown parses across up to 20 tabs within a 48 MiB estimated budget. Keep a version stamp instead of retaining the source snapshot in the cache. Ignore late diagram results from earlier visits to a cached document. Recheck file content, identity and access on every open; never substitute a cached parse for an unsaved draft or explicit reload.
+- Adapt the Split preview delay to recent keystrokes to avoid starting a full parse after every edit at moderate typing speeds. View switches and heading requests remain immediate.
+- Defer full preview parsing while editing in Source. Live line and size counters use the editor index. Jump to Heading, Split and Read refresh from the latest edit, independently of backups and saves.
 - Replaced floating tab buttons with a 41px document strip. The selected tab joins the page, the view modes form a single control, and very narrow panes have a cycle button. Save and Close keep separate, stable positions. Clicking a note's **M** no longer takes keyboard focus away when it disappears.
 - Moved **File → Search Library** to **View → Find in Files** beside **Find in Document**. The folder magnifier starts a name search. The document shortcut no longer starts a folder-wide search on Home. Existing shortcut bindings are preserved.
 - Show All Files is now the default, including hidden entries. `sidebar_show_all_files` supersedes `show_all_files`; reselect Markdown Only once after upgrading if preferred. Name search includes regular non-note files in Show All, without reading them.
@@ -32,6 +59,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A recursive watcher refreshes library search even for notes inside collapsed folders. A manual refresh remains available for filesystems without reliable notifications.
 
 ### Fixed
+- Queue recovery snapshots during continuous typing instead of waiting indefinitely for a pause. Keep a single scheduled writer per note, coalesce edits behind a slow backup and prevent a late backup or shutdown from recreating a discarded version. Manual Save still publishes only the requested version.
+- Bound generated TSV tables to 1 MiB including Markdown escapes and separators; automatic paste falls back to plain text when available.
+- Restore keyboard shortcuts and editor focus after dismissing an open error or an earlier-draft reminder.
+- Keep the previous session if a command-line file fails to open and the empty window is closed without opening a replacement.
+- Check the conflict copy's parent, destination and staged contents before publishing attachments. Allow exact rescue of a missing read-only note without overwriting a file.
+- Keep Find composition active when clicking inside marked text, restore the previous selection on IME cancellation, confirm preedit without skipping a result, and move or delete whole graphemes instead of splitting emoji.
+- Preserve the draft's UTF-8 BOM and line endings when saving a conflict copy, even if another process changed the original.
+- Saving immediately after typing in Split no longer cancels the queued preview update. Editor text revisions are independent of draft cleanup.
 - Settings → Shortcuts now scrolls all actions instead of compressing and clipping the rows. Drag the scrollbar or scroll the list. A conflict keeps the recording row visible below the warning.
 - Remove the gap beside the sidebar without narrowing its resize target. Reveal the active tab when the window or sidebar changes width.
 - macOS: leave extra space between the green window control and the sidebar toggle. Move the menu anchors with the buttons.

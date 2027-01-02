@@ -1,16 +1,19 @@
 //! Window-local note sessions. GPUI entities never leave the foreground thread;
 //! readers, writers and the preview parser only receive owned, immutable snapshots.
 mod actions;
+mod cache;
 mod chrome;
 mod dialogs;
 mod drafts;
+mod reading;
 mod session;
 pub(crate) use session::Session;
 mod shelf;
+mod switcher;
 use shelf::Shelf;
 
 use super::*;
-use crate::note_input::{InputEvent, NoteInput, MAX_EDITOR_BYTES};
+use crate::note_input::{InputEvent, NoteInput, ReadingTop, MAX_EDITOR_BYTES};
 use crate::paste::{self, Attachment};
 use gpui::{Entity, ScrollHandle};
 use mdview::catalog::Mode as LibraryMode;
@@ -37,7 +40,8 @@ enum View {
 pub(super) struct Visit {
     path: PathBuf,
     offset: ListOffset,
-    line: usize,
+    top: ReadingTop,
+    from_preview: bool,
 }
 
 pub(super) enum Navigation {
@@ -95,14 +99,15 @@ impl History {
 #[derive(Default)]
 struct DraftGate {
     revision: AtomicU64,
-    writer: Mutex<()>,
+    writer: Mutex<drafts::BackupOrder>,
 }
 
 struct Tab {
     path: PathBuf,
-    // Restored background tabs hold only metadata until first activation.
+    // Deferred notes and all non-Markdown tabs hold only metadata. Only a
+    // loaded Markdown note has a snapshot and can enter the editing pipeline.
     base: Option<Snapshot>,
-    resume_line: Option<usize>,
+    resume_top: Option<ReadingTop>,
     input: Option<Entity<NoteInput>>,
     subscriptions: Vec<gpui::Subscription>,
     mode: View,
@@ -116,11 +121,12 @@ struct Tab {
     pending: Vec<Attachment>,
     images: Rc<HashMap<String, Arc<gpui::Image>>>,
     gate: Arc<DraftGate>,
-    backup_task: Option<Task<()>>,
+    backup: drafts::DraftQueue,
     backup_error: Option<String>,
 }
 
 impl Tab {
+    #[cfg(test)]
     fn new(path: PathBuf, base: Snapshot) -> Self {
         Self {
             base: Some(base),
@@ -132,7 +138,7 @@ impl Tab {
         Self {
             path,
             base: None,
-            resume_line: None,
+            resume_top: None,
             input: None,
             subscriptions: Vec::new(),
             mode: View::Preview,
@@ -145,7 +151,7 @@ impl Tab {
             pending: Vec::new(),
             images: Rc::default(),
             gate: Arc::default(),
-            backup_task: None,
+            backup: drafts::DraftQueue::default(),
             backup_error: None,
         }
     }
@@ -183,18 +189,29 @@ impl Tab {
 pub(super) struct Workspace {
     tabs: Vec<Tab>,
     session: session::State,
+    // Opening a missing command-line path should not replace the last
+    // usable session with Home. Clear on accepting a tab or folder.
+    pub(super) unfulfilled_launch: bool,
     shelf: Shelf,
     pub(super) hit_line: Option<usize>,
     tab_scroll: ScrollHandle,
     last_bar_width: std::cell::Cell<f32>,
     history: History,
-    pub(super) lines: Vec<usize>,
+    pub(super) lines: Arc<Vec<usize>>,
+    recent: cache::Recent,
     pub(super) busy: bool,
+    // Manual Save alone permits typing. Draft jobs for that exact tab must
+    // wait for the new base; background edits use their own independent gate.
+    saving: Option<drafts::ManualSave>,
     pub(super) epoch: u64,
     pending_recheck: Option<PathBuf>,
     recheck_task: Option<Task<()>>,
     dialog: Option<dialogs::Dialog>,
     preview_task: Option<Task<()>>,
+    last_split_edit: Option<std::time::Instant>,
+    pub(super) preview_stale: bool,
+    pub(super) preview_pending: Option<crate::note_input::ReadingTop>,
+    pub(super) reading: reading::Reading,
 }
 
 /// The title bar can replace the document bar only if it would not hide a
@@ -234,7 +251,7 @@ impl Workspace {
         }
         Some(ReaderTitle {
             name: tab.path.file_name()?,
-            can_split: tab.retained_bytes() <= MAX_EDITOR_BYTES,
+            can_split: tab.base.is_some() && tab.retained_bytes() <= MAX_EDITOR_BYTES,
         })
     }
 }
@@ -267,8 +284,81 @@ pub(super) fn read_snapshot(path: &Path) -> io::Result<Snapshot> {
     vault::read(path)
 }
 
+pub(super) enum OpenOutcome {
+    Folder,
+    File(OpenedFile),
+}
+
+/// The worker and its normalized target travel together. A new window has
+/// neither an in-memory draft nor a cache, unlike an in-window navigation.
+pub(crate) struct PendingOpen {
+    pub(super) path: PathBuf,
+    pub(super) task: Task<io::Result<OpenOutcome>>,
+}
+
+impl PendingOpen {
+    pub(crate) fn initial(path: PathBuf, config: &AppConfig, cx: &App) -> Self {
+        Self::queue(note_path(path), config, None, None, cx)
+    }
+
+    pub(super) fn queue(
+        path: PathBuf,
+        config: &AppConfig,
+        draft: Option<Draft>,
+        cached: Option<cache::Candidate>,
+        cx: &App,
+    ) -> Self {
+        let target = path.clone();
+        let font = config.font_size;
+        let width = config.content_max_width;
+        let task = cx.background_executor().spawn(async move {
+            if let Some(draft) = draft {
+                let opened = draft.reopen(&target, font, width);
+                return Ok(OpenOutcome::File(OpenedFile::Note(Box::new(opened))));
+            }
+            let metadata = std::fs::metadata(&target)?;
+            if metadata.is_dir() {
+                return Ok(OpenOutcome::Folder);
+            }
+            if !metadata.is_file() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "Not a regular file",
+                ));
+            }
+            OpenedFile::read_with(&target, font, width, cached).map(OpenOutcome::File)
+        });
+        Self { path, task }
+    }
+}
+
+pub(super) enum OpenedFile {
+    Note(Box<Opened>),
+    Preview(Box<preview::Opened>),
+}
+
+impl OpenedFile {
+    pub(super) fn read(path: &Path, font: f32, width: f32) -> io::Result<Self> {
+        Self::read_with(path, font, width, None)
+    }
+
+    pub(super) fn read_with(
+        path: &Path,
+        font: f32,
+        width: f32,
+        candidate: Option<cache::Candidate>,
+    ) -> io::Result<Self> {
+        if folder::is_markdown(path) {
+            Opened::read_with(path, font, width, candidate).map(|note| Self::Note(Box::new(note)))
+        } else {
+            preview::read(path, font, width).map(|file| Self::Preview(Box::new(file)))
+        }
+    }
+}
+
 pub(super) struct Opened {
     parsed: LoadedDocument,
+    reuse: Option<cache::Candidate>,
     base: Snapshot,
     watch: notify::Result<FileWatch>,
     conflict: bool,
@@ -277,10 +367,28 @@ pub(super) struct Opened {
 
 impl Opened {
     pub(super) fn read(path: &Path, font: f32, width: f32) -> io::Result<Self> {
+        Self::read_with(path, font, width, None)
+    }
+
+    fn read_with(
+        path: &Path,
+        font: f32,
+        width: f32,
+        candidate: Option<cache::Candidate>,
+    ) -> io::Result<Self> {
         let watch = FileWatch::new(path);
-        let (base, parsed) = LoadedDocument::read(path, font, width)?;
+        let base = read_snapshot(path)?;
+        let (parsed, reuse) = if let Some(hit) = candidate.and_then(|c| c.reuse(&base, font, width))
+        {
+            (hit.parsed(), Some(hit))
+        } else {
+            let parsed = LoadedDocument::parse(&base.text, font, width);
+            let reuse = cache::Candidate::prepare(&base, &parsed);
+            (parsed, reuse)
+        };
         Ok(Self {
             parsed,
+            reuse,
             base,
             watch,
             conflict: false,
@@ -302,6 +410,7 @@ impl Draft {
         let parsed = LoadedDocument::parse(&self.text, font, width);
         Opened {
             parsed,
+            reuse: None,
             base: self.base,
             watch,
             conflict,
@@ -349,6 +458,10 @@ impl MdViewApp {
         self.workspace.dialog.is_none()
     }
 
+    pub(super) fn cached_parse(&self, path: &Path) -> Option<cache::Candidate> {
+        self.workspace.recent.lookup(path)
+    }
+
     pub(super) fn draft_for(&self, path: &Path, cx: &App) -> Option<Draft> {
         let tab = self
             .workspace
@@ -363,12 +476,19 @@ impl MdViewApp {
 
     pub(super) fn remember_position(&mut self, cx: &App) -> Option<Visit> {
         let offset = self.list_state.logical_scroll_top();
-        let tab = self.tab_mut()?;
+        let path = self.current_path.as_ref()?;
+        let top = self.reading_top(cx);
+        let tab = self.workspace.tabs.iter_mut().find(|t| &t.path == path)?;
         tab.scroll = offset;
+        let from_preview = tab.mode == View::Preview;
+        // Keep Read's precise block + pixel offset. Multiple virtual blocks
+        // (e.g. adjacent images) may come from the very same source line.
+        tab.resume_top = (!from_preview).then_some(top);
         Some(Visit {
             path: tab.path.clone(),
             offset,
-            line: tab.line(cx),
+            top,
+            from_preview,
         })
     }
 
@@ -405,16 +525,52 @@ impl MdViewApp {
         }
     }
 
-    pub(super) fn finish_navigation(
+    pub(super) fn finish_file(
         &mut self,
         path: PathBuf,
-        opened: Opened,
+        opened: OpenedFile,
         navigation: Navigation,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let file = match opened {
+            OpenedFile::Note(note) => {
+                return self.finish_navigation(path, *note, navigation, window, cx);
+            }
+            OpenedFile::Preview(file) => *file,
+        };
+        let Some(index) = self.begin_navigation(&path, 0, &navigation, cx) else {
+            return;
+        };
+        let mut offset = match navigation {
+            Navigation::History { visit, .. } => visit.offset,
+            _ => self.workspace.tabs[index].scroll,
+        };
+        self.watch_task = None;
+        self.workspace.hit_line = None;
+        self.apply_loaded_document(file.parsed, Some(path), None, window, cx);
+        self.preview = Some(file.kind);
+        if !self.has_text_canvas() {
+            self.search = search::SearchState::default();
+        }
+        offset.item_ix = offset
+            .item_ix
+            .min(self.document.blocks.len().saturating_sub(1));
+        self.list_state.scroll_to(offset);
+        self.status_notice = None;
+        self.workspace.tab_scroll.scroll_to_item(index);
+        self.library_file_changed(cx);
+        self.focus_handle.focus(window, cx);
+    }
+
+    fn begin_navigation(
+        &mut self,
+        path: &Path,
+        source_bytes: usize,
+        navigation: &Navigation,
+        cx: &App,
+    ) -> Option<usize> {
         let previous = self.remember_position(cx);
-        let same = self.current_path.as_ref() == Some(&path);
         let mut retained_bytes = self
             .workspace
             .tabs
@@ -424,13 +580,15 @@ impl MdViewApp {
             .sum::<usize>();
         let is_new = !self.workspace.tabs.iter().any(|tab| tab.path == path);
         while (is_new && self.workspace.tabs.len() >= MAX_TABS)
-            || retained_bytes + opened.base.text.len() > MAX_TAB_SOURCE_BYTES
+            || retained_bytes + source_bytes > MAX_TAB_SOURCE_BYTES
         {
             // Never evict a draft. Keep a strict cap on retained editors and undo history.
             if let Some(i) = self.workspace.tabs.iter().position(|t| {
                 !t.dirty && t.path != path && Some(&t.path) != self.current_path.as_ref()
             }) {
-                retained_bytes -= self.workspace.tabs.remove(i).retained_bytes();
+                let removed = self.workspace.tabs.remove(i);
+                self.workspace.recent.update(&removed.path, None, cx);
+                retained_bytes -= removed.retained_bytes();
             } else if !is_new {
                 // A draft must always remain reachable, even after a large
                 // active note was replaced on disk.
@@ -440,37 +598,53 @@ impl MdViewApp {
                 self.error_banner = Some(
                     "Tab or memory limit reached. Close a note before opening another.".into(),
                 );
-                return;
+                return None;
             }
         }
         self.workspace.preview_task = None;
+        self.workspace.last_split_edit = None;
         self.workspace.recheck_task = None;
         self.workspace.pending_recheck = None;
-        self.workspace.history.record(previous, &path, &navigation);
+        self.workspace.unfulfilled_launch = false;
+        self.workspace.history.record(previous, path, navigation);
+        let tabs = &mut self.workspace.tabs;
+        Some(tabs.iter().position(|t| t.path == path).unwrap_or_else(|| {
+            tabs.push(Tab::deferred(path.to_owned()));
+            tabs.len() - 1
+        }))
+    }
+
+    pub(super) fn finish_navigation(
+        &mut self,
+        path: PathBuf,
+        opened: Opened,
+        navigation: Navigation,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let same = self.current_path.as_ref() == Some(&path);
+        let Some(index) = self.begin_navigation(&path, opened.base.text.len(), &navigation, cx)
+        else {
+            return;
+        };
         let Opened {
             parsed,
+            reuse,
             base,
             watch,
             conflict,
             recovered,
         } = opened;
+        self.workspace.recent.update(&path, reuse, cx);
         let lossy = base.lossy();
-        let index = if let Some(index) = self.workspace.tabs.iter().position(|tab| tab.path == path)
-        {
-            let tab = &mut self.workspace.tabs[index];
-            if !tab.dirty && !tab.base.as_ref().is_some_and(|old| old.same_version(&base)) {
-                tab.input = None;
-                tab.subscriptions.clear();
-                tab.pending.clear();
-                tab.images = Rc::default();
-                tab.base = Some(base);
-            }
-            index
-        } else {
-            self.workspace.tabs.push(Tab::new(path.clone(), base));
-            self.workspace.tabs.len() - 1
-        };
         let tab = &mut self.workspace.tabs[index];
+        if !tab.dirty && !tab.base.as_ref().is_some_and(|old| old.same_version(&base)) {
+            tab.input = None;
+            tab.subscriptions.clear();
+            tab.pending.clear();
+            tab.images = Rc::default();
+            tab.replace_base(base);
+        }
         tab.conflict = conflict;
         tab.recovered = recovered;
         if matches!(navigation, Navigation::Created) {
@@ -479,7 +653,8 @@ impl MdViewApp {
         if tab.retained_bytes() > MAX_EDITOR_BYTES {
             tab.mode = View::Preview;
         }
-        let source_line = tab.resume_line.take();
+        let needs_initial_caret = tab.input.is_none();
+        let mut resume = tab.resume_top.take();
         let mut offset = tab.scroll;
         let mode = tab.mode;
         let anchor = if let Navigation::Open(anchor) = &navigation {
@@ -507,12 +682,12 @@ impl MdViewApp {
         let mut line = 0;
         if let Navigation::History { visit, .. } = &navigation {
             offset = visit.offset;
-            line = visit.line;
+            resume = (!(visit.from_preview && mode == View::Preview)).then_some(visit.top);
         } else if let Navigation::Line(target) = &navigation {
             line = *target;
         }
         let mut target_mode = mode;
-        if line > 0 && !matches!(navigation, Navigation::History { .. }) {
+        if line > 0 {
             offset = ListOffset {
                 item_ix: block_for_line(&self.workspace.lines, line),
                 offset_in_item: px(0.),
@@ -526,16 +701,27 @@ impl MdViewApp {
                 target_mode = View::Split;
             }
         }
-        if anchor.is_none() && (!same || line != 0) {
+        if anchor.is_none()
+            && (!same || line != 0 || matches!(navigation, Navigation::History { .. }))
+        {
             offset.item_ix = offset
                 .item_ix
                 .min(self.document.blocks.len().saturating_sub(1));
             self.list_state.scroll_to(offset);
         }
         self.set_view(target_mode, window, cx);
+        // History and tab switches are viewport changes, not edit commands.
+        // Only an explicit line or heading jump should move the selection.
         if line == 0 && anchor.is_none() {
-            if let Some(saved) = source_line {
-                self.show_source_line(saved, cx);
+            if let Some(top) = resume {
+                // A newly created editor has no selection to preserve. Start
+                // typing in the restored viewport, not on line one off screen.
+                if needs_initial_caret && target_mode != View::Preview {
+                    if let Some(input) = self.tab().and_then(|t| t.input.as_ref()) {
+                        input.update(cx, |input, cx| input.place_initial_caret(top, cx));
+                    }
+                }
+                self.restore_reading(top, cx);
             }
         }
         if line > 0 {
@@ -629,11 +815,12 @@ impl MdViewApp {
             }
             return;
         }
+        let top = self.reading_top(cx);
         let tab = self.tab_mut().unwrap();
         let mode = tab.mode;
         let line = tab.line(cx);
         let path = tab.path.clone();
-        tab.base = Some(snapshot);
+        tab.replace_base(snapshot);
         tab.pending.clear();
         tab.images = Rc::default();
         if tab.retained_bytes() > MAX_EDITOR_BYTES {
@@ -649,7 +836,9 @@ impl MdViewApp {
         }
         tab.conflict = false;
         self.workspace.preview_task = None;
+        self.workspace.last_split_edit = None;
         self.apply_loaded_document(parsed, Some(path), None, window, cx);
+        self.restore_reading(top, cx);
         if mode != self.view_mode() {
             self.focus_handle.focus(window, cx);
         }
@@ -670,12 +859,7 @@ impl MdViewApp {
     fn set_view(&mut self, mode: View, window: &mut Window, cx: &mut Context<Self>) {
         self.dismiss_menus();
         let Some(tab) = self.tab() else { return };
-        if tab.mode == View::Source && mode != View::Source {
-            self.list_state.scroll_to(ListOffset {
-                item_ix: block_for_line(&self.workspace.lines, tab.line(cx)),
-                offset_in_item: px(0.),
-            });
-        }
+        let top = (tab.mode != mode).then(|| self.reading_top(cx));
         if mode != View::Preview && tab.retained_bytes() > MAX_EDITOR_BYTES {
             self.set_transient_notice("Large note · preview only", cx);
             return;
@@ -689,6 +873,14 @@ impl MdViewApp {
                 .unwrap_or(1);
             let text = tab.base().text.to_string();
             let input = cx.new(|cx| NoteInput::new(text, true, cx));
+            let scrolled = cx.subscribe(
+                &input,
+                |this, input, _: &crate::note_input::Scrolled, cx| {
+                    if this.tab().is_some_and(|t| t.input.as_ref() == Some(&input)) {
+                        this.pane_scrolled(true, cx);
+                    }
+                },
+            );
             let changed = cx.subscribe_in(&input, window, |this, input, event, window, cx| {
                 if !this.tab().is_some_and(|t| t.input.as_ref() == Some(input)) {
                     return;
@@ -704,7 +896,7 @@ impl MdViewApp {
                         cx.notify();
                     }
                     InputEvent::PasteImage(image) => {
-                        this.stage_image(Some(image.clone()), None, window, cx)
+                        this.stage_attachment(Some(image.clone()), None, window, cx)
                     }
                     InputEvent::Submit => {}
                 }
@@ -719,7 +911,7 @@ impl MdViewApp {
             });
             let blurred = cx.on_blur(&focus, window, |_, _, cx| cx.notify());
             let tab = self.tab_mut().unwrap();
-            tab.subscriptions = vec![changed, focused, blurred];
+            tab.subscriptions = vec![changed, focused, blurred, scrolled];
             tab.input = Some(input);
         }
         let tab = self.tab_mut().unwrap();
@@ -732,6 +924,10 @@ impl MdViewApp {
             if mode == View::Source {
                 self.search = search::SearchState::default();
             }
+        }
+        if let Some(top) = top {
+            self.restore_reading(top, cx);
+            self.refresh_preview(drafts::PreviewDemand::Switch, window, cx);
         }
         cx.notify();
     }
@@ -747,7 +943,7 @@ impl MdViewApp {
 
     pub(super) fn find_in_note(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Match View → Find in Document: never broaden a document search to the folder.
-        if self.home_visible() || self.unsupported_file.is_some() {
+        if self.home_visible() || !self.has_text_canvas() {
             return;
         }
         if self.view_mode() == View::Source {
@@ -792,6 +988,15 @@ mod tests {
     }
 
     #[test]
+    fn standalone_preview_never_offers_an_editor_or_split() {
+        let path = Path::new("scope.txt");
+        let mut workspace = Workspace::default();
+        workspace.tabs.push(Tab::deferred(path.into()));
+        assert!(!workspace.reader_title(Some(path)).unwrap().can_split);
+        assert!(read_snapshot(path).is_err());
+    }
+
+    #[test]
     fn compact_reader_never_hides_pending_work_or_navigation() {
         let path = Path::new("测试.md");
         let tab = || Tab::new(path.into(), Snapshot::from_bytes(path, b"hi".to_vec()));
@@ -821,7 +1026,8 @@ mod tests {
         Visit {
             path: name.into(),
             offset: ListOffset::default(),
-            line: 1,
+            top: ReadingTop::Line(1, 0.),
+            from_preview: true,
         }
     }
     #[test]

@@ -148,6 +148,7 @@ trait ScrollTarget: Clone + 'static {
     fn max_scroll_offset(&self) -> f32;
     fn scroll_pos(&self) -> f32;
     fn set_scroll_pos(&self, new_pos: f32);
+    fn changed(&self, _: &mut App) {}
     fn on_drag_start(&self) {}
     fn on_drag_end(&self) {}
 }
@@ -319,6 +320,7 @@ fn axis_paint<T: ScrollTarget>(
                         target.max_scroll_offset(),
                     );
                     target.set_scroll_pos(new_pos);
+                    target.changed(cx);
                 }
                 drop(inner);
 
@@ -334,7 +336,7 @@ fn axis_paint<T: ScrollTarget>(
         let state = state.clone();
         let target = target.clone();
         window.on_mouse_event(
-            move |ev: &MouseMoveEvent, phase, window: &mut Window, _cx: &mut App| {
+            move |ev: &MouseMoveEvent, phase, window: &mut Window, cx: &mut App| {
                 if phase != DispatchPhase::Bubble {
                     return;
                 }
@@ -370,6 +372,7 @@ fn axis_paint<T: ScrollTarget>(
                             cur_max,
                         );
                         target.set_scroll_pos(new_pos);
+                        target.changed(cx);
                         window.refresh();
                     } else {
                         state.inner.borrow_mut().dragging = false;
@@ -417,7 +420,7 @@ fn axis_paint<T: ScrollTarget>(
 // ---------------------------------------------------------------------------
 
 #[derive(Clone)]
-struct ListTarget(ListState);
+struct ListTarget(ListState, std::rc::Rc<dyn Fn(&mut App)>);
 
 impl ScrollTarget for ListTarget {
     fn axis(&self) -> Axis {
@@ -448,6 +451,10 @@ impl ScrollTarget for ListTarget {
             .set_offset_from_scrollbar(point(Pixels::ZERO, px(-new_pos.max(0.0))));
     }
 
+    fn changed(&self, cx: &mut App) {
+        (self.1)(cx);
+    }
+
     fn on_drag_start(&self) {
         self.0.scrollbar_drag_started();
     }
@@ -462,15 +469,22 @@ pub struct ListScrollbar {
     id: ElementId,
     list_state: ListState,
     palette: ScrollbarPalette,
+    changed: std::rc::Rc<dyn Fn(&mut App)>,
 }
 
 impl ListScrollbar {
     /// Creates a vertical scrollbar bound to `list_state`.
-    pub fn new(id: impl Into<ElementId>, list_state: ListState, palette: ScrollbarPalette) -> Self {
+    pub fn new(
+        id: impl Into<ElementId>,
+        list_state: ListState,
+        palette: ScrollbarPalette,
+        changed: impl Fn(&mut App) + 'static,
+    ) -> Self {
         Self {
             id: id.into(),
             list_state,
             palette,
+            changed: std::rc::Rc::new(changed),
         }
     }
 }
@@ -506,7 +520,7 @@ impl Element for ListScrollbar {
         window: &mut Window,
         _cx: &mut App,
     ) -> Self::PrepaintState {
-        let target = ListTarget(self.list_state.clone());
+        let target = ListTarget(self.list_state.clone(), self.changed.clone());
         axis_prepaint(&target, bounds, window)
     }
 
@@ -524,7 +538,7 @@ impl Element for ListScrollbar {
             global_id,
             bounds,
             prepaint.as_ref(),
-            ListTarget(self.list_state.clone()),
+            ListTarget(self.list_state.clone(), self.changed.clone()),
             self.palette,
             window,
         );

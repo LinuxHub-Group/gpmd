@@ -44,16 +44,38 @@ struct SavedTab {
     line: Option<usize>,
 }
 
+// Keep the existing one-based field and file format. In a bounded editor
+// MAX_EDITOR_BYTES + 1 can only be the final (empty) line, never an interior
+// position. Older builds will also clamp this marker to the last line.
+const LAST_LINE: usize = MAX_EDITOR_BYTES + 1;
+
+fn saved_line(mode: View, top: Option<ReadingTop>) -> Option<usize> {
+    if mode == View::Preview {
+        return None; // Preserve the more precise block + pixel offset instead.
+    }
+    Some(match top? {
+        ReadingTop::End => LAST_LINE,
+        ReadingTop::Line(line, _) => line.clamp(1, LAST_LINE),
+    })
+}
+
 impl SavedTab {
     fn into_tab(self) -> Tab {
         let mut tab = Tab::deferred(self.path);
-        tab.mode = self.mode;
-        tab.wrap = self.wrap;
+        if folder::is_markdown(&tab.path) {
+            tab.mode = self.mode;
+            tab.wrap = self.wrap;
+            if tab.mode != View::Preview {
+                tab.resume_top = self.line.map(|line| match line {
+                    LAST_LINE.. => ReadingTop::End,
+                    _ => ReadingTop::Line(line.max(1), 0.),
+                });
+            }
+        }
         tab.scroll = ListOffset {
             item_ix: self.block,
             offset_in_item: px(self.offset.clamp(0., 1_000_000.)),
         };
-        tab.resume_line = self.line.map(|n| n.clamp(1, MAX_EDITOR_BYTES + 1));
         tab
     }
 }
@@ -166,10 +188,7 @@ impl Session {
             pending.collapsed = self.collapsed;
         }
         for tab in &self.tabs {
-            if valid(&tab.path)
-                && folder::is_markdown(&tab.path)
-                && tab.path.parent().is_some_and(offline)
-            {
+            if valid(&tab.path) && tab.path.parent().is_some_and(offline) {
                 pending.tabs.push(tab.clone());
             }
         }
@@ -198,20 +217,33 @@ impl Session {
     }
 
     // Validate on the worker, never create missing paths or follow saved links.
-    fn prepare(&mut self, font: f32, width: f32) -> Option<Opened> {
+    fn prepare(&mut self, font: f32, width: f32) -> Option<OpenedFile> {
         self.root = self
             .root
             .take()
             .filter(|p| storage::check_path(p, true, false).is_ok());
         let mut seen = HashSet::new();
         self.tabs.retain(|tab| {
-            folder::is_markdown(&tab.path)
+            valid(&tab.path)
                 && seen.insert(tab.path.clone())
                 && storage::check_path(&tab.path, false, false).is_ok()
         });
+        // Older sessions recorded the active non-note path outside the tab list.
         if let Some(path) = &self.active {
-            if !folder::is_markdown(path) && storage::check_path(path, false, false).is_ok() {
-                return None; // Restore the placeholder, never launch an external program.
+            if !folder::is_markdown(path)
+                && valid(path)
+                && self.tabs.len() < MAX_TABS
+                && !seen.contains(path)
+                && storage::check_path(path, false, false).is_ok()
+            {
+                self.tabs.push(SavedTab {
+                    path: path.clone(),
+                    mode: View::Preview,
+                    wrap: true,
+                    block: 0,
+                    offset: 0.,
+                    line: None,
+                });
             }
         }
         while !self.tabs.is_empty() {
@@ -221,7 +253,7 @@ impl Session {
                 .position(|t| Some(&t.path) == self.active.as_ref())
                 .unwrap_or(0);
             let path = &self.tabs[ix].path;
-            if let Ok(opened) = Opened::read(path, font, width) {
+            if let Ok(opened) = OpenedFile::read(path, font, width) {
                 self.active = Some(path.clone());
                 return Some(opened);
             }
@@ -232,8 +264,17 @@ impl Session {
     }
 }
 
+impl Workspace {
+    fn preserve_previous_session(&self, loading: bool, has_folder: bool) -> bool {
+        (self.unfulfilled_launch || self.session.restoring || loading)
+            && self.tabs.is_empty()
+            && !has_folder
+    }
+}
+
 impl MdViewApp {
     pub(in crate::app) fn replace_session_root(&mut self) {
+        self.workspace.unfulfilled_launch = false;
         // Explicitly choosing a root supersedes an offline library, even when
         // the replacement is subsequently closed before quitting.
         let pending = &mut self.workspace.session.unavailable;
@@ -267,9 +308,9 @@ impl MdViewApp {
         if !self.config.restore_session {
             return state.forget.then(Session::default);
         }
-        if (state.restoring || self.loading)
-            && self.workspace.tabs.is_empty()
-            && self.folder.is_none()
+        if self
+            .workspace
+            .preserve_previous_session(self.loading, self.folder.is_some())
         {
             return None;
         }
@@ -280,10 +321,13 @@ impl MdViewApp {
             .iter()
             .filter(|t| valid(&t.path))
             .map(|t| {
-                let scroll = if Some(&t.path) == self.current_path.as_ref() {
-                    self.list_state.logical_scroll_top()
+                let (scroll, top) = if Some(&t.path) == self.current_path.as_ref() {
+                    (
+                        self.list_state.logical_scroll_top(),
+                        Some(self.reading_top(cx)),
+                    )
                 } else {
-                    t.scroll
+                    (t.scroll, t.resume_top)
                 };
                 SavedTab {
                     path: t.path.clone(),
@@ -291,9 +335,7 @@ impl MdViewApp {
                     wrap: t.wrap,
                     block: scroll.item_ix,
                     offset: scroll.offset_in_item.into(),
-                    line: t
-                        .resume_line
-                        .or_else(|| t.input.as_ref().map(|input| input.read(cx).line())),
+                    line: saved_line(t.mode, top),
                 }
             })
             .collect();
@@ -366,8 +408,13 @@ impl MdViewApp {
                 .spawn(async move {
                     let mut available = saved.clone();
                     let opened = available.prepare(font, width);
-                    let skipped =
-                        saved.tabs.len() != available.tabs.len() || saved.root != available.root;
+                    // A legacy preview may add a tab even when another path
+                    // was skipped. Compare paths, not just the total count.
+                    let skipped = saved.root != available.root
+                        || saved
+                            .tabs
+                            .iter()
+                            .any(|old| !available.tabs.iter().any(|tab| tab.path == old.path));
                     let unavailable = if skipped {
                         saved.unavailable()
                     } else {
@@ -393,12 +440,8 @@ impl MdViewApp {
                 }
                 view.workspace.session.unavailable = unavailable;
                 view.workspace.tabs = saved.tabs.into_iter().map(SavedTab::into_tab).collect();
-                if let Some(path) = saved.active {
-                    if let Some(opened) = opened {
-                        view.finish_navigation(path, opened, Navigation::AfterClose, window, cx);
-                    } else {
-                        view.show_unsupported_file(path, window, cx);
-                    }
+                if let (Some(path), Some(opened)) = (saved.active, opened) {
+                    view.finish_file(path, opened, Navigation::AfterClose, window, cx);
                 }
                 if let Some(root) = saved.root {
                     view.open_folder_with_state(root, Some(saved.expanded), cx);
@@ -437,6 +480,22 @@ mod tests {
     }
 
     #[test]
+    fn failed_explicit_open_is_not_a_request_to_replace_the_last_window_with_home() {
+        let mut workspace = Workspace {
+            unfulfilled_launch: true,
+            ..Workspace::default()
+        };
+        assert!(workspace.preserve_previous_session(true, false));
+        assert!(workspace.preserve_previous_session(false, false));
+        assert!(!workspace.preserve_previous_session(false, true));
+        workspace.unfulfilled_launch = false;
+        assert!(!workspace.preserve_previous_session(false, false));
+        assert!(workspace.preserve_previous_session(true, false));
+        workspace.tabs.push(Tab::deferred("loaded.md".into()));
+        assert!(!workspace.preserve_previous_session(true, false));
+    }
+
+    #[test]
     fn reopen_uses_fresh_active_text_and_leaves_background_tabs_unloaded() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().canonicalize().unwrap();
@@ -460,7 +519,9 @@ mod tests {
         session.write(&dir).unwrap();
         fs::write(&note, "updated while closed").unwrap();
         let mut saved = Session::read(&dir).unwrap();
-        let opened = saved.prepare(14., 800.).unwrap();
+        let Some(OpenedFile::Note(opened)) = saved.prepare(14., 800.) else {
+            panic!()
+        };
         assert_eq!(opened.base.text.as_ref(), "updated while closed");
         assert_eq!(saved.root, Some(root));
         assert!(saved.sidebar && saved.collapsed);
@@ -472,9 +533,50 @@ mod tests {
         assert_eq!(tab.retained_bytes(), 0);
         assert_eq!(tab.mode, View::Split);
         assert!(!tab.wrap);
-        assert_eq!(tab.resume_line, Some(12));
+        assert_eq!(tab.resume_top, Some(ReadingTop::Line(12, 0.)));
         assert_eq!(tab.scroll.item_ix, 8);
         assert_eq!(tab.scroll.offset_in_item, px(19.));
+    }
+
+    #[test]
+    fn session_restores_the_top_line_or_end_but_preview_uses_block_offsets() {
+        for mode in [View::Split, View::Source] {
+            for (top, expected) in [
+                (ReadingTop::Line(160, 0.4), ReadingTop::Line(160, 0.)),
+                (ReadingTop::End, ReadingTop::End),
+            ] {
+                let mut saved = saved_tab("test.md".into());
+                saved.mode = mode;
+                saved.line = saved_line(mode, Some(top));
+                assert_eq!(saved.into_tab().resume_top, Some(expected));
+            }
+        }
+        let mut legacy = saved_tab("test.md".into());
+        legacy.mode = View::Preview;
+        assert_eq!(legacy.into_tab().resume_top, None);
+        assert_eq!(saved_line(View::Preview, Some(ReadingTop::End)), None);
+    }
+
+    #[test]
+    fn restored_source_is_always_read_only_even_with_a_saved_split_mode() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().canonicalize().unwrap().join("main.c");
+        fs::write(&path, "int main(void) {}").unwrap();
+        for tabs in [vec![], vec![saved_tab(path.clone())]] {
+            let mut saved = Session {
+                active: Some(path.clone()),
+                tabs,
+                ..Default::default()
+            };
+            let Some(OpenedFile::Preview(file)) = saved.prepare(14., 800.) else {
+                panic!()
+            };
+            assert!(matches!(file.kind, Preview::Text("C")));
+            assert_eq!(saved.tabs.len(), 1);
+            let tab = saved.tabs.remove(0).into_tab();
+            assert_eq!(tab.mode, View::Preview);
+            assert!(tab.input.is_none() && tab.base.is_none() && tab.resume_top.is_none());
+        }
     }
 
     #[test]
