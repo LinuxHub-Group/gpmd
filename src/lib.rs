@@ -8,6 +8,7 @@ pub mod i18n;
 pub mod keybindings;
 pub mod markdown;
 pub mod theme;
+pub mod update;
 
 pub use config::{
     AppConfig, DEFAULT_CONTENT_WIDTH, DEFAULT_FONT_SIZE, DEFAULT_SIDEBAR_WIDTH, MAX_CONTENT_WIDTH,
@@ -29,3 +30,7 @@ pub use markdown::{
     DocStats, Document, ImageBlock, InlineRun, TableAlign, TableBlock, TextSpan,
 };
 pub use theme::{ChromePalette, MarkdownPalette, Rgb, SyntaxPalette, Theme, ThemeMode};
+pub use update::{
+    check_for_updates, is_newer_version, parse_github_release_json, ReleaseInfo, SemVer,
+    UpdateCheckOutcome, UpdateStatus, GITHUB_LATEST_RELEASE_API, GITHUB_RELEASES_URL,
+};

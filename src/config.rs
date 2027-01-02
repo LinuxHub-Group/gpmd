@@ -60,6 +60,10 @@ pub struct AppConfig {
     pub render_mermaid: bool,
     /// Whether the Files sidebar shows non-Markdown and hidden (dot-prefixed) entries.
     pub show_all_files: bool,
+    /// Whether embedded online images (`http://` / `https://`) are fetched and displayed.
+    pub load_remote_images: bool,
+    /// Whether `mdview` automatically checks GitHub Releases for newer versions on startup.
+    pub auto_check_updates: bool,
     /// User-customized keyboard shortcut overrides persisted under `[keybindings]`.
     pub keybindings: Keybindings,
 }
@@ -79,6 +83,8 @@ impl Default for AppConfig {
             render_math: true,
             render_mermaid: true,
             show_all_files: false,
+            load_remote_images: true,
+            auto_check_updates: true,
             keybindings: Keybindings::default(),
         }
     }
@@ -267,6 +273,8 @@ impl AppConfig {
         push_bool_key(&mut out, "render_math", self.render_math);
         push_bool_key(&mut out, "render_mermaid", self.render_mermaid);
         push_bool_key(&mut out, "show_all_files", self.show_all_files);
+        push_bool_key(&mut out, "load_remote_images", self.load_remote_images);
+        push_bool_key(&mut out, "auto_check_updates", self.auto_check_updates);
 
         if !self.keybindings.overrides().is_empty() {
             out.push_str("\n[keybindings]\n");
@@ -381,6 +389,16 @@ impl AppConfig {
                     "show_all_files" => {
                         if let Some(parsed) = parse_toml_bool(val) {
                             cfg.show_all_files = parsed;
+                        }
+                    }
+                    "load_remote_images" => {
+                        if let Some(parsed) = parse_toml_bool(val) {
+                            cfg.load_remote_images = parsed;
+                        }
+                    }
+                    "auto_check_updates" => {
+                        if let Some(parsed) = parse_toml_bool(val) {
+                            cfg.auto_check_updates = parsed;
                         }
                     }
                     _ => {}
@@ -520,6 +538,8 @@ mod tests {
             render_math: false,
             render_mermaid: false,
             show_all_files: true,
+            load_remote_images: false,
+            auto_check_updates: false,
             keybindings,
         };
         let serialized = cfg.to_toml();
@@ -698,11 +718,17 @@ mod tests {
             render_math: true,
             render_mermaid: false,
             show_all_files: true,
+            load_remote_images: true,
+            auto_check_updates: false,
             keybindings,
         };
         cfg.save_to(&path).expect("save_to should succeed");
         let loaded = AppConfig::load_from(&path).expect("load_from should succeed");
         assert_eq!(loaded, cfg);
+
+        let legacy = AppConfig::from_toml("font_size = 15\n");
+        assert!(legacy.load_remote_images);
+        assert!(legacy.auto_check_updates);
 
         let _ = fs::remove_dir_all(&dir);
     }

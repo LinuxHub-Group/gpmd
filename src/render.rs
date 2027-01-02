@@ -14,9 +14,9 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui::{
-    div, img, prelude::*, px, relative, rgb, rgba, AnyElement, App, ClipboardItem, FontStyle,
-    FontWeight, HighlightStyle, Hsla, ObjectFit, ScrollHandle, SharedString, StrikethroughStyle,
-    StyledText, UnderlineStyle, WeakEntity,
+    div, img, prelude::*, px, relative, rgb, rgba, AnyElement, App, ClipboardItem, FontFallbacks,
+    FontStyle, FontWeight, HighlightStyle, Hsla, ObjectFit, ScrollHandle, SharedString, SharedUri,
+    StrikethroughStyle, StyledText, UnderlineStyle, WeakEntity,
 };
 use mdview::highlight::{highlight_str, Language, TokenKind};
 use mdview::markdown::{
@@ -30,6 +30,7 @@ use crate::icons::{icon_svg, Icon};
 use crate::inline_math::InlineMathFlow;
 use crate::scrollbar::{HorizontalScrollbar, ScrollbarPalette};
 use crate::selectable_text::{SelectableText, SelectionChangeHandler, TextSelection};
+use crate::settings::with_font_fallbacks;
 
 /// Maximum number of highlighted code chunks retained in memory per open document.
 const HIGHLIGHT_CACHE_CAP: usize = 128;
@@ -440,12 +441,15 @@ pub struct RenderContext {
     pub theme: Theme,
     pub locale: mdview::i18n::Locale,
     pub body_font: SharedString,
+    pub body_font_fallbacks: Option<FontFallbacks>,
     pub mono_font: SharedString,
+    pub mono_font_fallbacks: Option<FontFallbacks>,
     pub font_size: f32,
     pub content_max_width: f32,
     pub code_wrap: bool,
     pub render_math: bool,
     pub render_mermaid: bool,
+    pub load_remote_images: bool,
     pub base_dir: Option<PathBuf>,
     pub copied_code_group: Option<usize>,
     pub copied_rich_block: Option<usize>,
@@ -521,14 +525,17 @@ pub fn render_block(
         .pt(top_pad)
         .pb(bottom_pad)
         .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .max_w(px(ctx.content_max_width))
-                .px(px(36.))
-                .font_family(ctx.body_font.clone())
-                .text_color(hsla_from_rgb(ctx.theme.markdown.text))
-                .child(inner),
+            with_font_fallbacks(
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .max_w(px(ctx.content_max_width))
+                    .px(px(36.))
+                    .font_family(ctx.body_font.clone()),
+                ctx.body_font_fallbacks.clone(),
+            )
+            .text_color(hsla_from_rgb(ctx.theme.markdown.text))
+            .child(inner),
         )
         .into_any_element()
 }
@@ -775,20 +782,23 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
     let pb_scroll_px = if data.chunk.is_last() { 4. } else { 0. };
 
     let code_viewport: AnyElement = if effective_wrap {
-        div()
-            .id(SharedString::from(format!("code-wrap-{block_ix}")))
-            .w_full()
-            .min_w_0()
-            .whitespace_normal()
-            .px(px(16.))
-            .pt(px(pt_px))
-            .pb(px(pb_wrap_px))
-            .font_family(ctx.mono_font.clone())
-            .text_size(px(code_size))
-            .line_height(px(code_line_height))
-            .text_color(hsla_from_rgb(syntax.plain))
-            .child(code_body)
-            .into_any_element()
+        with_font_fallbacks(
+            div()
+                .id(SharedString::from(format!("code-wrap-{block_ix}")))
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
+                .px(px(16.))
+                .pt(px(pt_px))
+                .pb(px(pb_wrap_px))
+                .font_family(ctx.mono_font.clone()),
+            ctx.mono_font_fallbacks.clone(),
+        )
+        .text_size(px(code_size))
+        .line_height(px(code_line_height))
+        .text_color(hsla_from_rgb(syntax.plain))
+        .child(code_body)
+        .into_any_element()
     } else {
         let scroll_handle = ctx
             .code_scroll_handles
@@ -806,28 +816,31 @@ fn render_code_block(block_ix: usize, data: &CodeBlockData, ctx: &RenderContext)
                 // container's stretch width (which happens in Display::Block and pins
                 // `scroll_handle.max_offset().x` to 0). Keep padding on the inner child
                 // so `max_offset.x` matches the full padded content width exactly.
-                div()
-                    .id(SharedString::from(format!("code-scroll-{block_ix}")))
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .overflow_x_scroll()
-                    .track_scroll(&scroll_handle)
-                    .restrict_scroll_to_axis()
-                    .whitespace_nowrap()
-                    .font_family(ctx.mono_font.clone())
-                    .text_size(px(code_size))
-                    .line_height(px(code_line_height))
-                    .text_color(hsla_from_rgb(syntax.plain))
-                    .child(
-                        div()
-                            .flex_none()
-                            .min_w(relative(1.0))
-                            .px(px(16.))
-                            .pt(px(pt_px))
-                            .pb(px(pb_scroll_px))
-                            .child(code_body),
-                    ),
+                with_font_fallbacks(
+                    div()
+                        .id(SharedString::from(format!("code-scroll-{block_ix}")))
+                        .w_full()
+                        .min_w_0()
+                        .flex()
+                        .overflow_x_scroll()
+                        .track_scroll(&scroll_handle)
+                        .restrict_scroll_to_axis()
+                        .whitespace_nowrap()
+                        .font_family(ctx.mono_font.clone()),
+                    ctx.mono_font_fallbacks.clone(),
+                )
+                .text_size(px(code_size))
+                .line_height(px(code_line_height))
+                .text_color(hsla_from_rgb(syntax.plain))
+                .child(
+                    div()
+                        .flex_none()
+                        .min_w(relative(1.0))
+                        .px(px(16.))
+                        .pt(px(pt_px))
+                        .pb(px(pb_scroll_px))
+                        .child(code_body),
+                ),
             )
             .child(
                 div()
@@ -1311,6 +1324,7 @@ fn render_image(
     ctx: &RenderContext,
 ) -> AnyElement {
     let md = ctx.theme.markdown;
+    let t = ctx.locale.strings();
     let caption = if !title.is_empty() {
         title
     } else if !alt.is_empty() {
@@ -1319,34 +1333,74 @@ fn render_image(
         url
     };
 
+    let placeholder_bg = hsla_from_rgb(md.image_placeholder_bg);
+    let placeholder_border = hsla_from_rgb(md.code_block_border);
+    let placeholder_text = hsla_from_rgb(md.text_muted);
+
     // Bounded cache for local image path resolution so fast scrolling never hits `fs::is_file()`.
     let resolved_path = ctx
         .image_path_cache
         .borrow_mut()
         .resolve(url, ctx.base_dir.as_deref());
 
-    if let Some(local_path) = resolved_path {
+    let image_el: Option<AnyElement> = if let Some(local_path) = resolved_path {
         let fallback_alt = caption.to_string();
-        let fallback_bg = hsla_from_rgb(md.image_placeholder_bg);
-        let fallback_border = hsla_from_rgb(md.code_block_border);
-        let fallback_text = hsla_from_rgb(md.text_muted);
+        Some(
+            img(local_path)
+                .id(SharedString::from(format!("img-{block_ix}")))
+                .max_w_full()
+                .max_h(px(480.))
+                .rounded(px(6.))
+                .object_fit(ObjectFit::Contain)
+                .with_fallback(move || {
+                    render_image_placeholder(
+                        &fallback_alt,
+                        None,
+                        placeholder_bg,
+                        placeholder_border,
+                        placeholder_text,
+                    )
+                })
+                .into_any_element(),
+        )
+    } else if ctx.load_remote_images && is_remote_image_url(url) {
+        let trimmed_url = url.trim().to_string();
+        let loading_label = t.image_loading;
+        let loading_hint = trimmed_url.clone();
+        let fallback_alt = caption.to_string();
+        let fallback_url = trimmed_url.clone();
+        Some(
+            img(SharedUri::from(trimmed_url))
+                .id(SharedString::from(format!("img-remote-{block_ix}")))
+                .max_w_full()
+                .max_h(px(480.))
+                .rounded(px(6.))
+                .object_fit(ObjectFit::Contain)
+                .with_loading(move || {
+                    render_image_placeholder(
+                        loading_label,
+                        Some(&loading_hint),
+                        placeholder_bg,
+                        placeholder_border,
+                        placeholder_text,
+                    )
+                })
+                .with_fallback(move || {
+                    render_image_placeholder(
+                        &fallback_alt,
+                        Some(&fallback_url),
+                        placeholder_bg,
+                        placeholder_border,
+                        placeholder_text,
+                    )
+                })
+                .into_any_element(),
+        )
+    } else {
+        None
+    };
 
-        let image_el = img(local_path)
-            .id(SharedString::from(format!("img-{block_ix}")))
-            .max_w_full()
-            .max_h(px(480.))
-            .rounded(px(6.))
-            .object_fit(ObjectFit::Contain)
-            .with_fallback(move || {
-                render_image_placeholder(
-                    &fallback_alt,
-                    None,
-                    fallback_bg,
-                    fallback_border,
-                    fallback_text,
-                )
-            });
-
+    if let Some(image_el) = image_el {
         let mut container = div().w_full().mb(px(16.)).flex().flex_col().gap(px(6.));
         container = container.child(image_el);
         if !alt.is_empty() || !title.is_empty() {
@@ -1366,9 +1420,9 @@ fn render_image(
         .child(render_image_placeholder(
             caption,
             Some(url),
-            hsla_from_rgb(md.image_placeholder_bg),
-            hsla_from_rgb(md.code_block_border),
-            hsla_from_rgb(md.text_muted),
+            placeholder_bg,
+            placeholder_border,
+            placeholder_text,
         ))
         .into_any_element()
 }
@@ -1667,28 +1721,31 @@ fn render_rich_source_body(
 
     container
         .child(
-            div()
-                .id(SharedString::from(format!("rich-src-scroll-{block_ix}")))
-                .w_full()
-                .min_w_0()
-                .flex()
-                .overflow_x_scroll()
-                .track_scroll(&scroll_handle)
-                .restrict_scroll_to_axis()
-                .whitespace_nowrap()
-                .font_family(ctx.mono_font.clone())
-                .text_size(px(code_size))
-                .line_height(px(code_line_height))
-                .text_color(hsla_from_rgb(syntax.plain))
-                .child(
-                    div()
-                        .flex_none()
-                        .min_w(relative(1.0))
-                        .px(px(16.))
-                        .pt(px(14.))
-                        .pb(px(6.))
-                        .child(selectable),
-                ),
+            with_font_fallbacks(
+                div()
+                    .id(SharedString::from(format!("rich-src-scroll-{block_ix}")))
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .overflow_x_scroll()
+                    .track_scroll(&scroll_handle)
+                    .restrict_scroll_to_axis()
+                    .whitespace_nowrap()
+                    .font_family(ctx.mono_font.clone()),
+                ctx.mono_font_fallbacks.clone(),
+            )
+            .text_size(px(code_size))
+            .line_height(px(code_line_height))
+            .text_color(hsla_from_rgb(syntax.plain))
+            .child(
+                div()
+                    .flex_none()
+                    .min_w(relative(1.0))
+                    .px(px(16.))
+                    .pt(px(14.))
+                    .pb(px(6.))
+                    .child(selectable),
+            ),
         )
         .child(
             div()
@@ -1705,14 +1762,39 @@ fn render_rich_source_body(
         .into_any_element()
 }
 
+/// Returns `true` when `url` is an `http://` or `https://` URL with a non-empty host.
+pub fn is_remote_image_url(url: &str) -> bool {
+    let trimmed = url.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("https://").or_else(|| {
+        trimmed
+            .get(..8)
+            .filter(|s| s.eq_ignore_ascii_case("https://"))
+            .map(|_| &trimmed[8..])
+    }) {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("http://").or_else(|| {
+        trimmed
+            .get(..7)
+            .filter(|s| s.eq_ignore_ascii_case("http://"))
+            .map(|_| &trimmed[7..])
+    }) {
+        r
+    } else {
+        return false;
+    };
+    let host = rest.split(['/', '?', '#']).next().unwrap_or("");
+    !host.is_empty() && !host.chars().any(char::is_whitespace)
+}
+
 /// Resolves a Markdown image `url` against `base_dir` if it points to an existing local file.
-/// Remote URLs (`http://`, `https://`, `data:`) return `None` so the viewer stays offline-safe.
+/// Remote URLs (`http://`, `https://`, `data:`) return `None` here and are handled separately.
 pub fn resolve_local_image_path(url: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
     let trimmed = url.trim();
     if trimmed.is_empty()
-        || trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("data:")
+        || is_remote_image_url(trimmed)
+        || trimmed
+            .get(..5)
+            .is_some_and(|s| s.eq_ignore_ascii_case("data:"))
     {
         return None;
     }
@@ -1810,6 +1892,12 @@ mod tests {
             resolve_local_image_path("nonexistent_image_12345.png", Some(Path::new("/tmp"))),
             None
         );
+        assert!(is_remote_image_url("https://example.com/a.png"));
+        assert!(is_remote_image_url("HTTP://127.0.0.1:8080/a.svg"));
+        assert!(!is_remote_image_url("https://"));
+        assert!(!is_remote_image_url("file:///tmp/a.png"));
+        assert!(!is_remote_image_url("data:image/png;base64,AAA"));
+        assert!(!is_remote_image_url("./assets/logo.png"));
     }
 
     #[test]

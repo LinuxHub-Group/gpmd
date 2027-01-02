@@ -1195,10 +1195,9 @@ impl DocBuilder {
             || trimmed.eq_ignore_ascii_case("<hr />")
         {
             self.blocks.push(Block::ThematicBreak);
-        } else if trimmed.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("<img"))
-            && matches!(trimmed.as_bytes().get(4), Some(b' ' | b'\t'))
-        {
-            if let Some((url, alt, title)) = parse_html_img_attrs(trimmed) {
+        } else {
+            let imgs = extract_html_img_tags(trimmed);
+            for (url, alt, title) in imgs {
                 if self.active_table.is_none()
                     && self.active_heading.is_none()
                     && self.item_stack.is_empty()
@@ -1219,7 +1218,7 @@ impl DocBuilder {
                 }
             }
         }
-        // Ignore raw HTML wrapper tags / comments to keep GitHub README output clean.
+        // Ignore other raw HTML wrapper tags / comments to keep GitHub README output clean.
     }
 
     fn materialize_pending_images_inline(&mut self) {
@@ -1387,6 +1386,64 @@ fn slugify_heading(text: &str) -> String {
     } else {
         out
     }
+}
+
+/// Extracts every `<img ...>` tag's `(src, alt, title)` from an HTML block or inline HTML
+/// fragment (including common GitHub README wrappers like `<p align="center"><img .../></p>`),
+/// while ignoring HTML comments.
+fn extract_html_img_tags(html: &str) -> Vec<(String, String, String)> {
+    let bytes = html.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        // Skip HTML comments `<!-- ... -->`.
+        if bytes[i..].starts_with(b"<!--") {
+            if let Some(end_rel) = html[i + 4..].find("-->") {
+                i = i + 4 + end_rel + 3;
+                continue;
+            } else {
+                break;
+            }
+        }
+
+        if bytes[i] == b'<'
+            && i + 4 < bytes.len()
+            && html
+                .get(i..i + 4)
+                .is_some_and(|s| s.eq_ignore_ascii_case("<img"))
+            && bytes[i + 4].is_ascii_whitespace()
+        {
+            // Find the matching closing `>`, respecting quoted attribute values.
+            let mut end = i + 5;
+            let mut quote: Option<u8> = None;
+            while end < bytes.len() {
+                let b = bytes[end];
+                if let Some(q) = quote {
+                    if b == q {
+                        quote = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    quote = Some(b);
+                } else if b == b'>' {
+                    end += 1;
+                    break;
+                }
+                end += 1;
+            }
+            if let Some(slice) = html.get(i..end) {
+                if let Some(parsed) = parse_html_img_attrs(slice) {
+                    out.push(parsed);
+                }
+            }
+            i = end;
+            continue;
+        }
+
+        i += 1;
+    }
+
+    out
 }
 
 fn parse_html_img_attrs(tag: &str) -> Option<(String, String, String)> {
@@ -2269,6 +2326,23 @@ fn main() {
         assert_eq!(img.title.as_ref(), "旅 A");
         assert!(matches!(&doc.blocks[1], Block::Paragraph { spans } if plain_text(spans) == "日本語\nEnglish"));
         assert_eq!(doc.blocks[2], Block::ThematicBreak);
+    }
+
+    #[test]
+    fn html_wrapped_img_and_comment_handling() {
+        let doc = parse(concat!(
+            "<!-- <img src=\"https://ignored.example/comment.png\" /> -->\n",
+            "<p align=\"center\">\n",
+            "  <img src=\"https://example.com/banner.png\" alt=\"Banner\" title=\"Hero\" />\n",
+            "</p>\n",
+        ));
+        assert_eq!(doc.blocks.len(), 1);
+        let Block::Image(img) = &doc.blocks[0] else {
+            panic!("expected Block::Image from wrapped HTML <img>");
+        };
+        assert_eq!(img.url.as_ref(), "https://example.com/banner.png");
+        assert_eq!(img.alt.as_ref(), "Banner");
+        assert_eq!(img.title.as_ref(), "Hero");
     }
 
     #[test]

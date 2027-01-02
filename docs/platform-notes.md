@@ -24,8 +24,8 @@ Known platform-specific quirks and GPUI `0.3.0` behaviors for `mdview`. Read thi
 - **CJK font fallback**: Do not rely on `".SystemUIFont"` alone on Windows; prefer `Microsoft YaHei UI` for crisp UI rendering and load core Latin + CJK fonts directly into `usvg::fontdb` instead of scanning all fonts in `%SYSTEMROOT%\Fonts`.
 - **External editor launch (`src/editor.rs`)**: Use `CREATE_NO_WINDOW` when spawning CLI wrapper editors (e.g. `code.cmd`, `zed.exe`) to avoid flashing a console window.
 
-## Images & Offline-First Behavior
+## Images & Network Support
 
-- `resolve_local_image_path` (`src/render.rs`) intentionally returns `None` for `http://`, `https://`, and `data:` URLs so `mdview` stays offline-first; remote images render as placeholder cards showing `[alt]` and the raw URL.
-- `src/main.rs` does not configure `.with_http_client(...)`, so GPUI uses `NullHttpClient` and cannot fetch remote URLs.
-- Inline images inside paragraphs degrade to clickable links in `push_image_as_inline` (`src/markdown.rs`).
+- `src/main.rs` configures `.with_http_client(Arc::new(MdViewHttpClient::new()))` (`src/net.rs`), backed by `ureq` (`rustls` + `webpki-roots` + `proxy-from-env`), strictly allowing only `http://` / `https://` URLs with max 8 concurrent requests, 32 MiB per-response read cap, and a bounded LRU cache (`64` entries / `16 MB`).
+- `resolve_local_image_path` (`src/render.rs`) handles local file paths; remote `http://` / `https://` images render via GPUI's `img(SharedUri)` when `config.load_remote_images` is `true` (default) and degrade to `[alt]` placeholder cards when disabled or offline.
+- Inline images mixed with prose text inside paragraphs degrade to clickable links in `push_image_as_inline` (`src/markdown.rs`).

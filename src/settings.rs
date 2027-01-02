@@ -14,14 +14,15 @@ use std::sync::Arc;
 
 use gpui::{
     div, point, prelude::*, px, relative, rgb, rgba, uniform_list, AnyElement, App, BoxShadow, Div,
-    FontWeight, Hsla, KeyDownEvent, MouseButton, SharedString, Stateful, UniformListScrollHandle,
-    Window,
+    FontFallbacks, FontWeight, Hsla, KeyDownEvent, MouseButton, SharedString, Stateful,
+    UniformListScrollHandle, Window,
 };
 use mdview::config::{AppConfig, DEFAULT_FONT_SIZE, MAX_FONT_SIZE, MIN_FONT_SIZE};
 use mdview::editor::{detected_editors, DetectedEditor};
 use mdview::i18n::{LanguagePreference, Locale};
 use mdview::keybindings::{canonical_from_parts, KeyAction};
 use mdview::theme::{Rgb, Theme, ThemeMode, ThemePreference};
+use mdview::update::UpdateStatus;
 
 use crate::icons::{icon_svg, Icon};
 
@@ -692,6 +693,29 @@ impl SettingsState {
         }
     }
 
+    /// Resolves the explicit [`FontFallbacks`] chain for prose/UI text (and inherited inline code
+    /// spans), ensuring CJK glyphs stay crisp even when the active Display Font is Latin-only or
+    /// when inline code switches to a Latin-only monospace family.
+    pub fn effective_body_font_fallbacks(&self, config: &AppConfig) -> Option<FontFallbacks> {
+        let body = self.effective_body_font(config);
+        resolve_body_font_fallbacks(body.as_ref(), &self.all_fonts, config.language.resolve())
+    }
+
+    /// Resolves the explicit [`FontFallbacks`] chain for code blocks, raw source views, and
+    /// monospace previews so CJK glyphs inside Latin-only monospace fonts fall back to a crisp
+    /// static CJK monospace font or the active Display Font instead of OS default fallbacks
+    /// (such as Linux variable Noto Sans CJK Thin 100 or Windows SimSun).
+    pub fn effective_mono_font_fallbacks(&self, config: &AppConfig) -> Option<FontFallbacks> {
+        let mono = self.effective_mono_font(config);
+        let body = self.effective_body_font(config);
+        resolve_mono_font_fallbacks(
+            mono.as_ref(),
+            body.as_ref(),
+            &self.all_fonts,
+            config.language.resolve(),
+        )
+    }
+
     fn rebuild_filtered_lists(&mut self) {
         let query = self.search_query.trim().to_ascii_lowercase();
         let mono_source = if self.show_all_for_mono || self.mono_fonts.is_empty() {
@@ -767,6 +791,10 @@ pub struct SettingsCallbacks {
     pub on_toggle_render_math: SettingsCallback<bool>,
     pub on_toggle_render_mermaid: SettingsCallback<bool>,
     pub on_toggle_show_all_files: SettingsCallback<bool>,
+    pub on_toggle_load_remote_images: SettingsCallback<bool>,
+    pub on_toggle_auto_check_updates: SettingsCallback<bool>,
+    pub on_check_for_updates: SettingsAction,
+    pub on_open_url: SettingsCallback<String>,
     pub on_open_font_picker: SettingsCallback<Option<FontPickerTarget>>,
     pub on_toggle_mono_show_all: SettingsAction,
     pub on_clear_font_search: SettingsAction,
@@ -921,6 +949,351 @@ fn pick_default_mono_font(mono_fonts: &[String]) -> SharedString {
         .unwrap_or_else(|| SharedString::from("monospace"))
 }
 
+/// Maximum number of explicit fallback families passed to GPUI per font style.
+/// Keeping the list short avoids unnecessary DirectWrite / CoreText / CosmicText lookups.
+const MAX_FONT_FALLBACKS: usize = 6;
+
+/// Applies an optional [`FontFallbacks`] chain to any GPUI [`Styled`] element without altering
+/// its font weight, style, or OpenType features.
+#[inline]
+pub fn with_font_fallbacks<E: Styled>(mut el: E, fallbacks: Option<FontFallbacks>) -> E {
+    if fallbacks.is_some() {
+        el.text_style().font_fallbacks = fallbacks;
+    }
+    el
+}
+
+/// Returns `true` if `name` is a concrete installed font family rather than a GPUI/CSS generic
+/// alias (DirectWrite and CoreText expect real family names in `FontFallbacks`).
+fn is_real_font_family(name: &str) -> bool {
+    let trimmed = name.trim();
+    !trimmed.is_empty()
+        && !trimmed.starts_with('.')
+        && !trimmed.eq_ignore_ascii_case("monospace")
+        && !trimmed.eq_ignore_ascii_case("sans-serif")
+        && !trimmed.eq_ignore_ascii_case("serif")
+        && !trimmed.eq_ignore_ascii_case("system-ui")
+}
+
+fn find_installed_font<'a>(all_fonts: &'a [String], candidate: &str) -> Option<&'a str> {
+    all_fonts
+        .iter()
+        .find(|name| name.eq_ignore_ascii_case(candidate))
+        .map(String::as_str)
+}
+
+fn push_unique_fallback(out: &mut Vec<String>, family: &str, exclude: Option<&str>) {
+    if out.len() >= MAX_FONT_FALLBACKS {
+        return;
+    }
+    if exclude.is_some_and(|ex| ex.eq_ignore_ascii_case(family)) {
+        return;
+    }
+    if !out.iter().any(|existing| existing.eq_ignore_ascii_case(family)) {
+        out.push(family.to_string());
+    }
+}
+
+/// Dedicated static CJK-capable monospace fonts ordered by active locale.
+///
+/// Deliberately excludes `Noto Sans Mono CJK *` because distros such as openSUSE and Fedora ship
+/// Noto Sans CJK as a variable font whose default Thin (100) master renders hairline-thin in
+/// GPUI's Linux cosmic-text rasterizer; those families are considered only after static fonts.
+fn cjk_mono_candidates(locale: Locale) -> &'static [&'static str] {
+    match locale {
+        Locale::ZhTw => &[
+            "Sarasa Mono TC",
+            "Sarasa Term TC",
+            "Sarasa Fixed TC",
+            "Sarasa Mono HC",
+            "Source Han Mono TC",
+            "Sarasa Mono SC",
+            "Maple Mono CN",
+            "Maple Mono NF CN",
+            "Maple Mono SC NF",
+            "LXGW WenKai Mono",
+            "LXGW WenKai Mono Screen",
+            "Source Han Mono SC",
+            "Source Han Mono",
+        ],
+        Locale::Ja => &[
+            "Sarasa Mono J",
+            "Sarasa Term J",
+            "Sarasa Fixed J",
+            "HackGen",
+            "HackGen Console",
+            "UDEV Gothic",
+            "Bizin Gothic",
+            "PlemolJP",
+            "Source Han Mono J",
+            "Sarasa Mono SC",
+            "Source Han Mono",
+        ],
+        Locale::Ko => &[
+            "Sarasa Mono K",
+            "Sarasa Term K",
+            "Sarasa Fixed K",
+            "D2Coding",
+            "Source Han Mono K",
+            "Sarasa Mono SC",
+            "Source Han Mono",
+        ],
+        Locale::ZhCn | Locale::En => &[
+            "Sarasa Mono SC",
+            "Sarasa Term SC",
+            "Sarasa Fixed SC",
+            "Sarasa Mono CL",
+            "Maple Mono CN",
+            "Maple Mono NF CN",
+            "Maple Mono SC NF",
+            "Source Han Mono SC",
+            "Source Han Mono",
+            "LXGW WenKai Mono",
+            "LXGW WenKai Mono Screen",
+            "LXGW WenKai Mono GB",
+            "Sarasa Mono TC",
+            "Sarasa Mono J",
+            "Sarasa Mono K",
+        ],
+    }
+}
+
+/// Platform- and locale-aware crisp CJK sans-serif fallback candidates.
+fn cjk_sans_candidates(locale: Locale) -> &'static [&'static str] {
+    #[cfg(target_os = "windows")]
+    {
+        match locale {
+            Locale::ZhTw => &[
+                "Microsoft JhengHei UI",
+                "Microsoft JhengHei",
+                "Microsoft YaHei UI",
+                "Microsoft YaHei",
+                "PingFang TC",
+                "PingFang SC",
+                "Source Han Sans TC",
+                "Source Han Sans SC",
+                "Noto Sans CJK TC",
+                "Noto Sans CJK SC",
+            ],
+            Locale::Ja => &[
+                "Yu Gothic UI",
+                "Meiryo UI",
+                "Meiryo",
+                "Yu Gothic",
+                "BIZ UDPGothic",
+                "Source Han Sans JP",
+                "Noto Sans CJK JP",
+                "Microsoft YaHei UI",
+            ],
+            Locale::Ko => &[
+                "Malgun Gothic",
+                "Source Han Sans KR",
+                "Noto Sans CJK KR",
+                "Microsoft YaHei UI",
+            ],
+            Locale::ZhCn | Locale::En => &[
+                "Microsoft YaHei UI",
+                "Microsoft YaHei",
+                "PingFang SC",
+                "Source Han Sans SC",
+                "Noto Sans CJK SC",
+                "Microsoft JhengHei UI",
+                "Yu Gothic UI",
+                "Malgun Gothic",
+            ],
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        match locale {
+            Locale::ZhTw => &[
+                "PingFang TC",
+                "PingFang HK",
+                "PingFang SC",
+                "Hiragino Sans",
+                "Apple SD Gothic Neo",
+            ],
+            Locale::Ja => &[
+                "Hiragino Sans",
+                "Hiragino Kaku Gothic ProN",
+                "PingFang SC",
+                "PingFang TC",
+                "Apple SD Gothic Neo",
+            ],
+            Locale::Ko => &[
+                "Apple SD Gothic Neo",
+                "PingFang SC",
+                "Hiragino Sans",
+            ],
+            Locale::ZhCn | Locale::En => &[
+                "PingFang SC",
+                "PingFang TC",
+                "Hiragino Sans GB",
+                "Hiragino Sans",
+                "Apple SD Gothic Neo",
+            ],
+        }
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        match locale {
+            Locale::ZhTw => &[
+                "Source Han Sans TC",
+                "Source Han Sans TW",
+                "Source Han Sans HK",
+                "Sarasa UI TC",
+                "Sarasa Gothic TC",
+                "PingFang TC",
+                "Source Han Sans SC",
+                "Source Han Sans CN",
+                "Sarasa UI SC",
+                "Sarasa Gothic SC",
+                "IBM Plex Sans SC",
+                "PingFang SC",
+                "HarmonyOS Sans SC",
+                "MiSans",
+                "OPPO Sans",
+                "LXGW WenKai",
+                "LXGW WenKai Screen",
+                "Noto Sans CJK TC",
+                "Noto Sans CJK HK",
+                "Noto Sans CJK SC",
+                "Noto Sans CJK JP",
+                "Noto Sans CJK KR",
+                "WenQuanYi Micro Hei",
+            ],
+            Locale::Ja => &[
+                "Source Han Sans JP",
+                "Source Han Sans",
+                "Sarasa UI J",
+                "Sarasa Gothic J",
+                "IBM Plex Sans JP",
+                "BIZ UDPGothic",
+                "Hiragino Sans",
+                "Source Han Sans SC",
+                "Sarasa UI SC",
+                "Noto Sans CJK JP",
+                "Noto Sans CJK SC",
+                "Noto Sans CJK TC",
+                "Noto Sans CJK KR",
+                "WenQuanYi Micro Hei",
+            ],
+            Locale::Ko => &[
+                "Source Han Sans KR",
+                "Source Han Sans K",
+                "Sarasa UI K",
+                "Sarasa Gothic K",
+                "IBM Plex Sans KR",
+                "Pretendard",
+                "NanumGothic",
+                "Source Han Sans SC",
+                "Noto Sans CJK KR",
+                "Noto Sans CJK SC",
+                "Noto Sans CJK TC",
+                "Noto Sans CJK JP",
+                "WenQuanYi Micro Hei",
+            ],
+            Locale::ZhCn | Locale::En => &[
+                "Source Han Sans SC",
+                "Source Han Sans CN",
+                "Sarasa UI SC",
+                "Sarasa Gothic SC",
+                "IBM Plex Sans SC",
+                "PingFang SC",
+                "HarmonyOS Sans SC",
+                "MiSans",
+                "OPPO Sans",
+                "LXGW WenKai",
+                "LXGW WenKai Screen",
+                "Noto Sans CJK SC",
+                "Noto Sans CJK TC",
+                "Noto Sans CJK JP",
+                "Noto Sans CJK KR",
+                "WenQuanYi Micro Hei",
+            ],
+        }
+    }
+}
+
+/// Builds the explicit [`FontFallbacks`] chain for prose/UI containers.
+///
+/// Includes `body_font` itself (when concrete and installed) ahead of platform CJK sans fallbacks
+/// so inline code spans overridden via `StyledText::with_font_family_overrides` immediately fall
+/// back to the active Display Font for CJK glyphs instead of OS default fallbacks.
+pub fn resolve_body_font_fallbacks(
+    body_font: &str,
+    all_fonts: &[String],
+    locale: Locale,
+) -> Option<FontFallbacks> {
+    let mut out = Vec::new();
+    if is_real_font_family(body_font) {
+        if let Some(installed) = find_installed_font(all_fonts, body_font.trim()) {
+            push_unique_fallback(&mut out, installed, None);
+        }
+    }
+    for candidate in cjk_sans_candidates(locale) {
+        if let Some(installed) = find_installed_font(all_fonts, candidate) {
+            push_unique_fallback(&mut out, installed, None);
+        }
+    }
+    if out.is_empty() {
+        None
+    } else {
+        Some(FontFallbacks::from_fonts(out))
+    }
+}
+
+/// Builds the explicit [`FontFallbacks`] chain for monospace code blocks and code previews.
+///
+/// Priority order (excluding `mono_font` itself):
+/// 1. Installed dedicated static CJK monospace fonts (e.g. `Sarasa Mono SC`, `Maple Mono CN`,
+///    `Source Han Mono SC`, `LXGW WenKai Mono`) for crisp 2:1 CJK code alignment.
+/// 2. The active concrete `body_font` so code block CJK matches the document's prose font when
+///    no dedicated static CJK monospace font is installed.
+/// 3. Installed platform/locale-preferred CJK sans-serif fonts as a safety net when `body_font`
+///    is Latin-only (e.g. `Inter`) or `.SystemUIFont`.
+pub fn resolve_mono_font_fallbacks(
+    mono_font: &str,
+    body_font: &str,
+    all_fonts: &[String],
+    locale: Locale,
+) -> Option<FontFallbacks> {
+    let exclude = Some(mono_font.trim());
+    let mut out = Vec::new();
+
+    let mut added_cjk_mono = 0usize;
+    for candidate in cjk_mono_candidates(locale) {
+        if added_cjk_mono >= 2 {
+            break;
+        }
+        if let Some(installed) = find_installed_font(all_fonts, candidate) {
+            let before = out.len();
+            push_unique_fallback(&mut out, installed, exclude);
+            if out.len() > before {
+                added_cjk_mono += 1;
+            }
+        }
+    }
+
+    if is_real_font_family(body_font) {
+        if let Some(installed) = find_installed_font(all_fonts, body_font.trim()) {
+            push_unique_fallback(&mut out, installed, exclude);
+        }
+    }
+
+    for candidate in cjk_sans_candidates(locale) {
+        if let Some(installed) = find_installed_font(all_fonts, candidate) {
+            push_unique_fallback(&mut out, installed, exclude);
+        }
+    }
+
+    if out.is_empty() {
+        None
+    } else {
+        Some(FontFallbacks::from_fonts(out))
+    }
+}
+
 #[inline]
 fn hsla_rgb(color: Rgb) -> Hsla {
     rgb(color.hex()).into()
@@ -942,6 +1315,7 @@ pub fn render_settings_modal(
     config: &AppConfig,
     theme: Theme,
     system_mode: ThemeMode,
+    update_status: &UpdateStatus,
     callbacks: SettingsCallbacks,
 ) -> AnyElement {
     let chrome = theme.chrome;
@@ -954,7 +1328,9 @@ pub fn render_settings_modal(
             render_appearance_tab(config, theme, system_mode, locale, &callbacks)
         }
         SettingsTab::Typography => render_typography_tab(state, config, theme, locale, &callbacks),
-        SettingsTab::General => render_general_tab(state, config, theme, locale, &callbacks),
+        SettingsTab::General => {
+            render_general_tab(state, config, theme, locale, update_status, &callbacks)
+        }
         SettingsTab::Shortcuts => render_shortcuts_tab(state, config, theme, locale, &callbacks),
     };
 
@@ -1628,7 +2004,9 @@ fn render_live_typography_preview(
     let md = theme.markdown;
     let syn = theme.syntax;
     let body_font = state.effective_body_font(config);
+    let body_fallbacks = state.effective_body_font_fallbacks(config);
     let mono_font = state.effective_mono_font(config);
+    let mono_fallbacks = state.effective_mono_font_fallbacks(config);
 
     let body_px = config.font_size.clamp(11.0, 20.0);
     let heading_px = (body_px * 1.25).clamp(13.5, 24.0);
@@ -1656,54 +2034,66 @@ fn render_live_typography_preview(
                 .justify_between()
                 .gap(px(8.))
                 .child(
-                    div()
-                        .min_w_0()
-                        .overflow_hidden()
-                        .whitespace_nowrap()
-                        .text_ellipsis()
-                        .font_family(body_font.clone())
-                        .text_size(px(heading_px))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(hsla_rgb(md.text))
-                        .child(t.preview_heading),
+                    with_font_fallbacks(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_ellipsis()
+                            .font_family(body_font.clone()),
+                        body_fallbacks.clone(),
+                    )
+                    .text_size(px(heading_px))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(hsla_rgb(md.text))
+                    .child(t.preview_heading),
                 )
                 .child(badge_pill(t.preview_live, theme)),
         )
         .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(4.))
-                .font_family(body_font)
-                .text_size(px(body_px))
-                .text_color(hsla_rgb(md.text))
-                .child(t.preview_body_prefix)
-                .child(
+            with_font_fallbacks(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(4.))
+                    .font_family(body_font),
+                body_fallbacks,
+            )
+            .text_size(px(body_px))
+            .text_color(hsla_rgb(md.text))
+            .child(t.preview_body_prefix)
+            .child(
+                with_font_fallbacks(
                     div()
                         .px(px(5.))
                         .py(px(1.))
                         .rounded(px(RADIUS_CONTROL))
                         .bg(hsla_rgb(md.inline_code_bg))
-                        .font_family(mono_font.clone())
-                        .text_size(px(code_px))
-                        .text_color(hsla_rgb(md.inline_code_text))
-                        .child("inline_code"),
+                        .font_family(mono_font.clone()),
+                    mono_fallbacks.clone(),
                 )
-                .child(t.preview_body_suffix),
+                .text_size(px(code_px))
+                .text_color(hsla_rgb(md.inline_code_text))
+                .child("inline_code"),
+            )
+            .child(t.preview_body_suffix),
         )
         .child(
-            div()
-                .w_full()
-                .rounded(px(RADIUS_CONTROL))
-                .bg(hsla_rgb(md.code_block_bg))
-                .border_1()
-                .border_color(hsla_rgb(md.code_block_border))
-                .px(px(10.))
-                .py(px(7.))
-                .font_family(mono_font)
-                .text_size(px(code_px))
+            with_font_fallbacks(
+                div()
+                    .w_full()
+                    .rounded(px(RADIUS_CONTROL))
+                    .bg(hsla_rgb(md.code_block_bg))
+                    .border_1()
+                    .border_color(hsla_rgb(md.code_block_border))
+                    .px(px(10.))
+                    .py(px(7.))
+                    .font_family(mono_font),
+                mono_fallbacks,
+            )
+            .text_size(px(code_px))
                 .flex()
                 .flex_col()
                 .gap(px(2.))
@@ -2093,10 +2483,15 @@ fn render_font_picker_view(
     .track_scroll(scroll_handle)
     .size_full();
 
-    let (live_sample_family, live_sample_text) = match target {
-        FontPickerTarget::Body => (state.effective_body_font(config), t.font_sample_prose),
+    let (live_sample_family, live_sample_fallbacks, live_sample_text) = match target {
+        FontPickerTarget::Body => (
+            state.effective_body_font(config),
+            state.effective_body_font_fallbacks(config),
+            t.font_sample_prose,
+        ),
         FontPickerTarget::Mono => (
             state.effective_mono_font(config),
+            state.effective_mono_font_fallbacks(config),
             "fn parse(src: &str) -> Result<Doc, Error> { Ok(doc) }",
         ),
     };
@@ -2182,22 +2577,25 @@ fn render_font_picker_view(
         )
         // Compact live sample strip
         .child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(12.))
-                .py(px(7.))
-                .rounded(px(RADIUS_CARD))
-                .bg(hsla_rgb(theme.markdown.canvas_bg))
-                .border_1()
-                .border_color(hsla_rgb(chrome.border_subtle))
-                .overflow_hidden()
-                .whitespace_nowrap()
-                .text_ellipsis()
-                .font_family(live_sample_family)
-                .text_size(px(config.font_size.clamp(12., 16.5)))
-                .text_color(hsla_rgb(theme.markdown.text))
-                .child(live_sample_text),
+            with_font_fallbacks(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(12.))
+                    .py(px(7.))
+                    .rounded(px(RADIUS_CARD))
+                    .bg(hsla_rgb(theme.markdown.canvas_bg))
+                    .border_1()
+                    .border_color(hsla_rgb(chrome.border_subtle))
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .text_ellipsis()
+                    .font_family(live_sample_family),
+                live_sample_fallbacks,
+            )
+            .text_size(px(config.font_size.clamp(12., 16.5)))
+            .text_color(hsla_rgb(theme.markdown.text))
+            .child(live_sample_text),
         )
         // Search input + monospace filter toggle
         .child(
@@ -2342,9 +2740,11 @@ fn render_general_tab(
     config: &AppConfig,
     theme: Theme,
     locale: Locale,
+    update_status: &UpdateStatus,
     callbacks: &SettingsCallbacks,
 ) -> AnyElement {
     let t = locale.strings();
+    let chrome = theme.chrome;
     let on_scroll = Rc::clone(&callbacks.on_toggle_code_wrap);
     let on_wrap = Rc::clone(&callbacks.on_toggle_code_wrap);
     let on_math_on = Rc::clone(&callbacks.on_toggle_render_math);
@@ -2353,6 +2753,29 @@ fn render_general_tab(
     let on_mermaid_off = Rc::clone(&callbacks.on_toggle_render_mermaid);
     let on_files_md = Rc::clone(&callbacks.on_toggle_show_all_files);
     let on_files_all = Rc::clone(&callbacks.on_toggle_show_all_files);
+    let on_remote_img_on = Rc::clone(&callbacks.on_toggle_load_remote_images);
+    let on_remote_img_off = Rc::clone(&callbacks.on_toggle_load_remote_images);
+    let on_auto_update_on = Rc::clone(&callbacks.on_toggle_auto_check_updates);
+    let on_auto_update_off = Rc::clone(&callbacks.on_toggle_auto_check_updates);
+    let on_check_now = Rc::clone(&callbacks.on_check_for_updates);
+    let on_open_release = Rc::clone(&callbacks.on_open_url);
+
+    let is_checking = matches!(update_status, UpdateStatus::Checking);
+    let update_status_text = match update_status {
+        UpdateStatus::Idle => format!("v{}", env!("CARGO_PKG_VERSION")),
+        UpdateStatus::Checking => t.checking_updates.to_string(),
+        UpdateStatus::UpToDate => t.update_up_to_date.to_string(),
+        UpdateStatus::Available(info) => locale.fmt_update_available_status(&info.tag_name),
+        UpdateStatus::Failed(err) => locale.fmt_update_failed(err),
+    };
+    let update_status_color = match update_status {
+        UpdateStatus::Available(_) => chrome.accent,
+        _ => chrome.text_muted,
+    };
+    let download_url = match update_status {
+        UpdateStatus::Available(info) => Some(info.html_url.clone()),
+        _ => None,
+    };
 
     tab_scroll_pane("settings-general-scroll")
         .child(tab_header(t.tab_general, t.general_subtitle, theme))
@@ -2475,6 +2898,121 @@ fn render_general_tab(
                     )),
                 ),
         ))
+        .child(section_group(
+            t.section_network_updates,
+            theme,
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(
+                    div().w_full().px(px(12.)).py(px(10.)).child(setting_row(
+                        setting_label(t.remote_images_title, t.remote_images_desc, theme),
+                        segmented_group(theme)
+                            .flex_shrink_0()
+                            .child(segment_btn(
+                                "settings-remote-images-on",
+                                t.toggle_on,
+                                config.load_remote_images,
+                                theme,
+                                move |window, cx| on_remote_img_on(true, window, cx),
+                            ))
+                            .child(segment_btn(
+                                "settings-remote-images-off",
+                                t.toggle_off,
+                                !config.load_remote_images,
+                                theme,
+                                move |window, cx| on_remote_img_off(false, window, cx),
+                            )),
+                    )),
+                )
+                .child(hairline_divider(theme))
+                .child(
+                    div()
+                        .w_full()
+                        .px(px(12.))
+                        .py(px(10.))
+                        .flex()
+                        .flex_col()
+                        .gap(px(8.))
+                        .child(setting_row(
+                            setting_label(
+                                t.auto_check_updates_title,
+                                t.auto_check_updates_desc,
+                                theme,
+                            ),
+                            segmented_group(theme)
+                                .flex_shrink_0()
+                                .child(segment_btn(
+                                    "settings-auto-updates-on",
+                                    t.toggle_on,
+                                    config.auto_check_updates,
+                                    theme,
+                                    move |window, cx| on_auto_update_on(true, window, cx),
+                                ))
+                                .child(segment_btn(
+                                    "settings-auto-updates-off",
+                                    t.toggle_off,
+                                    !config.auto_check_updates,
+                                    theme,
+                                    move |window, cx| on_auto_update_off(false, window, cx),
+                                )),
+                        ))
+                        .child(
+                            div()
+                                .w_full()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(8.))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_nowrap()
+                                        .text_ellipsis()
+                                        .text_size(px(11.5))
+                                        .text_color(hsla_rgb(update_status_color))
+                                        .child(update_status_text),
+                                )
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.))
+                                        .when_some(download_url, |el, url| {
+                                            let on_open = Rc::clone(&on_open_release);
+                                            el.child(control_btn(
+                                                "settings-download-update-btn",
+                                                t.download_update,
+                                                true,
+                                                true,
+                                                false,
+                                                theme,
+                                                move |window, cx| {
+                                                    on_open(url.clone(), window, cx);
+                                                },
+                                            ))
+                                        })
+                                        .child(control_btn(
+                                            "settings-check-updates-now-btn",
+                                            if is_checking {
+                                                t.checking_updates
+                                            } else {
+                                                t.check_now
+                                            },
+                                            !is_checking,
+                                            false,
+                                            false,
+                                            theme,
+                                            move |window, cx| on_check_now(window, cx),
+                                        )),
+                                ),
+                        ),
+                ),
+        ))
         .into_any_element()
 }
 
@@ -2575,6 +3113,7 @@ fn render_external_editor_section(
     let chrome = theme.chrome;
     let t = locale.strings();
     let mono_font = state.effective_mono_font(config);
+    let mono_fallbacks = state.effective_mono_font_fallbacks(config);
     let configured = config.editor_command.trim();
     let is_auto = configured.is_empty();
     let draft = state.editor_input();
@@ -2668,27 +3207,30 @@ fn render_external_editor_section(
                         .items_center()
                         .gap(px(6.))
                         .child(
-                            div()
-                                .id("settings-editor-command-input")
-                                .flex_1()
-                                .min_w_0()
-                                .h(px(SEARCH_HEIGHT))
-                                .px(px(10.))
-                                .rounded(px(RADIUS_CONTROL))
-                                .bg(hsla_rgb(chrome.panel_bg))
-                                .border_1()
-                                .border_color(hsla_rgb(if focused {
-                                    chrome.accent
-                                } else {
-                                    chrome.border
-                                }))
-                                .cursor_text()
-                                .flex()
-                                .items_center()
-                                .overflow_hidden()
-                                .whitespace_nowrap()
-                                .font_family(mono_font.clone())
-                                .text_size(px(11.5))
+                            with_font_fallbacks(
+                                div()
+                                    .id("settings-editor-command-input")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .h(px(SEARCH_HEIGHT))
+                                    .px(px(10.))
+                                    .rounded(px(RADIUS_CONTROL))
+                                    .bg(hsla_rgb(chrome.panel_bg))
+                                    .border_1()
+                                    .border_color(hsla_rgb(if focused {
+                                        chrome.accent
+                                    } else {
+                                        chrome.border
+                                    }))
+                                    .cursor_text()
+                                    .flex()
+                                    .items_center()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .font_family(mono_font.clone()),
+                                mono_fallbacks,
+                            )
+                            .text_size(px(11.5))
                                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                                     cx.stop_propagation();
                                     on_focus_input(true, window, cx);
@@ -3593,6 +4135,150 @@ mod tests {
         assert_eq!(
             state.effective_mono_font(&cfg).as_ref(),
             "Noto Sans Mono CJK SC"
+        );
+    }
+
+    #[test]
+    fn mono_fallbacks_prefer_static_cjk_mono_then_body_font_and_exclude_primary() {
+        let all_fonts = vec![
+            "JetBrains Mono".to_string(),
+            "Sarasa Mono SC".to_string(),
+            "MyCustomCJK".to_string(),
+            "Source Han Sans SC".to_string(),
+            "Noto Sans CJK SC".to_string(),
+        ];
+
+        // Dedicated static CJK monospace font comes first, then body_font, never duplicating mono.
+        let fallbacks = resolve_mono_font_fallbacks(
+            "JetBrains Mono",
+            "MyCustomCJK",
+            &all_fonts,
+            Locale::ZhCn,
+        )
+        .expect("should build fallback chain");
+        let list = fallbacks.fallback_list();
+        assert_eq!(list[0], "Sarasa Mono SC");
+        assert_eq!(list[1], "MyCustomCJK");
+        assert!(!list.iter().any(|f| f == "JetBrains Mono"));
+
+        // When primary mono IS already Sarasa Mono SC, it is excluded from its own fallback list.
+        let self_excluded = resolve_mono_font_fallbacks(
+            "Sarasa Mono SC",
+            "MyCustomCJK",
+            &all_fonts,
+            Locale::ZhCn,
+        )
+        .expect("should build fallback chain");
+        assert_eq!(self_excluded.fallback_list()[0], "MyCustomCJK");
+        assert!(!self_excluded
+            .fallback_list()
+            .iter()
+            .any(|f| f == "Sarasa Mono SC"));
+    }
+
+    #[test]
+    fn mono_fallbacks_match_body_font_when_no_static_cjk_mono_installed() {
+        let all_fonts = vec![
+            "JetBrains Mono".to_string(),
+            "DejaVu Sans Mono".to_string(),
+            "MiSans".to_string(),
+            "Noto Sans CJK SC".to_string(),
+            "Noto Sans Mono CJK SC".to_string(),
+        ];
+        // Even when Noto Sans Mono CJK SC is present (variable Thin 100 on Fedora/openSUSE),
+        // the active static body_font (MiSans) must take precedence for code block CJK fallback.
+        let fallbacks = resolve_mono_font_fallbacks(
+            "JetBrains Mono",
+            "MiSans",
+            &all_fonts,
+            Locale::ZhCn,
+        )
+        .expect("should build fallback chain");
+        assert_eq!(fallbacks.fallback_list()[0], "MiSans");
+
+        // Inline code inherits body_font_fallbacks, which starts with MiSans.
+        let body_fallbacks =
+            resolve_body_font_fallbacks("MiSans", &all_fonts, Locale::ZhCn)
+                .expect("should build body fallbacks");
+        assert_eq!(body_fallbacks.fallback_list()[0], "MiSans");
+    }
+
+    #[test]
+    fn fallbacks_skip_generic_aliases_and_handle_locale_order() {
+        let all_fonts = vec![
+            "JetBrains Mono".to_string(),
+            "Sarasa Mono SC".to_string(),
+            "Sarasa Mono TC".to_string(),
+            "Sarasa Mono J".to_string(),
+            "D2Coding".to_string(),
+        ];
+
+        // Pseudo-aliases like `.SystemUIFont` / `monospace` must never appear in FontFallbacks.
+        let fb_tw = resolve_mono_font_fallbacks(
+            "monospace",
+            ".SystemUIFont",
+            &all_fonts,
+            Locale::ZhTw,
+        )
+        .expect("should resolve TC fallback");
+        assert_eq!(fb_tw.fallback_list()[0], "Sarasa Mono TC");
+        assert!(!fb_tw
+            .fallback_list()
+            .iter()
+            .any(|f| f.starts_with('.') || f == "monospace"));
+
+        let fb_ja = resolve_mono_font_fallbacks(
+            "JetBrains Mono",
+            ".SystemUIFont",
+            &all_fonts,
+            Locale::Ja,
+        )
+        .expect("should resolve JA fallback");
+        assert_eq!(fb_ja.fallback_list()[0], "Sarasa Mono J");
+
+        let fb_ko = resolve_mono_font_fallbacks(
+            "JetBrains Mono",
+            ".SystemUIFont",
+            &all_fonts,
+            Locale::Ko,
+        )
+        .expect("should resolve KO fallback");
+        assert_eq!(fb_ko.fallback_list()[0], "D2Coding");
+
+        // Empty font catalog produces None cleanly.
+        assert!(resolve_mono_font_fallbacks("JetBrains Mono", ".SystemUIFont", &[], Locale::En)
+            .is_none());
+        assert!(resolve_body_font_fallbacks(".SystemUIFont", &[], Locale::En).is_none());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_latin_body_font_still_gets_static_cjk_fallback() {
+        let state = SettingsState::new(vec![
+            "Inter".into(),
+            "JetBrains Mono".into(),
+            "Source Han Sans SC".into(),
+            "Noto Sans CJK SC".into(),
+        ]);
+        let cfg = AppConfig {
+            body_font: "Inter".into(),
+            mono_font: "JetBrains Mono".into(),
+            ..AppConfig::default()
+        };
+        let body_fb = state
+            .effective_body_font_fallbacks(&cfg)
+            .expect("body fallbacks");
+        assert_eq!(
+            body_fb.fallback_list(),
+            &["Inter", "Source Han Sans SC", "Noto Sans CJK SC"]
+        );
+
+        let mono_fb = state
+            .effective_mono_font_fallbacks(&cfg)
+            .expect("mono fallbacks");
+        assert_eq!(
+            mono_fb.fallback_list(),
+            &["Inter", "Source Han Sans SC", "Noto Sans CJK SC"]
         );
     }
 

@@ -23,13 +23,15 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
   - `src/config.rs` — zero-dependency atomic `config.toml` persistence.
   - `src/keybindings.rs` — shortcut definitions, OS defaults, validation, and conflict detection.
   - `src/editor.rs` — lazy `OnceLock` external editor detection and non-blocking launch.
+  - `src/update.rs` — pure-Rust SemVer comparison, zero-dependency GitHub Releases JSON parser, and one-shot background update checker.
 - **GPUI desktop app**:
-  - `src/main.rs` — CLI args, window creation, app lifecycle hooks, and OS file-open dispatch.
+  - `src/main.rs` — CLI args, window creation, `MdViewHttpClient` wiring, app lifecycle hooks, and OS file-open dispatch.
+  - `src/net.rs` — `ureq` (`rustls` + `proxy-from-env`) GPUI `HttpClient` with bounded concurrency (`8`) and bounded LRU `HttpResponseCache` (`64` entries / `16 MB`).
   - `src/app.rs` — `MdViewApp`, titlebar & menus, Files/Outline sidebar, status bar, async file loader, `WELCOME_MARKDOWN`.
   - `src/folder.rs` — async single-level directory scanner and virtualized Files sidebar tab.
   - `src/search.rs` — background streaming KMP in-document search, `EntityInputHandler` IME input, and match highlighting.
   - `src/watch.rs` — native parent-directory `notify` watcher with coalesced live reload.
-  - `src/render.rs` — virtualized block renderers, bounded caches (`HighlightCache`, `InlineRenderCache`, `ImagePathCache`), and `resolve_local_image_path`.
+  - `src/render.rs` — virtualized block renderers, bounded caches (`HighlightCache`, `InlineRenderCache`, `ImagePathCache`), local + remote image rendering, and `resolve_local_image_path`.
   - `src/diagram.rs` — lazy `RaTeX` math and `mermaid-rs-renderer` SVG rasterizer + `RichRenderCache`.
   - `src/inline_math.rs` — baseline-aligned inline `$...$` LaTeX flow renderer.
   - `src/selectable_text.rs` — drag/word/triple-click selection and link hit-testing element.
@@ -50,6 +52,7 @@ Locate modules here first; for large files (`app.rs`, `settings.rs`, `markdown.r
   - `HighlightCache` (`src/render.rs`): `128` entries / `2 MB` max.
   - `InlineRenderCache` (`src/render.rs`): `512` entries max.
   - `ImagePathCache` (`src/render.rs`): `512` entries max.
+  - `HttpResponseCache` (`src/net.rs`): `64` entries / `16 MB` max (`<= 8 MB` per entry).
   - `RichRenderCache` (`src/diagram.rs`): `256` entries / `24 MB` max, `2.0` DPR, `2400×2400` max raster dimension (shared across display math, inline math, and Mermaid diagrams).
   - Any new cache must enforce bounded eviction and must not grow unbounded across document switches or theme changes.
 - **Lazy background execution**: never block startup or the UI thread with file I/O, Markdown parsing, font database scans, installed-editor detection, or diagram/math rasterization.

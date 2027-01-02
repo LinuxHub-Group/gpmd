@@ -7,6 +7,7 @@ mod app;
 mod diagram;
 mod icons;
 mod inline_math;
+mod net;
 mod render;
 mod scrollbar;
 mod selectable_text;
@@ -16,6 +17,7 @@ mod watch;
 use std::cell::RefCell;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui::{
     point, px, size, App, AppContext, AsyncApp, Bounds, TaskExt, TitlebarOptions, WindowBounds,
@@ -25,6 +27,7 @@ use gpui_platform::application;
 
 use crate::app::{MdViewApp, Quit};
 use crate::icons::Icons;
+use crate::net::MdViewHttpClient;
 
 /// Coordinates macOS `application:openURLs:` events across cold launch (before `run` fires)
 /// and warm/late delivery (after `on_finish_launching` has created the `App`).
@@ -176,7 +179,9 @@ fn open_paths_in_app(async_app: &AsyncApp, paths: Vec<PathBuf>) {
 
 fn main() {
     let initial_path = parse_cli_arg();
-    let app = application().with_assets(Icons);
+    let app = application()
+        .with_assets(Icons)
+        .with_http_client(Arc::new(MdViewHttpClient::new()));
 
     // Clicking the Dock icon on macOS after closing the last window fires `on_reopen`.
     app.on_reopen(|cx| {

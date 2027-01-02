@@ -6,6 +6,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -27,9 +28,11 @@ use mdview::i18n::{LanguagePreference, Locale, Strings};
 use mdview::keybindings::{keystroke_has_primary_modifier, KeyAction, Keybindings};
 use mdview::markdown::{self, plain_text, Block, Document};
 use mdview::theme::{Rgb, Theme, ThemeMode, ThemePreference};
+use mdview::update::{check_for_updates, UpdateCheckOutcome, UpdateStatus};
 
 use crate::about::{
-    render_about_modal, render_shortcuts_modal, HelpModal, GITHUB_ISSUES_URL, GITHUB_REPO_URL,
+    render_about_modal, render_shortcuts_modal, HelpModal, APP_VERSION, GITHUB_ISSUES_URL,
+    GITHUB_REPO_URL,
 };
 use crate::diagram::{render_rich_block, RichRenderCache, RichRenderKey, RICH_RENDER_DPR};
 use crate::icons::{icon_svg, Icon};
@@ -42,8 +45,8 @@ use crate::scrollbar::{
 };
 use crate::selectable_text::{SelectionChangeHandler, TextSelection};
 use crate::settings::{
-    render_settings_modal, EditorTestFeedback, SettingsCallbacks, SettingsKeyOutcome,
-    SettingsKeyboardMode, SettingsState, SettingsTab,
+    render_settings_modal, with_font_fallbacks, EditorTestFeedback, SettingsCallbacks,
+    SettingsKeyOutcome, SettingsKeyboardMode, SettingsState, SettingsTab,
 };
 use crate::watch::FileWatch;
 
@@ -210,6 +213,7 @@ Jump directly to [Keyboard Shortcuts](#keyboard-shortcuts), [Syntax Highlighting
 - **Real text selection & copy**: drag to select, double-click words, triple-click paragraphs or code blocks, and copy with `Ctrl+C` / `Cmd+C`.
 - **On-demand syntax highlighting** with horizontal scrolling and per-block or global soft-wrap (`Alt+Z`).
 - **Multi-language UI**: follows your OS language automatically (`Auto`) or switches immediately between **English**, **简体中文**, **繁體中文**, **日本語**, and **한국어** in **Options → Settings → General → Language**.
+- **Online images & update checks**: displays embedded `http://` / `https://` images with a bounded LRU cache and offers a toggleable startup update check in **Options → Settings → General → Network & Updates** (or **Help → Check for Updates…**).
 - **Custom typography, reading width & shortcuts**: configure fonts, theme, external editor, and custom keybindings in **Options → Settings** (`Ctrl+,` / `Cmd+,`).
 - **0% idle CPU/GPU**: strictly event-driven rendering with background async file loading.
 
@@ -706,12 +710,19 @@ pub struct MdViewApp {
     status_notice: Option<String>,
     status_notice_generation: u64,
     error_banner: Option<String>,
+    update_status: UpdateStatus,
+    update_generation: u64,
     focus_handle: FocusHandle,
     _load_task: Option<Task<()>>,
     watch_task: Option<Task<()>>,
     _notice_task: Option<Task<()>>,
     _copy_feedback_task: Option<Task<()>>,
+    _update_task: Option<Task<()>>,
 }
+
+/// Ensures automatic startup update checks run at most once per process even when multiple
+/// viewer windows are opened.
+static AUTO_UPDATE_CHECKED: AtomicBool = AtomicBool::new(false);
 
 struct LoadedDocument {
     doc: Document,
@@ -826,17 +837,24 @@ impl MdViewApp {
             status_notice: None,
             status_notice_generation: 0,
             error_banner: None,
+            update_status: UpdateStatus::Idle,
+            update_generation: 0,
             focus_handle,
             _load_task: None,
             watch_task: None,
             _notice_task: None,
             _copy_feedback_task: None,
+            _update_task: None,
         };
 
         app.update_window_title(window);
 
         if let Some(path) = initial_path {
             app.open_path(path, None, window, cx);
+        }
+
+        if app.config.auto_check_updates && !AUTO_UPDATE_CHECKED.swap(true, Ordering::Relaxed) {
+            app.check_for_updates(false, cx);
         }
 
         app
@@ -870,6 +888,7 @@ impl MdViewApp {
             return;
         }
         self.config.language = preference;
+        self.list_state.remeasure();
         self.persist_config();
         cx.notify();
     }
@@ -1516,6 +1535,85 @@ impl MdViewApp {
         self.set_show_all_files(!self.config.show_all_files, cx);
     }
 
+    /// Enables or disables loading embedded `http://` / `https://` images in Markdown.
+    pub fn set_load_remote_images(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.config.load_remote_images == enabled {
+            return;
+        }
+        self.config.load_remote_images = enabled;
+        self.list_state.remeasure();
+        self.persist_config();
+        cx.notify();
+    }
+
+    /// Enables or disables automatic startup checks against GitHub Releases.
+    pub fn set_auto_check_updates(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.config.auto_check_updates == enabled {
+            return;
+        }
+        self.config.auto_check_updates = enabled;
+        self.persist_config();
+        cx.notify();
+    }
+
+    /// Runs a single non-blocking update check against GitHub Releases on GPUI's background
+    /// executor (strict 0% idle CPU/GPU — no polling or timers).
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        self.update_generation = self.update_generation.wrapping_add(1);
+        let generation = self.update_generation;
+        if manual {
+            self.update_status = UpdateStatus::Checking;
+            let checking_msg = self.i18n().checking_updates;
+            self.set_transient_notice(checking_msg, cx);
+            cx.notify();
+        }
+
+        let task = cx.spawn(async move |weak, cx| {
+            let outcome = cx
+                .background_executor()
+                .spawn(async move { check_for_updates(APP_VERSION) })
+                .await;
+
+            let _ = weak.update(cx, |this, cx| {
+                if this.update_generation != generation {
+                    return;
+                }
+                let locale = this.locale();
+                let t = locale.strings();
+                match outcome {
+                    UpdateCheckOutcome::UpdateAvailable(info) => {
+                        let tag = info.tag_name.clone();
+                        this.update_status = UpdateStatus::Available(info);
+                        if manual {
+                            this.set_transient_notice(
+                                locale.fmt_update_available_status(&tag),
+                                cx,
+                            );
+                        }
+                        cx.notify();
+                    }
+                    UpdateCheckOutcome::UpToDate { .. } => {
+                        this.update_status = UpdateStatus::UpToDate;
+                        if manual {
+                            this.set_transient_notice(t.update_up_to_date, cx);
+                        }
+                        cx.notify();
+                    }
+                    UpdateCheckOutcome::Failed(err) => {
+                        if manual {
+                            let notice = locale.fmt_update_failed(&err);
+                            this.update_status = UpdateStatus::Failed(err);
+                            this.set_transient_notice(notice, cx);
+                            cx.notify();
+                        }
+                    }
+                }
+            });
+        });
+
+        self._update_task = Some(task);
+    }
+
     /// Toggles soft-wrap for a single code block (all chunks sharing `group_id`) without mutating
     /// the persistent default.
     pub fn toggle_block_code_wrap(&mut self, group_id: usize, cx: &mut Context<Self>) {
@@ -2055,6 +2153,9 @@ impl MdViewApp {
         let e_render_math = entity.clone();
         let e_render_mermaid = entity.clone();
         let e_show_all_files = entity.clone();
+        let e_remote_images = entity.clone();
+        let e_auto_updates = entity.clone();
+        let e_check_updates = entity.clone();
         let e_picker = entity.clone();
         let e_mono_all = entity.clone();
         let e_clear_search = entity.clone();
@@ -2123,6 +2224,21 @@ impl MdViewApp {
             on_toggle_show_all_files: Rc::new(move |enabled, _window, cx| {
                 let _ = e_show_all_files
                     .update(cx, |view, cx| view.set_show_all_files(enabled, cx));
+            }),
+            on_toggle_load_remote_images: Rc::new(move |enabled, _window, cx| {
+                let _ = e_remote_images
+                    .update(cx, |view, cx| view.set_load_remote_images(enabled, cx));
+            }),
+            on_toggle_auto_check_updates: Rc::new(move |enabled, _window, cx| {
+                let _ = e_auto_updates
+                    .update(cx, |view, cx| view.set_auto_check_updates(enabled, cx));
+            }),
+            on_check_for_updates: Rc::new(move |_window, cx| {
+                let _ = e_check_updates
+                    .update(cx, |view, cx| view.check_for_updates(true, cx));
+            }),
+            on_open_url: Rc::new(move |url, _window, cx| {
+                cx.open_url(&url);
             }),
             on_open_font_picker: Rc::new(move |target, _window, cx| {
                 let _ = e_picker.update(cx, |view, cx| {
@@ -2762,6 +2878,18 @@ impl MdViewApp {
                     ))
                     .child(menu_separator(self.theme))
                     .child(menu_item(
+                        "menu-help-check-updates",
+                        t.menu_check_for_updates,
+                        None,
+                        false,
+                        !matches!(self.update_status, UpdateStatus::Checking),
+                        self.theme,
+                        cx.listener(|this, _, _, cx| {
+                            this.dismiss_menus();
+                            this.check_for_updates(true, cx);
+                        }),
+                    ))
+                    .child(menu_item(
                         "menu-help-about",
                         t.about_mdview,
                         None,
@@ -3264,6 +3392,31 @@ impl MdViewApp {
             }),
         );
 
+        let update_pill: Option<AnyElement> = match &self.update_status {
+            UpdateStatus::Available(info) => {
+                let url = info.html_url.clone();
+                let label = locale.fmt_update_available_badge(&info.tag_name);
+                Some(
+                    div()
+                        .id("status-update-available")
+                        .px(px(6.))
+                        .py(px(1.))
+                        .rounded(px(4.))
+                        .bg(hsla_from_rgb(chrome.active_bg))
+                        .cursor_pointer()
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla_from_rgb(chrome.accent))
+                        .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+                        .on_click(move |_, _, cx| {
+                            cx.open_url(&url);
+                        })
+                        .child(label)
+                        .into_any_element(),
+                )
+            }
+            _ => None,
+        };
+
         div()
             .w_full()
             .h(px(STATUS_BAR_HEIGHT))
@@ -3287,6 +3440,7 @@ impl MdViewApp {
                     .gap(px(12.))
                     .min_w_0()
                     .child(div().flex_shrink_0().child(stats_text))
+                    .when_some(update_pill, |el, pill| el.child(pill))
                     .when_some(self.status_notice.as_ref(), |el, notice| {
                         el.child(
                             div()
@@ -3493,12 +3647,15 @@ impl MdViewApp {
             theme: self.theme,
             locale,
             body_font: self.settings.effective_body_font(&self.config),
+            body_font_fallbacks: self.settings.effective_body_font_fallbacks(&self.config),
             mono_font: self.settings.effective_mono_font(&self.config),
+            mono_font_fallbacks: self.settings.effective_mono_font_fallbacks(&self.config),
             font_size: self.config.font_size,
             content_max_width: self.config.content_max_width,
             code_wrap: self.config.code_wrap,
             render_math: self.config.render_math,
             render_mermaid: self.config.render_mermaid,
+            load_remote_images: self.config.load_remote_images,
             base_dir: self
                 .current_path
                 .as_deref()
@@ -3761,20 +3918,24 @@ impl Render for MdViewApp {
         };
 
         let ui_font = self.settings.effective_body_font(&self.config);
+        let ui_font_fallbacks = self.settings.effective_body_font_fallbacks(&self.config);
         let inner_radii = inner_corner_radii(client_corner_radii(window.window_decorations()));
 
         let root = with_corner_radii(
-            div()
-                .id("mdview-root")
-                .relative()
-                .key_context(key_ctx)
-                .track_focus(&self.focus_handle)
-                .size_full()
-                .flex()
-                .flex_col()
-                .font_family(ui_font)
-                .bg(hsla_from_rgb(chrome.window_bg))
-                .text_color(hsla_from_rgb(chrome.text)),
+            with_font_fallbacks(
+                div()
+                    .id("mdview-root")
+                    .relative()
+                    .key_context(key_ctx)
+                    .track_focus(&self.focus_handle)
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .font_family(ui_font),
+                ui_font_fallbacks,
+            )
+            .bg(hsla_from_rgb(chrome.window_bg))
+            .text_color(hsla_from_rgb(chrome.text)),
             inner_radii,
         )
         .on_drop(cx.listener(Self::handle_drop))
@@ -3901,15 +4062,22 @@ impl Render for MdViewApp {
             let locale = self.locale();
             match modal {
                 HelpModal::About => {
+                    let check_entity = cx.entity().downgrade();
                     let on_open_url =
-                        Rc::new(|url: &'static str, _window: &mut Window, cx: &mut App| {
+                        Rc::new(|url: &str, _window: &mut Window, cx: &mut App| {
                             cx.open_url(url);
                         });
+                    let on_check_updates = Rc::new(move |_window: &mut Window, cx: &mut App| {
+                        let _ = check_entity
+                            .update(cx, |view, cx| view.check_for_updates(true, cx));
+                    });
                     el.child(render_about_modal(
                         self.theme,
                         locale,
+                        &self.update_status,
                         on_close,
                         on_open_url,
+                        on_check_updates,
                     ))
                 }
                 HelpModal::Shortcuts => el.child(render_shortcuts_modal(
@@ -3927,6 +4095,7 @@ impl Render for MdViewApp {
                 &self.config,
                 self.theme,
                 self.system_mode,
+                &self.update_status,
                 callbacks,
             ))
         });

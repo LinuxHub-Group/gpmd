@@ -9,6 +9,7 @@ use gpui::{
 use mdview::i18n::Locale;
 use mdview::keybindings::{KeyAction, Keybindings};
 use mdview::theme::Theme;
+use mdview::update::UpdateStatus;
 
 use crate::icons::{icon_svg, Icon, APP_ICON_PATH};
 use crate::render::hsla_from_rgb;
@@ -166,19 +167,25 @@ pub fn shortcut_groups(
 pub type ModalCloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Callback invoked to open an external URL in the system browser.
-pub type OpenUrlCallback = Rc<dyn Fn(&'static str, &mut Window, &mut App)>;
+pub type OpenUrlCallback = Rc<dyn Fn(&str, &mut Window, &mut App)>;
+
+/// Callback invoked to trigger a manual update check.
+pub type CheckUpdatesCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 
 /// Renders the centered About `mdview` modal dialog.
 pub fn render_about_modal(
     theme: Theme,
     locale: Locale,
+    update_status: &UpdateStatus,
     on_close: ModalCloseCallback,
     on_open_url: OpenUrlCallback,
+    on_check_updates: CheckUpdatesCallback,
 ) -> AnyElement {
     let t = locale.strings();
     let chrome = theme.chrome;
     let on_close_footer = Rc::clone(&on_close);
     let on_open_repo = Rc::clone(&on_open_url);
+    let on_open_release = Rc::clone(&on_open_url);
     let on_open_issues = on_open_url;
 
     let meta_row = |label: &'static str, value: AnyElement| {
@@ -200,6 +207,55 @@ pub fn render_about_modal(
             .w_full()
             .h(px(1.))
             .bg(hsla_from_rgb(chrome.border_subtle))
+    };
+
+    let update_banner: Option<AnyElement> = match update_status {
+        UpdateStatus::Idle => None,
+        UpdateStatus::Checking => Some(
+            div()
+                .text_size(px(11.5))
+                .text_color(hsla_from_rgb(chrome.text_muted))
+                .child(t.checking_updates)
+                .into_any_element(),
+        ),
+        UpdateStatus::UpToDate => Some(
+            div()
+                .text_size(px(11.5))
+                .text_color(hsla_from_rgb(chrome.text_muted))
+                .child(t.update_up_to_date)
+                .into_any_element(),
+        ),
+        UpdateStatus::Available(info) => {
+            let url = info.html_url.clone();
+            let badge = locale.fmt_update_available_badge(&info.tag_name);
+            Some(
+                div()
+                    .id("about-download-update-btn")
+                    .px(px(10.))
+                    .py(px(4.))
+                    .rounded(px(999.))
+                    .border_1()
+                    .border_color(hsla_from_rgb(chrome.accent))
+                    .bg(hsla_from_rgb(chrome.active_bg))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(hsla_from_rgb(chrome.accent))
+                    .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+                    .on_click(move |_, window, cx| {
+                        on_open_release(&url, window, cx);
+                    })
+                    .child(format!("{badge} · {}", t.download_update))
+                    .into_any_element(),
+            )
+        }
+        UpdateStatus::Failed(err) => Some(
+            div()
+                .text_size(px(11.5))
+                .text_color(hsla_from_rgb(chrome.text_muted))
+                .child(locale.fmt_update_failed(err))
+                .into_any_element(),
+        ),
     };
 
     let body = div()
@@ -246,6 +302,7 @@ pub fn render_about_modal(
                         .child(format!("v{APP_VERSION}")),
                 ),
         )
+        .when_some(update_banner, |el, banner| el.child(banner))
         .child(
             div()
                 .text_size(px(12.5))
@@ -301,6 +358,13 @@ pub fn render_about_modal(
         )
         .into_any_element();
 
+    let is_checking = matches!(update_status, UpdateStatus::Checking);
+    let check_btn_label = if is_checking {
+        t.checking_updates
+    } else {
+        t.check_now
+    };
+
     let footer = div()
         .w_full()
         .px(px(18.))
@@ -316,22 +380,53 @@ pub fn render_about_modal(
         .border_color(hsla_from_rgb(chrome.border_subtle))
         .child(
             div()
-                .id("about-issues-link")
-                .px(px(6.))
-                .py(px(4.))
-                .mx(px(-6.))
-                .rounded(px(4.))
-                .cursor_pointer()
-                .text_size(px(11.5))
-                .text_color(hsla_from_rgb(chrome.text_muted))
-                .hover(move |s| {
-                    s.bg(hsla_from_rgb(chrome.hover_bg))
-                        .text_color(hsla_from_rgb(chrome.text))
-                })
-                .on_click(move |_, window, cx| {
-                    on_open_issues(GITHUB_ISSUES_URL, window, cx);
-                })
-                .child(t.report_an_issue),
+                .flex()
+                .items_center()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .id("about-issues-link")
+                        .px(px(6.))
+                        .py(px(4.))
+                        .mx(px(-6.))
+                        .rounded(px(4.))
+                        .cursor_pointer()
+                        .text_size(px(11.5))
+                        .text_color(hsla_from_rgb(chrome.text_muted))
+                        .hover(move |s| {
+                            s.bg(hsla_from_rgb(chrome.hover_bg))
+                                .text_color(hsla_from_rgb(chrome.text))
+                        })
+                        .on_click(move |_, window, cx| {
+                            on_open_issues(GITHUB_ISSUES_URL, window, cx);
+                        })
+                        .child(t.report_an_issue),
+                )
+                .child(
+                    div()
+                        .id("about-check-updates-btn")
+                        .px(px(8.))
+                        .py(px(4.))
+                        .rounded(px(4.))
+                        .border_1()
+                        .border_color(hsla_from_rgb(chrome.border_subtle))
+                        .bg(hsla_from_rgb(chrome.panel_bg))
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(hsla_from_rgb(if is_checking {
+                            chrome.text_muted
+                        } else {
+                            chrome.text
+                        }))
+                        .when(!is_checking, |el| {
+                            el.cursor_pointer()
+                                .hover(move |s| s.bg(hsla_from_rgb(chrome.hover_bg)))
+                                .on_click(move |_, window, cx| {
+                                    on_check_updates(window, cx);
+                                })
+                        })
+                        .child(check_btn_label),
+                ),
         )
         .child(close_button(
             "about-close-footer-btn",

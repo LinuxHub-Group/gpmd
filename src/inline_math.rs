@@ -774,7 +774,9 @@ fn build_flow_tokens(
                             true,
                             ctx.theme,
                             &ctx.body_font,
+                            ctx.body_font_fallbacks.as_ref(),
                             &ctx.mono_font,
+                            ctx.mono_font_fallbacks.as_ref(),
                             base_weight,
                             muted,
                         );
@@ -796,7 +798,9 @@ fn build_flow_tokens(
             span,
             ctx.theme,
             &ctx.body_font,
+            ctx.body_font_fallbacks.as_ref(),
             &ctx.mono_font,
+            ctx.mono_font_fallbacks.as_ref(),
             base_weight,
             muted,
             &mut plain,
@@ -814,15 +818,17 @@ fn make_text_run(
     math_fallback: bool,
     theme: Theme,
     body_font: &SharedString,
+    body_font_fallbacks: Option<&gpui::FontFallbacks>,
     mono_font: &SharedString,
+    mono_font_fallbacks: Option<&gpui::FontFallbacks>,
     base_weight: Option<FontWeight>,
     muted: bool,
 ) -> TextRun {
     let md = theme.markdown;
-    let family = if span.code {
-        mono_font.clone()
+    let (family, fallbacks) = if span.code {
+        (mono_font.clone(), mono_font_fallbacks.cloned())
     } else {
-        body_font.clone()
+        (body_font.clone(), body_font_fallbacks.cloned())
     };
     let weight = if span.bold {
         FontWeight::BOLD
@@ -863,7 +869,7 @@ fn make_text_run(
         font: Font {
             family,
             features: FontFeatures::default(),
-            fallbacks: None,
+            fallbacks,
             weight,
             style,
         },
@@ -882,7 +888,9 @@ fn push_prose_tokens(
     span: &TextSpan,
     theme: Theme,
     body_font: &SharedString,
+    body_font_fallbacks: Option<&gpui::FontFallbacks>,
     mono_font: &SharedString,
+    mono_font_fallbacks: Option<&gpui::FontFallbacks>,
     base_weight: Option<FontWeight>,
     muted: bool,
     plain: &mut String,
@@ -905,7 +913,9 @@ fn push_prose_tokens(
             false,
             theme,
             body_font,
+            body_font_fallbacks,
             mono_font,
+            mono_font_fallbacks,
             base_weight,
             muted,
         );

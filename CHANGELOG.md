@@ -9,6 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 - **Multi-language UI (`src/i18n.rs`, `language` config key)**: zero-dependency compile-time localization for all shell UI chrome (menus, context menu, sidebar, Find bar, status bar, Settings, About, and Keyboard Shortcuts) supporting **English**, **简体中文**, **繁體中文**, **日本語**, and **한국어**. Defaults to `Auto` OS locale detection and switches live in **Options → Settings → General → Language**.
+- **Online Markdown images (`src/net.rs`, `src/render.rs`, `src/markdown.rs`, `load_remote_images` config key)**: fetch and render embedded `http://` / `https://` Markdown and HTML `<img>` (including wrapped `<p align="center"><img .../></p>`) images asynchronously via a lean `ureq` (`rustls` + `webpki-roots` + `proxy-from-env`) GPUI `HttpClient` with bounded concurrency (max 8) and a strictly bounded LRU response cache (`64` entries / `16 MB`), plus an **Online Images** toggle under **Settings → General → Network & Updates**.
+- **Automatic & manual update checks (`src/update.rs`, `auto_check_updates` config key)**: one-shot non-blocking GitHub Releases check on startup (with SemVer + prerelease comparison and zero background polling), toggleable via **Settings → General → Network & Updates → Automatically Check for Updates**, alongside manual checks in Settings, **Help → Check for Updates…**, **About mdview**, and a clickable status bar update pill when a newer release is available.
+
+### Fixed
+- **CJK font fallback in code blocks and inline code (`src/settings.rs`, `src/render.rs`, `src/inline_math.rs`, `src/app.rs`)**: configure explicit platform- and locale-aware GPUI `FontFallbacks` chains for monospace code blocks, inline code spans, raw diagram/math source views, and prose containers — preferring installed static CJK monospace fonts (e.g., `Sarasa Mono SC`, `Maple Mono CN`, `Source Han Mono SC`, `LXGW WenKai Mono`), then the active Display Font, then crisp platform CJK sans-serif fonts — preventing Latin-only monospace fonts from falling back to thin variable `Noto Sans CJK` (Linux) or `SimSun` (Windows).
 
 ## [0.5.0] - 2026-12-31
 
